@@ -42,7 +42,7 @@ __global__ void plain(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloa
   using Reduce = cub::BlockReduce<float, 1024>;
   __shared__ Reduce::TempStorage scratch;
   __shared__ float inv;
-  float total = Reduce(scratch).Reduce(sum, cub::Sum(), blockDim.x);
+  float total = Reduce(scratch).Sum(sum, blockDim.x);
   if (lane == 0) inv = rsqrtf(total / (float)d + eps);
   __syncthreads();
   for (int chunk = lane; chunk < d / 8; chunk += blockDim.x) {
@@ -79,7 +79,7 @@ __global__ void fused(const __nv_bfloat16* x, const __nv_bfloat16* residual,
   using Reduce = cub::BlockReduce<float, 1024>;
   __shared__ Reduce::TempStorage scratch;
   __shared__ float inv;
-  float total = Reduce(scratch).Reduce(sum, cub::Sum(), blockDim.x);
+  float total = Reduce(scratch).Sum(sum, blockDim.x);
   if (lane == 0) inv = rsqrtf(total / (float)d + eps);
   __syncthreads();
   for (int chunk = lane; chunk < d / 8; chunk += blockDim.x) {
