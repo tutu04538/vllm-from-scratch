@@ -1,10 +1,14 @@
 # 001 单卡真实 decoder block 验收
 
+八卡单层见 [002](002.md)，43 层连续生成与 CUDA Graph 的验收和复跑命令见 [003](003.md)。同机固定短负载和 seed42 长负载的吞吐、TTFT、TPOT、KV 容量对照与复现命令见 [004](004.md)。
+
 2026-12-02 在 NSSL-5090X8 的一张 RTX 5090 上完成。使用 DeepSeek-V4-Flash-0731 官方权重，revision `7872f01b1d1fe23eabc4c98b48bffcef5a386062`。环境为 vLLM 0.28.0、FlashInfer 0.6.18、PyTorch 2.13.0+cu130、驱动 590.44.01。仓库分支为 `5090-dpsk-0731`。
+
+当前工作树已将 001 运行路径迁移为独立实现，八卡复验、依赖来源和最终环境见 [002 八卡验收](002.md)。下表记录首次 001 验收。
 
 ## 比较的是哪两个 block
 
-自研入口在 `minivllm/models/dsv4_block/block.py`。它按原始层号只加载一个 block 的官方权重，组织 mHC、attention、router、共享专家和 256 个 MXFP4 路由专家，管理每个请求的 KV、压缩状态和追加位置。attention 的 FP8 投影走 DeepGEMM，稀疏 MLA 走 FlashInfer SM120，专家经 repack 后走 grouped Marlin。mHC、压缩、量化、投影和专家计算复用已安装的底层算子。该模块直接接收和返回 BF16 的 `[tokens, 4, 4096]`，可以脱离 vLLM 引擎单独调用。
+自研入口在 `minivllm/models/dsv4_block/block.py`。它按原始层号只加载一个 block 的官方权重，组织 mHC、attention、router、共享专家和 256 个 MXFP4 路由专家，管理每个请求的 KV、压缩状态和追加位置。attention 的 FP8 投影走 DeepGEMM，稀疏 MLA 走 FlashInfer SM120，专家经 repack 后走 grouped Marlin。当前版本使用仓库内的 mHC、压缩、量化与 Marlin 算子，FP8 矩阵计算和稀疏 MLA 分别使用独立 DeepGEMM 和 FlashInfer。该模块直接接收和返回 BF16 的 `[tokens, 4, 4096]`，可以脱离 vLLM 引擎单独调用。
 
 参考端用 vLLM eager 加载包含官方第 0、2、3 层的缩小模型，将它们依次映射到参考模型内的 0、1、2 层，并相应调整 hash 层数和压缩配置。hook 在层入口物化 mHC 残差，把同一份输入交给参考层和自研层。因此实验能检查给定 hidden states 和历史时的单层行为；这里的深层输入来自三层参考模型。参考端使用 FP8 KV、FP8 indexer KV、Marlin、单卡 64 个 Q 头。
 
@@ -30,7 +34,7 @@
 ```bash
 cd /data/syh/infra/vllm-from-scratch
 source ../stage1/tp8-sm120-8heads-fi0618/activate.sh
-export PYTHONPATH="$PWD" CUDA_VISIBLE_DEVICES=0 VLLM_ENABLE_V1_MULTIPROCESSING=0
+export PYTHONPATH="$PWD" CUDA_VISIBLE_DEVICES=0
 A=/data/syh/infra/stage1/dsv4-001
 M=/data/syh/models/DeepSeek-V4-Flash-0731
 B=benchmarks/dsv4_block
@@ -42,11 +46,11 @@ done
 python "$B/check_experts.py" "$M" "$R/experts.json" 2
 ```
 
-要重录参考，可用同一环境另建目录，运行以下两条命令后，把重放命令中的 `"$A/oracle"` 换成 `"$R/oracle"`。
+参考录制工具已归档于服务器的 001 数据目录，并可从提交 `625c114` 的 `benchmarks/dsv4_block/capture_reference.py` 取回。仅重录 vLLM 对照数据时需要它。另建目录，运行以下两条命令后，把重放命令中的 `"$A/oracle"` 换成 `"$R/oracle"`。
 
 ```bash
 python "$B/prepare_reference.py" "$M" "$R/oracle-model"
-python "$B/capture_reference.py" "$R/oracle-model" "$R/oracle"
+VLLM_ENABLE_V1_MULTIPROCESSING=0 python "$A/capture_reference.py" "$R/oracle-model" "$R/oracle"
 ```
 
 每个 `oracle/<层号>/NNNN.pt` 保存输入、位置、token IDs 和 vLLM 中间张量。以位置 0 开头的文件可以空缓存独立重放，后续 decode 文件须从所属 prefill 开始顺序执行。结果包附有第 2 层最短的一组 prefill 和两步 decode；解压后可用 `python "$B/replay.py" "$M" <解压目录>/sample "$R" 2` 单独复验。

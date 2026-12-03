@@ -249,6 +249,8 @@ class SchedulerConfig:
     # （见 `resolve_async_scheduling`）；显式 True/False 就用用户给的值。
     async_scheduling: bool | None = None
 
+    scheduler_reserve_full_isl: bool = False
+
     def __post_init__(self):
         if self.max_num_seqs <= 0:
             raise ValueError(f"max_num_seqs 必须为正，收到 {self.max_num_seqs}")

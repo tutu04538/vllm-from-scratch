@@ -2,31 +2,20 @@
 
 from types import SimpleNamespace
 
+import deep_gemm
 import torch
 import torch.nn.functional as F
+from deep_gemm import fp8_fp4_mqa_logits
 from flashinfer.mla._sparse_mla_sm120 import _SparseMLAPagedAttentionRunner
-from vllm import _custom_ops as ops
-from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    deepgemm_post_process_fp8_weight_block,
-)
-from vllm.models.common.ops import fused_q_kv_rmsnorm
-from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
-    compress_norm_rope_store_triton,
-)
-from vllm.models.deepseek_v4.common.ops.fused_indexer_q import (
-    fused_indexer_q_rope_quant,
-)
-from vllm.models.deepseek_v4.common.ops.save_partial_states import save_partial_states
-from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
-from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
-    compute_fp8_einsum_recipe,
-    deep_gemm_fp8_o_proj,
-)
-from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (
-    compress_norm_rope_store_cutedsl,
-)
-from vllm.utils.deep_gemm import fp8_fp4_mqa_logits
+
+from .kernels.compress_cute import compress_norm_rope_store_cutedsl
+from .kernels.fp8 import rope_cache, weight_layout
+from .kernels.fused_compress_quant_cache import compress_norm_rope_store_triton
+from .kernels.fused_indexer_q import fused_indexer_q_rope_quant
+from .kernels.inverse_rope import fused_inv_rope_fp8_quant
+from .kernels.native import native_ops
+from .kernels.qkv_norm import fused_q_kv_rmsnorm
+from .kernels.save_partial_states import save_partial_states
 
 
 class Attention:
@@ -35,35 +24,17 @@ class Attention:
         self.pool_weights = {}
         self.r = self.c["compress_ratios"][layer]
         c = self.c
-        rope_config = SimpleNamespace(
-            **c,
-            rope_parameters=dict(
-                c["rope_scaling"], rope_type=c["rope_scaling"]["type"]
-            ),
-        )
-        with set_current_vllm_config(VllmConfig()), torch.device(weights.device):
-            rope = build_deepseek_v4_rope(
-                rope_config,
-                head_dim=512,
-                rope_head_dim=64,
-                max_position_embeddings=capacity,
-                compress_ratio=self.r,
-            )
-        self.trig = rope.cos_sin_cache.to(device=weights.device)
+        self.heads = c["num_attention_heads"] // weights.parallel.tp
+        self.groups = c["o_groups"] // weights.parallel.tp
+        self.trig = rope_cache(c, self.r, capacity, weights.device)
         self.runner = _SparseMLAPagedAttentionRunner(
             device=torch.device(weights.device)
         )
-        wo, scale = deepgemm_post_process_fp8_weight_block(
-            weights["attn.wo_a.weight"],
-            weights["attn.wo_a.scale"],
-            (128, 128),
-            True,
-            True,
-            c["o_groups"],
+        self.wo = weight_layout(
+            weights["attn.wo_a.weight"], weights["attn.wo_a.scale"], self.groups
         )
-        self.wo = SimpleNamespace(weight=wo, weight_scale=scale)
 
-    def pool(self, name, x, pos, cache, dim):
+    def pool(self, name, x, pos, cache, dim, batch=None):
         r = self.r
         width = dim * (2 if r == 4 else 1)
         state_page = 8 if r == 128 else 64
@@ -87,7 +58,7 @@ class Attention:
             ape=self.w[name + ".ape"],
             positions=pos,
             state_cache=state,
-            slot_mapping=pos,
+            slot_mapping=pos if batch is None else batch.slots,
             block_size=state_page,
             state_width=width,
             compress_ratio=r,
@@ -101,17 +72,25 @@ class Attention:
         store(
             state_cache=state,
             num_actual=len(pos),
-            token_to_req_indices=torch.zeros_like(pos, dtype=torch.int32),
+            token_to_req_indices=torch.zeros_like(pos, dtype=torch.int32)
+            if batch is None
+            else batch.rows,
             positions=pos,
-            slot_mapping=pos,
-            block_table=torch.arange(len(state), device=x.device, dtype=torch.int32)[
-                None
-            ],
+            slot_mapping=pos if batch is None else batch.slots,
+            block_table=(
+                torch.arange(len(state), device=x.device, dtype=torch.int32)[None]
+                if batch is None
+                else batch.state_tables[state_page]
+            ),
             block_size=state_page,
             state_width=width,
             cos_sin_cache=self.trig,
             kv_cache=cache.compressed.data if dim == 512 else cache.index_pages,
-            k_cache_metadata=SimpleNamespace(slot_mapping=pos // r),
+            k_cache_metadata=SimpleNamespace(
+                slot_mapping=pos // r
+                if batch is None
+                else batch.compressed_slots(r, dim)
+            ),
             pdl_kwargs=flags,
             head_dim=dim,
             rope_head_dim=64,
@@ -147,10 +126,7 @@ class Attention:
             if isinstance(q, tuple):
                 q = q[0]
             if len(pos) == 1:
-                from vllm.model_executor.layers.sparse_attn_indexer import (
-                    RADIX_TOPK_WORKSPACE_SIZE,
-                )
-                from vllm.utils.deep_gemm import (
+                from deep_gemm import (
                     fp8_fp4_paged_mqa_logits,
                     get_paged_mqa_logits_metadata,
                 )
@@ -174,10 +150,8 @@ class Attention:
                 if trace.get("measure_cutoff", False):
                     trace["index_cutoff"] = self.cutoff(scores[-1, :count], width)
                 ids = torch.empty((1, width), device=x.device, dtype=torch.int32)
-                scratch = torch.empty(
-                    RADIX_TOPK_WORKSPACE_SIZE, device=x.device, dtype=torch.uint8
-                )
-                torch.ops._C.persistent_topk(
+                scratch = torch.empty(1024 * 1024, device=x.device, dtype=torch.uint8)
+                native_ops().persistent_topk(
                     scores, lengths, ids, scratch, width, scores.size(1)
                 )
                 return ids, available.int().clamp_max(width)
@@ -203,7 +177,7 @@ class Attention:
             if trace.get("measure_cutoff", False):
                 trace["index_cutoff"] = self.cutoff(scores[-1, :count], width)
             ids = torch.full((len(pos), width), -1, dtype=torch.int32, device=x.device)
-            ops.top_k_per_row_prefill(
+            native_ops().top_k_per_row_prefill(
                 scores,
                 begin,
                 finish,
@@ -225,23 +199,7 @@ class Attention:
         c, w = self.c, self.w
         start = cache.length
         end = start + len(x)
-        trace["qkv"] = w.projection("attn.qkv", x)
-        qa, kv = trace["qkv"].split((c["q_lora_rank"], c["head_dim"]), -1)
-        qr, kv = fused_q_kv_rmsnorm(
-            qa, kv, w["attn.q_norm.weight"], w["attn.kv_norm.weight"], c["rms_norm_eps"]
-        )
-        q = w.projection("attn.wq_b", qr).view(-1, 64, 512)
-        q = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-            q,
-            kv,
-            cache.swa.data.flatten(1),
-            pos,
-            pos,
-            self.trig,
-            64,
-            c["rms_norm_eps"],
-            cache.swa.page_size,
-        )
+        q, qr = self.project_input(x, pos, pos, cache, trace)
         window = c["sliding_window"]
         lens = (pos + 1).clamp_max(window).int()
         offset = torch.arange(window, device=x.device)
@@ -274,23 +232,45 @@ class Attention:
             **opts,
         )
         trace.update(q_last=q[-1], mla_last=out[-1], swa_slots=swa[-1, : int(lens[-1])])
-        recipe, tma = compute_fp8_einsum_recipe()
+        return self.project_output(x, out, pos, trace)
 
-        def project_out(z):
-            trace["wo_b_input_last"] = z[-1]
-            return w.projection("attn.wo_b", z)
+    def project_input(self, x, pos, slots, cache, trace):
+        w, c = self.w, self.c
+        trace["qkv"] = w.projection("attn.qkv", x)
+        qa, kv = trace["qkv"].split((c["q_lora_rank"], c["head_dim"]), -1)
+        qr, kv = fused_q_kv_rmsnorm(
+            qa, kv, w["attn.q_norm.weight"], w["attn.kv_norm.weight"], c["rms_norm_eps"]
+        )
+        q = w.projection("attn.wq_b", qr).view(-1, self.heads, 512)
+        q = native_ops().fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+            q,
+            kv,
+            cache.swa.data.flatten(1),
+            slots,
+            pos,
+            self.trig,
+            self.heads,
+            c["rms_norm_eps"],
+            cache.swa.page_size,
+        )
+        return q, qr
 
-        return deep_gemm_fp8_o_proj(
+    def project_output(self, x, out, pos, trace):
+        w, c = self.w, self.c
+        fp8, scales = fused_inv_rope_fp8_quant(
             out,
             pos,
             self.trig,
-            self.wo,
-            project_out,
-            n_groups=8,
+            n_groups=self.groups,
             heads_per_group=8,
             nope_dim=448,
             rope_dim=64,
-            o_lora_rank=1024,
-            einsum_recipe=recipe,
-            tma_aligned_scales=tma,
+            tma_aligned_scales=True,
         )
+        z = x.new_empty((len(x), self.groups, c["o_lora_rank"]))
+        deep_gemm.fp8_einsum(
+            "bhr,hdr->bhd", (fp8, scales), self.wo, z, recipe=(1, 1, 128)
+        )
+        flat = z.flatten(1)
+        trace["wo_b_input_last"] = flat[-1]
+        return w.parallel.sum_tp(w.projection("attn.wo_b", flat))

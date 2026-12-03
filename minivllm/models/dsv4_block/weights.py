@@ -3,22 +3,19 @@
 import json
 from collections import defaultdict
 from pathlib import Path
-from types import SimpleNamespace
 
+import deep_gemm
 import torch
 from safetensors import safe_open
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    deepgemm_post_process_fp8_weight_block,
-    per_token_group_quant_fp8_packed_for_deepgemm,
-)
-from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
-    prepare_moe_mxfp4_layer_for_marlin,
-)
-from vllm.utils.deep_gemm import fp8_gemm_nt
+
+from .kernels import experts
+from .kernels.fp8 import activate, weight_layout
+from .parallel import LayerParallel
 
 
 class LayerWeights:
-    def __init__(self, model, layer, device):
+    def __init__(self, model, layer, device, parallel=None):
+        self.parallel = parallel or LayerParallel()
         model = Path(model)
         self.config = json.loads((model / "config.json").read_text())
         if not 0 <= layer < self.config["num_hidden_layers"]:
@@ -28,8 +25,15 @@ class LayerWeights:
         ]
         prefix = f"layers.{layer}."
         files = defaultdict(list)
+        self.local_experts = self.parallel.experts(self.config["n_routed_experts"])
         for name, shard in index.items():
             if name.startswith(prefix):
+                key = name[len(prefix) :]
+                if (
+                    key.startswith("ffn.experts.")
+                    and int(key.split(".")[2]) not in self.local_experts
+                ):
+                    continue
                 files[shard].append(name)
         if not files:
             raise ValueError(f"no weights for {prefix}")
@@ -39,13 +43,41 @@ class LayerWeights:
             with safe_open(model / shard, framework="pt") as reader:
                 for name in names:
                     short = name[len(prefix) :]
-                    value = reader.get_tensor(name)
+                    axis = None
+                    if short == "attn.attn_sink" or short.startswith(
+                        (
+                            "attn.wq_b.",
+                            "attn.wo_a.",
+                            "ffn.shared_experts.w1.",
+                            "ffn.shared_experts.w3.",
+                        )
+                    ):
+                        axis = 0
+                    if short.startswith(("attn.wo_b.", "ffn.shared_experts.w2.")):
+                        axis = 1
+                    raw = reader.get_slice(name)
+                    shape = raw.get_shape()
+                    span = None
+                    if axis is None or self.parallel.tp == 1:
+                        value = reader.get_tensor(name)
+                    else:
+                        size, rem = divmod(shape[axis], self.parallel.tp)
+                        if rem:
+                            raise ValueError(f"{name} cannot be sharded evenly")
+                        start = self.parallel.shard * size
+                        span = [start, start + size]
+                        selection = [slice(None)] * len(shape)
+                        selection[axis] = slice(*span)
+                        value = raw[tuple(selection)].contiguous()
                     self.tensors[short] = value.to(device)
                     self.manifest[name] = {
                         "local": short,
                         "shard": shard,
                         "dtype": str(value.dtype),
-                        "shape": list(value.shape),
+                        "shape": shape,
+                        "local_shape": list(value.shape),
+                        "axis": axis,
+                        "span": span,
                     }
         self.prefix = prefix
         self.device = device
@@ -67,45 +99,36 @@ class LayerWeights:
 
     def projection(self, name, x):
         if name not in self.fp8:
-            self.fp8[name] = deepgemm_post_process_fp8_weight_block(
-                self[name + ".weight"], self[name + ".scale"], (128, 128), True
+            self.fp8[name] = weight_layout(
+                self[name + ".weight"], self[name + ".scale"]
             )
         weight, scales = self.fp8[name]
-        activations = per_token_group_quant_fp8_packed_for_deepgemm(x.contiguous(), 128)
         out = x.new_empty((x.shape[0], weight.shape[0]))
-        fp8_gemm_nt(activations, (weight, scales), out, is_deep_gemm_e8m0_used=True)
+        deep_gemm.fp8_gemm_nt(
+            activate(x), (weight, scales), out, disable_ue8m0_cast=False
+        )
         return out
 
     def pack_experts(self):
-        def stacked(suffix):
-            return torch.stack(
-                [
-                    self[f"ffn.experts.{i}.{suffix}"].view(torch.uint8)
-                    for i in range(self.config["n_routed_experts"])
-                ]
+        layers = [[], [], [], []]
+
+        def take(expert, proj, kind):
+            key = f"ffn.experts.{expert}.{proj}.{kind}"
+            self.manifest[self.prefix + key].update(
+                expert=expert,
+                local_expert=expert - self.local_experts.start,
+                target=("marlin_w2" if proj == "w2" else "marlin_w13") + "_" + kind,
+                projection=proj,
             )
+            return self.tensors.pop(key)
 
-        def gate_up(suffix):
-            return torch.cat([stacked("w1." + suffix), stacked("w3." + suffix)], dim=1)
-
-        packed = prepare_moe_mxfp4_layer_for_marlin(
-            SimpleNamespace(params_dtype=torch.bfloat16),
-            gate_up("weight"),
-            stacked("w2.weight"),
-            gate_up("scale"),
-            stacked("w2.scale"),
-            None,
-            None,
-        )
-        for k in list(self.tensors):
-            if k.startswith("ffn.experts."):
-                _, _, expert, projection, kind = k.split(".")
-                self.manifest[self.prefix + k].update(
-                    target=("marlin_w2" if projection == "w2" else "marlin_w13")
-                    + "_"
-                    + kind,
-                    expert=int(expert),
-                    projection=projection,
-                )
-                del self.tensors[k]
-        return packed[:4]
+        for expert in self.local_experts:
+            gate_up = torch.cat([take(expert, p, "weight") for p in ("w1", "w3")])
+            scales = torch.cat([take(expert, p, "scale") for p in ("w1", "w3")])
+            w13, s13 = experts.pack(gate_up, scales)
+            w2, s2 = experts.pack(
+                take(expert, "w2", "weight"), take(expert, "w2", "scale")
+            )
+            for items, tensor in zip(layers, (w13, w2, s13, s2)):
+                items.append(tensor)
+        return tuple(torch.stack(items) for items in layers)

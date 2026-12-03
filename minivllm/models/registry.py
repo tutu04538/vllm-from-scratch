@@ -49,3 +49,7 @@ register_model("Qwen3DSparkModel")(Qwen3DSparkForCausalLM)
 # 这个字符串同时是 `init_speculator()` 选 `DFlash2Speculator` 的唯一依据（上游同一条判据）：
 # 方法仍是 `dflash`，没有 `method="dflash2"`。
 register_model("DFlash2DraftModel")(DFlash2Qwen3ForCausalLM)
+
+from .deepseek_v4 import DeepseekV4ForCausalLM  # noqa: E402
+
+register_model("DeepseekV4ForCausalLM")(DeepseekV4ForCausalLM)

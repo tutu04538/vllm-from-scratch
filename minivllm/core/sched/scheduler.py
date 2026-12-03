@@ -99,6 +99,7 @@ class Scheduler:
         self.draft_slots = (speculative_config.max_num_new_slots_for_drafting
                             if speculative_config is not None else 0)
         self.max_num_seqs = scheduler_config.max_num_seqs
+        self.scheduler_reserve_full_isl = scheduler_config.scheduler_reserve_full_isl
         # 两份预算的**起点**在本地数值相同（本关没有 encoder 预算），但含义不同：
         #   token budget：本轮 target 最多执行多少 query token（上游 max_num_scheduled_tokens）
         #   input budget：draft 第一遍工作区最多容纳多少行（上游 max_num_batched_tokens）
@@ -325,7 +326,8 @@ class Scheduler:
             new_blocks = self.kv_cache_manager.allocate_slots(
                 request, num_new_tokens, num_new_computed_tokens=num_new_computed_tokens,
                 new_computed_blocks=computed_blocks,
-                num_lookahead_tokens=self.num_lookahead_tokens)
+                num_lookahead_tokens=self.num_lookahead_tokens,
+                full_sequence_must_fit=self.scheduler_reserve_full_isl)
             if new_blocks is None:
                 # 分配失败**什么都不改**：请求留在 waiting，下一轮再看（不许半个成功的块表）
                 break

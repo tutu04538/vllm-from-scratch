@@ -1,0 +1,101 @@
+"""Eight-rank acceptance for full-model decode graphs, eager logits and scheduling."""
+
+import argparse
+import gzip
+import json
+import os
+import time
+from datetime import timedelta
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+from minivllm.config import ModelConfig
+from minivllm.model_loader import get_model
+from minivllm.models.dsv4_block.parallel import LayerParallel
+from minivllm.worker.gpu.dsv4_runner import CAPTURE_SIZES, DeepseekV4Runner
+
+
+def error(x, y):
+    a, b = x.float(), y.float()
+    return {
+        "relative_rms": float((a - b).norm() / b.norm().clamp_min(1e-12)),
+        "max_abs": float((a - b).abs().max()),
+        "mean_abs": float((a - b).abs().mean()),
+    }
+
+
+def write(path, record):
+    path.write_text(json.dumps(record, indent=2))
+
+
+@torch.inference_mode()
+def main(args):
+    rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
+    try:
+        p = LayerParallel.eight_gpu()
+        t = args.output
+        t.mkdir(parents=True, exist_ok=True)
+        cfg = ModelConfig(
+            model=str(args.model),
+            max_model_len=args.max_len,
+            hf_config=json.loads((args.model / "config.json").read_text()),
+        )
+        model = get_model(
+            cfg, device, layer_parallel=p, num_blocks=args.blocks, max_requests=128
+        )
+        with gzip.open(t / f"weights-{rank}.json.gz", "wt") as f:
+            json.dump(model.audit, f)
+        mem = {
+            "loaded": torch.cuda.memory_allocated(),
+            "free_after_load": torch.cuda.mem_get_info()[0],
+            "peak_load": torch.cuda.max_memory_allocated(),
+            "cache_blocks": args.blocks,
+        }
+        runner = DeepseekV4Runner(model, max_tokens=256)
+        captured = {}
+        for n in reversed(CAPTURE_SIZES):
+            start = time.perf_counter()
+            runner.capture([n])
+            captured[n] = {
+                "seconds": time.perf_counter() - start,
+                "free": torch.cuda.mem_get_info()[0],
+            }
+            if rank == 0:
+                write(t / "capture.json", captured)
+                print("captured", n, captured[n], flush=True)
+        from full_cases import verify
+
+        result = verify(args, p, model, runner)
+        mem["peak_final"] = torch.cuda.max_memory_allocated()
+        write(
+            t / f"rank-{rank}.json",
+            dict(
+                memory=mem,
+                replays=dict(runner.replays),
+                eager=dict(runner.eager),
+                **result,
+            ),
+        )
+        dist.barrier()
+        if rank == 0:
+            print("VERIFIED", flush=True)
+    finally:
+        if "runner" in locals():
+            runner.close()
+        if "p" in locals():
+            dist.destroy_process_group(p.group)
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("model", "oracle", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--max-len", type=int, default=9216)
+    parser.add_argument("--blocks", type=int, default=150)
+    main(parser.parse_args())

@@ -1,0 +1,86 @@
+"""Run greedy DeepSeek V4 completions on two TP4 replicas sharing EP8."""
+
+import argparse
+import json
+import os
+from datetime import timedelta
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+from tokenizers import Tokenizer
+
+from .config import ModelConfig
+from .engine.deepseek_v4 import DeepseekV4Engine
+from .model_loader import get_model
+from .models.dsv4_block.parallel import LayerParallel
+from .worker.gpu.dsv4_runner import DeepseekV4Runner
+
+
+@torch.inference_mode()
+def generate(args):
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
+    parallel = runner = None
+    try:
+        parallel = LayerParallel.eight_gpu()
+        tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
+        prompts = [tokenizer.encode(s).ids for s in args.prompt]
+        if args.max_tokens < 1 or any(not ids or len(ids) >= 9216 for ids in prompts):
+            raise ValueError(
+                "supply 1..9215 prompt tokens and a positive output budget"
+            )
+        config = ModelConfig(
+            model=str(args.model),
+            max_model_len=9216,
+            hf_config=json.loads((args.model / "config.json").read_text()),
+        )
+        blocks = 150
+        model = get_model(
+            config, device, layer_parallel=parallel, num_blocks=blocks, max_requests=128
+        )
+        runner = DeepseekV4Runner(model)
+        if not args.eager:
+            runner.capture()
+        engine = DeepseekV4Engine(runner, blocks)
+        for i, ids in enumerate(prompts):
+            if i % 2 == parallel.replica:
+                engine.submit(str(i), ids, max_tokens=args.max_tokens)
+        generated = {}
+        while True:
+            events, info = engine.step(allow_graph=not args.eager)
+            if info["done"]:
+                break
+            gathered = [None] * parallel.world
+            dist.all_gather_object(gathered, events if parallel.shard == 0 else [])
+            if parallel.rank != 0:
+                continue
+            # One writer keeps interleaved token streams valid JSON Lines.
+            for replica_events in gathered:
+                for event in replica_events:
+                    key = event["request_id"]
+                    history = generated.setdefault(key, [])
+                    history.extend(event["token_ids"])
+                    if event["finish_reason"]:
+                        event["text"] = tokenizer.decode(history)
+                        event["completion_tokens"] = len(history)
+                    print(json.dumps(event, ensure_ascii=False), flush=True)
+        dist.barrier()
+    finally:
+        if runner is not None:
+            runner.close()
+        if parallel is not None:
+            dist.destroy_process_group(parallel.group)
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("--prompt", action="append", required=True)
+    parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument(
+        "--eager", action="store_true", help="disable decode graph capture and replay"
+    )
+    generate(parser.parse_args())

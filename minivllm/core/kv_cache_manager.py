@@ -153,7 +153,8 @@ class KVCacheManager:
 
     def allocate_slots(self, request, num_new_tokens: int, num_new_computed_tokens: int = 0,
                        new_computed_blocks: KVCacheBlocks | None = None,
-                       num_lookahead_tokens: int = 0) -> KVCacheBlocks | None:
+                       num_lookahead_tokens: int = 0, *,
+                       full_sequence_must_fit: bool = False) -> KVCacheBlocks | None:
         """给"算到 `num_computed_tokens + num_new_computed_tokens + num_new_tokens`"申请槽位。
 
         `num_lookahead_tokens` 是**额外**预留的槽位数：提议者会往 target 本轮 query 之外的
@@ -179,8 +180,16 @@ class KVCacheManager:
             # 上下文快满时 lookahead 会被截掉——proposer 那边有对应的检查，不会越界写
             num_tokens_need_slot = min(num_tokens_need_slot, self.max_model_len)
 
+        # Admission checks the full known history of a waiting or preempted
+        # request, but physically allocates only this chunk and its lookahead.
+        fit_tokens = num_tokens_need_slot
+        if full_sequence_must_fit:
+            history = request.num_tokens
+            if self.max_model_len is not None:
+                history = min(history, self.max_model_len)
+            fit_tokens = max(fit_tokens, history)
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-            request.request_id, num_tokens_need_slot, computed_blocks)
+            request.request_id, fit_tokens, computed_blocks)
         if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
             return None                                     # 原子失败：什么都没改
 

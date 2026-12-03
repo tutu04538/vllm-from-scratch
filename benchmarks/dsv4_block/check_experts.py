@@ -34,14 +34,8 @@ def check(model, layer):
         with safe_open(model / mapping[k], framework="pt") as f:
             return f.get_tensor(k).cuda()
 
-    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-        marlin_make_workspace_new,
-    )
-    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
-        apply_fp4_marlin_linear,
-    )
+    from minivllm.models.dsv4_block.kernels import experts
 
-    workspace = marlin_make_workspace_new(torch.device("cuda"))
     checked_values = 0
     weights = {}
     samples = []
@@ -87,8 +81,20 @@ def check(model, layer):
             columns = [0, 1, 31, 32, k - 1]
             probe = torch.zeros(len(columns), k, dtype=torch.bfloat16, device="cuda")
             probe[torch.arange(len(columns)), columns] = 1
-            actual = apply_fp4_marlin_linear(
-                probe, packed[e], scales[e], None, workspace, n, k
+            ids = torch.zeros((len(columns), 1), device=probe.device, dtype=torch.int32)
+            gates = torch.ones_like(ids, dtype=torch.float32)
+            aligned = experts.align(ids, 1, 8, None)
+            actual = experts.gemm(
+                probe,
+                packed[e : e + 1],
+                scales[e : e + 1],
+                b.workspace,
+                aligned,
+                gates,
+                8,
+                1,
+                False,
+                n,
             )
             torch.testing.assert_close(actual, expected[:, columns].T, rtol=0, atol=0)
             checked_values += actual.numel()

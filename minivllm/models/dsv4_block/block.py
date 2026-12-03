@@ -2,22 +2,22 @@
 
 import torch
 import torch.nn.functional as F
-from vllm.model_executor.kernels.mhc.tilelang import (
+
+from .attention import Attention
+from .cache import RequestCache
+from .kernels import experts
+from .kernels.mhc import (
     mhc_fused_post_pre_tilelang,
     mhc_post_tilelang,
     mhc_pre_tilelang,
 )
-from vllm.model_executor.layers.fused_moe.activation import ApplyMoEActivationConfig
-from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
-from vllm.scalar_type import scalar_types
-
-from .attention import Attention
-from .cache import RequestCache
+from .kernels.native import native_ops
+from .parallel import LayerParallel
 from .weights import LayerWeights
 
 
 class DeepSeekV4Block:
-    def __init__(self, model, layer, capacity=2304, device="cuda:0"):
+    def __init__(self, model, layer, capacity=2304, device="cuda:0", parallel=None):
         if capacity < 1:
             raise ValueError("capacity must be positive")
         device = torch.device(device)
@@ -28,7 +28,8 @@ class DeepSeekV4Block:
         if torch.cuda.get_device_capability(device) != (12, 0):
             raise ValueError("this block targets the SM120 sparse MLA backend")
         self.layer, self.capacity = layer, capacity
-        self.w = LayerWeights(model, layer, device)
+        self.parallel = parallel or LayerParallel()
+        self.w = LayerWeights(model, layer, device, self.parallel)
         self.w.merge("attn.qkv", "attn.wq_a", "attn.wkv")
         self.w.merge(
             "ffn.shared_experts.gate_up",
@@ -47,6 +48,19 @@ class DeepSeekV4Block:
         table = self.w.tensors.get("ffn.gate.tid2eid")
         self.hash_table = None if table is None else table.int()
         self.packed = self.w.pack_experts()
+        self.workspace = torch.zeros(
+            torch.cuda.get_device_properties(device).multi_processor_count * 4,
+            dtype=torch.int32,
+            device=device,
+        )
+        self.ownership = None
+        if self.parallel.world > 1:
+            count = self.c["n_routed_experts"]
+            owned = self.w.local_experts
+            self.ownership = torch.full((count,), -1, device=device, dtype=torch.int32)
+            self.ownership[owned.start : owned.stop] = torch.arange(
+                len(owned), device=device, dtype=torch.int32
+            )
 
     def new_cache(self):
         return RequestCache(self.capacity, self.attn.r, self.w.device, self.layer)
@@ -71,40 +85,66 @@ class DeepSeekV4Block:
         gate = self.w["ffn.gate.weight"]
         # vLLM GateLinear uses the BF16 linear fallback on this SM120 path.
         logits = F.linear(x, gate).float()
-        from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
-            fused_topk_bias,
-        )
-
-        return fused_topk_bias(
-            hidden_states=x,
-            gating_output=logits,
-            scoring_func=self.c["scoring_func"],
-            e_score_correction_bias=self.w.tensors.get("ffn.gate.bias"),
-            topk=self.c["num_experts_per_tok"],
-            renormalize=True,
-            indices_type=torch.int32,
-            input_tokens=ids,
-            hash_indices_table=self.hash_table,
-            routed_scaling_factor=self.c["routed_scaling_factor"],
+        return experts.route(
+            logits,
+            ids,
+            self.hash_table,
+            self.w.tensors.get("ffn.gate.bias"),
+            self.c["num_experts_per_tok"],
+            self.c["routed_scaling_factor"],
         )
 
     def experts(self, x, weights, ids):
-        gate_up, down, gs, ds = self.packed
-        return fused_marlin_moe(
+        return experts.run(
             x,
-            gate_up,
-            down,
-            None,
-            None,
-            gs,
-            ds,
+            self.packed,
             weights,
             ids,
-            scalar_types.float4_e2m1f.id,
-            global_num_experts=self.c["n_routed_experts"],
-            activation_config=ApplyMoEActivationConfig(
-                clamp_limit=self.c["swiglu_limit"]
-            ),
+            self.c["n_routed_experts"],
+            self.ownership,
+            self.workspace,
+            self.c["swiglu_limit"],
+        )
+
+    def bridge(self, branch, hidden, post, mix, name):
+        c, w = self.c, self.w
+        return mhc_fused_post_pre_tilelang(
+            branch,
+            hidden,
+            post,
+            mix,
+            w[f"hc_{name}_fn"],
+            w[f"hc_{name}_scale"],
+            w[f"hc_{name}_base"],
+            c["rms_norm_eps"],
+            c["hc_eps"],
+            c["hc_eps"],
+            2.0,
+            c["hc_sinkhorn_iters"],
+            n_splits=1,
+            tile_n=1,
+            norm_weight=w[f"{name}_norm.weight"],
+            norm_eps=c["rms_norm_eps"],
+        )
+
+    def shared_partial(self, x):
+        limit = self.c["swiglu_limit"]
+        gate, up = self.w.projection("ffn.shared_experts.gate_up", x).chunk(2, -1)
+        act = torch.empty_like(gate, memory_format=torch.contiguous_format)
+        native_ops().silu_and_mul_with_clamp(
+            act, torch.cat((gate, up), -1), limit, 1.0, 0.0
+        )
+        return self.w.projection("ffn.shared_experts.w2", act)
+
+    def _participate_empty(self, hidden, profile=None):
+        x = hidden.new_empty((0, self.c["hidden_size"]))
+        shape = (0, self.c["num_experts_per_tok"])
+        self.parallel.routed(
+            x,
+            x.new_empty(shape, dtype=torch.float32),
+            x.new_empty(shape, dtype=torch.int32),
+            self.experts,
+            profile,
         )
 
     @torch.inference_mode()
@@ -129,12 +169,14 @@ class DeepSeekV4Block:
             raise ValueError(
                 "hidden must be a BF16 [tokens, hc_mult, hidden_size] tensor"
             )
-        if (
-            ids.shape != (len(hidden),)
-            or positions.shape != ids.shape
-            or not len(hidden)
-        ):
+        if ids.shape != (len(hidden),) or positions.shape != ids.shape:
             raise ValueError("expected one token ID and position for every valid row")
+        if not len(hidden):
+            if self.parallel.world > 1:
+                self._participate_empty(
+                    hidden, None if trace is None else trace.get("ep_profile")
+                )
+            return hidden.clone()
         if not torch.equal(
             positions,
             torch.arange(
@@ -153,34 +195,12 @@ class DeepSeekV4Block:
         post, mix, x = self.pre(hidden, "attn")
         trace["attention_in"] = x
         attention = self.attn(x, positions, cache, trace)
-        c, w = self.c, self.w
-        residual, post, mix, x = mhc_fused_post_pre_tilelang(
-            attention,
-            hidden,
-            post,
-            mix,
-            w["hc_ffn_fn"],
-            w["hc_ffn_scale"],
-            w["hc_ffn_base"],
-            c["rms_norm_eps"],
-            c["hc_eps"],
-            c["hc_eps"],
-            2.0,
-            c["hc_sinkhorn_iters"],
-            n_splits=1,
-            tile_n=1,
-            norm_weight=w["ffn_norm.weight"],
-            norm_eps=c["rms_norm_eps"],
-        )
+        residual, post, mix, x = self.bridge(attention, hidden, post, mix, "ffn")
         weights, chosen = self.route(x, ids)
-        routed = self.experts(x, weights, chosen)
-        limit = self.c["swiglu_limit"]
-        gate, up = self.w.projection("ffn.shared_experts.gate_up", x).chunk(2, -1)
-        act = torch.empty_like(gate, memory_format=torch.contiguous_format)
-        torch.ops._C.silu_and_mul_with_clamp(
-            act, torch.cat((gate, up), -1), limit, 1.0, 0.0
+        routed = self.parallel.routed(
+            x, weights, chosen, self.experts, trace.get("ep_profile")
         )
-        shared = self.w.projection("ffn.shared_experts.w2", act)
+        shared = self.parallel.sum_tp(self.shared_partial(x))
         ffn = routed + shared
         out = mhc_post_tilelang(ffn, residual, post, mix)
         cache.length += len(hidden)
@@ -225,10 +245,22 @@ class DeepSeekV4Block:
                 torch.arange(state.length, state.length + n, device=positions.device),
             ):
                 raise ValueError("invalid request cache or positions")
+        if self.parallel.world > 1:
+            # All replicas schedule the same number of slots; lengths may be zero.
+            count = torch.tensor([len(caches)], device=hidden.device)
+            import torch.distributed as dist
+
+            maximum = count.clone()
+            dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
+            planned = int(maximum)
+        else:
+            planned = len(caches)
         out = torch.zeros_like(hidden)
         for row, (n, state) in enumerate(zip(lengths, caches)):
-            if n:
+            if n or self.parallel.world > 1:
                 out[row, :n] = self.forward(
                     hidden[row, :n], ids[row, :n], positions[row, :n], state
                 )
+        for _ in range(len(caches), planned):
+            self._participate_empty(hidden)
         return out

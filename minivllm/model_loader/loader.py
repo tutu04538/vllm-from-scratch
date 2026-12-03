@@ -38,6 +38,13 @@ def get_model_loader(model_config):
         f"也没有 model.safetensors.index.json（目录内容：{sorted(os.listdir(model_dir))}）")
 
 
-def get_model(model_config, device):
+def get_model(model_config, device, *, layer_parallel=None, num_blocks=None, max_requests=None):
     """构造并加载模型。**这是 Runner.load_model 唯一该调的函数。**"""
+    if layer_parallel is not None:
+        from ..models.registry import get_model_class
+        architectures = (model_config.hf_config or {}).get("architectures", [])
+        if architectures != ["DeepseekV4ForCausalLM"] or num_blocks is None or max_requests is None:
+            raise ValueError("the paged EP8 loader requires the DeepSeek V4 checkpoint and KV capacities")
+        return get_model_class(architectures[0])(model_config.model, layer_parallel, device,
+                                                model_config.max_model_len, num_blocks, max_requests)
     return get_model_loader(model_config).load_model(model_config, device)

@@ -21,6 +21,29 @@ def difference(actual, target):
     }
 
 
+def compare_cache(cache, trace, ref):
+    cache_diff = {}
+    for stem, pages in [("swa", cache.swa), ("compressed", cache.compressed)]:
+        if pages is None:
+            continue
+        slots = ref[stem + "_slots"].long()
+        local = trace["swa_slots"] if stem == "swa" else trace["compressed_ids"][-1]
+        local = local[local >= 0].long()
+        raw = pages.data.flatten(1)
+        ps = pages.page_size
+        page, offset = slots // ps, slots % ps
+        payload = raw[:, : ps * 576].view(-1, ps, 576)[page, offset]
+        scales = raw[:, ps * 576 :].view(-1, ps, 8)[page, offset, :7]
+        actual = torch.cat((payload, scales), -1)
+        cache_diff[stem] = {
+            "ordered": torch.equal(slots, local),
+            "slots_equal": torch.equal(slots.sort().values, local.sort().values),
+            "unequal_bytes": int((actual != ref[stem + "_bytes"]).sum()),
+            "bytes": actual.numel(),
+        }
+    return cache_diff
+
+
 @torch.inference_mode()
 def replay(args):
     block = DeepSeekV4Block(args.model, args.layer)
@@ -41,6 +64,23 @@ def replay(args):
                 order_cache = block.new_cache()
         trace = {"measure_cutoff": True}
         block.forward(ref["hidden"], ref["ids"], pos, cache, trace=trace)
+        if args.save_tp1 is not None:
+            folder = args.save_tp1 / str(args.layer)
+            folder.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    k: trace[k].cpu()
+                    for k in (
+                        "out",
+                        "attention",
+                        "ffn",
+                        "expert_ids",
+                        "routed",
+                        "shared",
+                    )
+                },
+                folder / f.name,
+            )
         diff = {
             key: difference(trace[key], ref[key])
             for key in (
@@ -66,25 +106,7 @@ def replay(args):
             boundary = scores.topk(k + 1, dim=1).values
             gap = boundary[:, k - 1] - boundary[:, k]
             cutoff = {"min": gap.min().item(), "median": gap.median().item()}
-        cache_diff = {}
-        for stem, pages in [("swa", cache.swa), ("compressed", cache.compressed)]:
-            if pages is None:
-                continue
-            slots = ref[stem + "_slots"].long()
-            local = trace["swa_slots"] if stem == "swa" else trace["compressed_ids"][-1]
-            local = local[local >= 0].long()
-            raw = pages.data.flatten(1)
-            ps = pages.page_size
-            page, offset = slots // ps, slots % ps
-            payload = raw[:, : ps * 576].view(-1, ps, 576)[page, offset]
-            scales = raw[:, ps * 576 :].view(-1, ps, 8)[page, offset, :7]
-            actual = torch.cat((payload, scales), -1)
-            cache_diff[stem] = {
-                "ordered": torch.equal(slots, local),
-                "slots_equal": torch.equal(slots.sort().values, local.sort().values),
-                "unequal_bytes": int((actual != ref[stem + "_bytes"]).sum()),
-                "bytes": actual.numel(),
-            }
+        cache_diff = compare_cache(cache, trace, ref)
         # Expert ordering is immaterial if weights follow the same permutation.
         mismatch = (
             trace["expert_ids"].sort(1).values != ref["expert_ids"].sort(1).values
@@ -180,4 +202,5 @@ if __name__ == "__main__":
     parser.add_argument("reference", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("layer", type=int)
+    parser.add_argument("--save-tp1", type=Path)
     replay(parser.parse_args())
