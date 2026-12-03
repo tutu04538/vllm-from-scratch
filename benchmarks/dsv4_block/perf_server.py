@@ -14,7 +14,7 @@ from stream_service import Streams
 from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import DeepseekV4Engine
 from minivllm.model_loader import get_model
-from minivllm.models.dsv4_block.parallel import LayerParallel
+from minivllm.models.deepseek_v4.parallel import LayerParallel
 from minivllm.worker.gpu.dsv4_runner import DeepseekV4Runner
 
 

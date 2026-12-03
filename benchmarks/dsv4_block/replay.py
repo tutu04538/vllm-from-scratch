@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from minivllm.models.dsv4_block import DeepSeekV4Block
+from minivllm.models.deepseek_v4.block import DeepSeekV4Block
 
 
 def difference(actual, target):

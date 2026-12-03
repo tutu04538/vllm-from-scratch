@@ -13,7 +13,7 @@ import torch.distributed as dist
 
 from minivllm.config import ModelConfig
 from minivllm.model_loader import get_model
-from minivllm.models.dsv4_block.parallel import LayerParallel
+from minivllm.models.deepseek_v4.parallel import LayerParallel
 from minivllm.worker.gpu.dsv4_runner import CAPTURE_SIZES, DeepseekV4Runner
 
 

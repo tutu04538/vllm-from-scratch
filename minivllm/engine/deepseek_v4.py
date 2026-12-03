@@ -8,7 +8,7 @@ import torch.distributed as dist
 from ..config import CacheConfig, SchedulerConfig
 from ..core.kv_cache_manager import KVCacheManager
 from ..core.sched.scheduler import Scheduler
-from ..models.dsv4_block.paged import PAGE
+from ..models.deepseek_v4.paged import PAGE
 from ..outputs import ModelRunnerOutput
 from ..request import Request, RequestStatus
 from ..sampling_params import SamplingParams

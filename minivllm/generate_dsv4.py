@@ -13,7 +13,7 @@ from tokenizers import Tokenizer
 from .config import ModelConfig
 from .engine.deepseek_v4 import DeepseekV4Engine
 from .model_loader import get_model
-from .models.dsv4_block.parallel import LayerParallel
+from .models.deepseek_v4.parallel import LayerParallel
 from .worker.gpu.dsv4_runner import DeepseekV4Runner
 
 

@@ -12,8 +12,8 @@ from safetensors import safe_open
 
 class DeepseekV4ForCausalLM:
     def __init__(self, model, parallel, device, max_len, num_blocks, max_requests):
-        from .dsv4_block import DeepSeekV4Block
-        from .dsv4_block.paged import LayerCache
+        from .block import DeepSeekV4Block
+        from .paged import LayerCache
 
         parallel = replace(parallel, fp32_reduce=True)
         path = Path(model)
@@ -100,7 +100,7 @@ class DeepseekV4ForCausalLM:
             dist.all_gather_single(gathered, local)
             return gathered
 
-        from .dsv4_block.kernels.experts import run
+        from .kernels.experts import run
 
         total = run(
             send(x),
@@ -124,10 +124,10 @@ class DeepseekV4ForCausalLM:
 
     @torch.inference_mode()
     def forward(self, batch, layer_trace=None):
-        from ..layers.ops.layernorm import rms_norm
-        from .dsv4_block.kernels.mhc import mhc_post_tilelang
-        from .dsv4_block.kernels.mhc_tiles import hc_head_fuse_tilelang
-        from .dsv4_block.paged import paged_attention
+        from ...layers.ops.layernorm import rms_norm
+        from .kernels.mhc import mhc_post_tilelang
+        from .kernels.mhc_tiles import hc_head_fuse_tilelang
+        from .paged import paged_attention
 
         p = self.parallel
         local_ids = batch.ids.long() - p.shard * self.embed.shape[0]

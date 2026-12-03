@@ -8,7 +8,7 @@
 
 ## 比较的是哪两个 block
 
-自研入口在 `minivllm/models/dsv4_block/block.py`。它按原始层号只加载一个 block 的官方权重，组织 mHC、attention、router、共享专家和 256 个 MXFP4 路由专家，管理每个请求的 KV、压缩状态和追加位置。attention 的 FP8 投影走 DeepGEMM，稀疏 MLA 走 FlashInfer SM120，专家经 repack 后走 grouped Marlin。当前版本使用仓库内的 mHC、压缩、量化与 Marlin 算子，FP8 矩阵计算和稀疏 MLA 分别使用独立 DeepGEMM 和 FlashInfer。该模块直接接收和返回 BF16 的 `[tokens, 4, 4096]`，可以脱离 vLLM 引擎单独调用。
+自研入口在 `minivllm/models/deepseek_v4/block.py`。它按原始层号只加载一个 block 的官方权重，组织 mHC、attention、router、共享专家和 256 个 MXFP4 路由专家，管理每个请求的 KV、压缩状态和追加位置。attention 的 FP8 投影走 DeepGEMM，稀疏 MLA 走 FlashInfer SM120，专家经 repack 后走 grouped Marlin。当前版本使用仓库内的 mHC、压缩、量化与 Marlin 算子，FP8 矩阵计算和稀疏 MLA 分别使用独立 DeepGEMM 和 FlashInfer。该模块直接接收和返回 BF16 的 `[tokens, 4, 4096]`，可以脱离 vLLM 引擎单独调用。
 
 参考端用 vLLM eager 加载包含官方第 0、2、3 层的缩小模型，将它们依次映射到参考模型内的 0、1、2 层，并相应调整 hash 层数和压缩配置。hook 在层入口物化 mHC 残差，把同一份输入交给参考层和自研层。因此实验能检查给定 hidden states 和历史时的单层行为；这里的深层输入来自三层参考模型。参考端使用 FP8 KV、FP8 indexer KV、Marlin、单卡 64 个 Q 头。
 

@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from minivllm.models.dsv4_block import DeepSeekV4Block
+from minivllm.models.deepseek_v4.block import DeepSeekV4Block
 
 
 def unpack(data, scale):
@@ -34,7 +34,7 @@ def check(model, layer):
         with safe_open(model / mapping[k], framework="pt") as f:
             return f.get_tensor(k).cuda()
 
-    from minivllm.models.dsv4_block.kernels import experts
+    from minivllm.models.deepseek_v4.kernels import experts
 
     checked_values = 0
     weights = {}

@@ -12,9 +12,9 @@ import torch.distributed as dist
 from replay import compare_cache, difference
 from safetensors import safe_open
 
-from minivllm.models.dsv4_block import DeepSeekV4Block
-from minivllm.models.dsv4_block.kernels import experts
-from minivllm.models.dsv4_block.parallel import LayerParallel
+from minivllm.models.deepseek_v4.block import DeepSeekV4Block
+from minivllm.models.deepseek_v4.kernels import experts
+from minivllm.models.deepseek_v4.parallel import LayerParallel
 
 
 def gather_records(value, world):

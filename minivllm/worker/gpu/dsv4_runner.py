@@ -6,7 +6,7 @@ from math import ceil
 
 import torch
 
-from ...models.dsv4_block.paged import PAGE, PagedBatch
+from ...models.deepseek_v4.paged import PAGE, PagedBatch
 from .block_table import BlockTables
 from .input_batch import InputBuffers
 
