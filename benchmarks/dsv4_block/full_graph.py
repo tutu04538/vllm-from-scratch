@@ -56,7 +56,7 @@ def main(args):
             "peak_load": torch.cuda.max_memory_allocated(),
             "cache_blocks": args.blocks,
         }
-        runner = DeepseekV4Runner(model, max_tokens=256)
+        runner = DeepseekV4Runner(model, max_tokens=256, full_logits=True)
         captured = {}
         for n in reversed(CAPTURE_SIZES):
             start = time.perf_counter()

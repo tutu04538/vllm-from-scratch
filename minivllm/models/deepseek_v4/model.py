@@ -13,7 +13,6 @@ from safetensors import safe_open
 class DeepseekV4ForCausalLM:
     def __init__(self, model, parallel, device, max_len, num_blocks, max_requests):
         from .block import DeepSeekV4Block
-        from .paged import LayerCache
 
         parallel = replace(parallel, fp32_reduce=True)
         path = Path(model)
@@ -33,9 +32,14 @@ class DeepseekV4ForCausalLM:
         for i in range(self.config["num_hidden_layers"]):
             block = DeepSeekV4Block(path, i, max_len, device, parallel)
             self.blocks.append(block)
-            self.caches.append(
-                LayerCache(num_blocks, max_requests + 1, max_len, block.attn.r, device)
-            )
+            if block.attn.r:
+                block.attn.prepare_pool_weight(
+                    "attn.compressor", release_originals=True
+                )
+                if block.attn.r == 4:
+                    block.attn.prepare_pool_weight(
+                        "attn.indexer.compressor", release_originals=True
+                    )
 
         def weight(name, shard=False):
             with safe_open(path / index[name], framework="pt") as f:
@@ -85,6 +89,22 @@ class DeepseekV4ForCausalLM:
         }
         if self.audit["missing"] or self.audit["unexpected"]:
             raise ValueError("checkpoint coverage mismatch")
+
+        self.max_requests = max_requests
+        if num_blocks:
+            self.allocate_cache(num_blocks)
+
+    def allocate_cache(self, blocks):
+        from .layout import CacheLayout
+        from .paged import LayerCache
+
+        self.layout = CacheLayout(blocks, self.max_requests, self.max_len)
+        self.caches = [
+            LayerCache(self.layout, block.attn.r, self.device) for block in self.blocks
+        ]
+
+    def cache_bytes(self):
+        return self.layout.sizes([b.attn.r for b in self.blocks])
 
     def fixed_experts(self, block, x, weights, ids):
         # Each TP rank contributes one disjoint interval. Bucket padding makes
@@ -174,3 +194,16 @@ class DeepseekV4ForCausalLM:
         )
         dist.all_gather_single(shards.flatten(0, 1), partial, group=self.parallel.group)
         return shards.transpose(0, 1).reshape(len(hidden), -1).float()
+
+    def greedy(self, hidden):
+        scores, local_ids = F.linear(hidden, self.head).max(dim=1)
+        scores_and_ids = torch.stack((scores.float(), local_ids.float()))
+        gathered = scores_and_ids.new_empty((self.parallel.tp, *scores_and_ids.shape))
+        dist.all_gather_single(
+            gathered.flatten(0, 1), scores_and_ids, group=self.parallel.group
+        )
+        # Contiguous vocabulary shards are ordered by token ID. Argmax picks
+        # the lowest shard on ties, and Tensor.max picks its lowest local ID.
+        shard = gathered[:, 0].argmax(dim=0)
+        local_ids = gathered[:, 1].gather(0, shard[None]).flatten().long()
+        return shard * self.head.shape[0] + local_ids

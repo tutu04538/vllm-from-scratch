@@ -8,7 +8,7 @@ import torch.distributed as dist
 from ..config import CacheConfig, SchedulerConfig
 from ..core.kv_cache_manager import KVCacheManager
 from ..core.sched.scheduler import Scheduler
-from ..models.deepseek_v4.paged import PAGE
+from ..models.deepseek_v4.layout import PAGE
 from ..outputs import ModelRunnerOutput
 from ..request import Request, RequestStatus
 from ..sampling_params import SamplingParams
@@ -32,7 +32,7 @@ class DeepseekV4Engine:
             or not 0 < max_requests < runner.tables.max_num_reqs
         ):
             raise ValueError("scheduler does not fit the V2 input buffers")
-        if num_blocks != runner.model.caches[0].swa.data.size(0):
+        if num_blocks != runner.model.layout.blocks:
             raise ValueError("scheduler and model must share a physical page capacity")
         self.max_len = min(runner.model.max_len, (num_blocks - 1) * PAGE)
         self.kv = KVCacheManager(
@@ -79,7 +79,9 @@ class DeepseekV4Engine:
 
     def _release(self, key):
         if key in self.rows:
-            self.free_rows.appendleft(self.rows.pop(key))
+            owner = self.rows.pop(key)
+            self.runner.cache_tables.release_owner(owner)
+            self.free_rows.appendleft(owner)
         self.pages.pop(key, None)
 
     def cancel(self, key):
@@ -132,7 +134,13 @@ class DeepseekV4Engine:
         if not width:
             return [], dict(done=True, **sched_info)
         sampled, info = self.runner.step(
-            ids, pos, owners, rows=width, decode=not mixed, allow_graph=allow_graph
+            ids,
+            pos,
+            owners,
+            rows=width,
+            decode=not mixed,
+            allow_graph=allow_graph,
+            sample_rows=list(ends.values()) if mixed else None,
         )
         keys = list(plan.num_scheduled_tokens)
         chosen = sampled.tolist()

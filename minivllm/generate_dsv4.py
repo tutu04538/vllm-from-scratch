@@ -14,13 +14,14 @@ from .config import ModelConfig
 from .engine.deepseek_v4 import DeepseekV4Engine
 from .model_loader import get_model
 from .models.deepseek_v4.parallel import LayerParallel
-from .worker.gpu.dsv4_runner import DeepseekV4Runner
+from .worker.gpu.dsv4_memory import memory_snapshot, size_runner
 
 
 @torch.inference_mode()
 def generate(args):
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
+    initial = memory_snapshot(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     parallel = runner = None
     try:
@@ -36,14 +37,18 @@ def generate(args):
             max_model_len=9216,
             hf_config=json.loads((args.model / "config.json").read_text()),
         )
-        blocks = 150
         model = get_model(
-            config, device, layer_parallel=parallel, num_blocks=blocks, max_requests=128
+            config, device, layer_parallel=parallel, num_blocks=0, max_requests=128
         )
-        runner = DeepseekV4Runner(model)
-        if not args.eager:
-            runner.capture()
-        engine = DeepseekV4Engine(runner, blocks)
+        runner, _ = size_runner(
+            model,
+            initial,
+            blocks=args.blocks,
+            utilization=args.gpu_memory_utilization,
+            budget_gib=args.memory_budget_gib,
+            capture=not args.eager,
+        )
+        engine = DeepseekV4Engine(runner, model.layout.blocks)
         for i, ids in enumerate(prompts):
             if i % 2 == parallel.replica:
                 engine.submit(str(i), ids, max_tokens=args.max_tokens)
@@ -80,6 +85,11 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument(
+        "--blocks", type=int, help="explicit 64-token page count, including null page"
+    )
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.94)
+    parser.add_argument("--memory-budget-gib", type=float)
     parser.add_argument(
         "--eager", action="store_true", help="disable decode graph capture and replay"
     )

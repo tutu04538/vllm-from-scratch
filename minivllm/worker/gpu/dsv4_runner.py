@@ -6,8 +6,10 @@ from math import ceil
 
 import torch
 
-from ...models.deepseek_v4.paged import PAGE, PagedBatch
+from ...models.deepseek_v4.layout import MAX_BATCH_TOKENS, PAGE
+from ...models.deepseek_v4.paged import PagedBatch
 from .block_table import BlockTables
+from .dsv4_cache_tables import DeepseekV4CacheTables
 from .input_batch import InputBuffers
 
 CAPTURE_SIZES = (
@@ -35,9 +37,18 @@ CAPTURE_SIZES = (
 
 class DeepseekV4Runner:
     def __init__(
-        self, model, max_requests=128, max_tokens=256, capture_sizes=CAPTURE_SIZES
+        self,
+        model,
+        max_requests=128,
+        max_tokens=MAX_BATCH_TOKENS,
+        capture_sizes=CAPTURE_SIZES,
+        *,
+        full_logits=False,
     ):
+        if max_tokens > MAX_BATCH_TOKENS or max_requests > model.layout.max_requests:
+            raise ValueError("input capacity exceeds cache layout")
         self.model = model
+        self.cache_tables = DeepseekV4CacheTables(model.layout, model.device)
         self.device = model.device
         self.buffers = InputBuffers(max_requests + 1, max_tokens, self.device)
         self.owners = torch.zeros(max_tokens, device=self.device, dtype=torch.long)
@@ -56,11 +67,19 @@ class DeepseekV4Runner:
             raise ValueError("capture shape exceeds runner capacity")
         self.graphs = {}
         self.pool = torch.cuda.graph_pool_handle()
-        self.output = torch.empty(
-            (max_tokens, model.config["vocab_size"]),
-            device=self.device,
-            dtype=torch.float32,
+        self.output = (
+            torch.empty(
+                (max_tokens, model.config["vocab_size"]),
+                device=self.device,
+                dtype=torch.float32,
+            )
+            if full_logits
+            else None
         )
+        self.compress_scratch = torch.empty(
+            (max_tokens, 512), device=self.device, dtype=torch.float32
+        )
+        self.capture_memory = {}
         self.sampled = torch.empty(max_tokens, device=self.device, dtype=torch.long)
         self.replays = Counter()
         self.eager = Counter()
@@ -72,22 +91,36 @@ class DeepseekV4Runner:
         self.graphs.clear()
         torch.cuda.synchronize(self.device)
 
-    def _execute(self, n, long_index):
+    def _execute(self, n, long_index, sample_rows=None):
         b = self.buffers
         owners = self.owners[:n]
         meta = PagedBatch(
             b.input_ids[:n],
             b.positions[:n],
-            owners,
             self.table.index_select(0, owners),
+            self.cache_tables.rows(owners),
             ~b.is_padding[:n],
             self.model.max_len,
             long_index and self.model.max_len >= 2052,
+            self.compress_scratch[:n],
         )
         hidden = self.model.forward(meta)
-        logits = self.model.logits(hidden)
-        self.output[:n].copy_(logits)
-        torch.argmax(logits, dim=1, out=self.sampled[:n])
+        if self.output is not None:
+            logits = self.model.logits(hidden)
+            self.output[:n].copy_(logits)
+            torch.argmax(logits, dim=1, out=self.sampled[:n])
+        elif sample_rows is None:
+            self.sampled[:n].copy_(self.model.greedy(hidden))
+        else:
+            # EP requires all replicas in the model forward. Here the LM head
+            # uses separate TP groups, so one replica may have no samples.
+            if sample_rows:
+                index = torch.as_tensor(
+                    sample_rows, device=self.device, dtype=torch.long
+                )
+                self.sampled.index_copy_(
+                    0, index, self.model.greedy(hidden.index_select(0, index))
+                )
 
     @torch.inference_mode()
     def capture(self, sizes=None):
@@ -108,14 +141,31 @@ class DeepseekV4Runner:
             with torch.cuda.graph(graph, pool=self.pool):
                 self._execute(n, True)
             self.graphs[n] = graph
+            torch.cuda.synchronize(self.device)
+            self.capture_memory[n] = {
+                "allocated": torch.cuda.memory_allocated(self.device),
+                "reserved": torch.cuda.memory_reserved(self.device),
+                "free": torch.cuda.mem_get_info(self.device)[0],
+            }
 
     @torch.inference_mode()
-    def step(self, ids, positions, owners, *, rows, decode, allow_graph=True):
+    def step(
+        self,
+        ids,
+        positions,
+        owners,
+        *,
+        rows,
+        decode,
+        allow_graph=True,
+        sample_rows=None,
+    ):
         if (
             not (len(ids) == len(positions) == len(owners) <= rows <= len(self.owners))
             or rows < 1
         ):
             raise ValueError("invalid active row count or runner capacity")
+        spans = self.cache_tables.prepare(owners, positions)
         at = bisect_left(self.sizes, rows)
         chosen = (
             self.sizes[at] if decode and allow_graph and at < len(self.sizes) else None
@@ -141,11 +191,12 @@ class DeepseekV4Runner:
                 else ("disabled" if not allow_graph else "uncaptured")
             )
             self.eager[reason] += 1
-            self._execute(n, max(positions, default=0) >= 2051)
+            self._execute(n, max(positions, default=0) >= 2051, sample_rows)
         else:
             graph.replay()
             self.replays[chosen] += 1
             reason = None
+        self.cache_tables.retire(spans)
         return self.sampled[: len(ids)], {
             "active": len(ids),
             "global_rows": rows,

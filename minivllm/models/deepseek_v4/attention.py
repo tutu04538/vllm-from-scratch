@@ -34,20 +34,26 @@ class Attention:
             weights["attn.wo_a.weight"], weights["attn.wo_a.scale"], self.groups
         )
 
+    def prepare_pool_weight(self, name, *, release_originals=False):
+        if name not in self.pool_weights:
+            names = (name + ".wkv.weight", name + ".wgate.weight")
+            self.pool_weights[name] = torch.cat(tuple(self.w[k] for k in names))
+            if release_originals:
+                for k in names:
+                    self.w.tensors.pop(k)
+
     def pool(self, name, x, pos, cache, dim, batch=None):
         r = self.r
         width = dim * (2 if r == 4 else 1)
-        state_page = 8 if r == 128 else 64
+        state_page = 8 if batch is not None or r == 128 else 64
         if name not in cache.pool_states:
             pages = (cache.capacity + state_page - 1) // state_page
             cache.pool_states[name] = torch.zeros(
                 pages, state_page, width * 2, device=x.device, dtype=torch.float32
             )
         state = cache.pool_states[name]
-        if name not in self.pool_weights:
-            self.pool_weights[name] = torch.cat(
-                (self.w[name + ".wkv.weight"], self.w[name + ".wgate.weight"])
-            )
+        self.prepare_pool_weight(name)
+        state_slots = pos if batch is None else batch.state_slots[r]
         kv, score = torch.mm(
             x, self.pool_weights[name].T, out_dtype=torch.float32
         ).split(width, -1)
@@ -58,7 +64,7 @@ class Attention:
             ape=self.w[name + ".ape"],
             positions=pos,
             state_cache=state,
-            slot_mapping=pos if batch is None else batch.slots,
+            slot_mapping=state_slots,
             block_size=state_page,
             state_width=width,
             compress_ratio=r,
@@ -76,11 +82,11 @@ class Attention:
             if batch is None
             else batch.rows,
             positions=pos,
-            slot_mapping=pos if batch is None else batch.slots,
+            slot_mapping=state_slots,
             block_table=(
                 torch.arange(len(state), device=x.device, dtype=torch.int32)[None]
                 if batch is None
-                else batch.state_tables[state_page]
+                else batch.state_tables[r]
             ),
             block_size=state_page,
             state_width=width,
@@ -102,6 +108,11 @@ class Attention:
             quant_block=64 if dim == 512 else 128,
             token_stride=576 if dim == 512 else 128,
             scale_dim=8 if dim == 512 else 4,
+            **(
+                {"compress_scratch": batch.compress_scratch}
+                if batch is not None and r == 128
+                else {}
+            ),
         )
 
     @staticmethod

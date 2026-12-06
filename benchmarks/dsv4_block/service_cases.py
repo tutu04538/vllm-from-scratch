@@ -47,6 +47,7 @@ def exercise_service(args, p, runner):
     else:
         raise AssertionError("continuous scheduler did not drain")
     assert engine.kv.num_free_blocks() == args.blocks - 1
+    assert all(pool.used == 0 for pool in runner.cache_tables.pools)
     if dp == 0:
         assert streams["paris"] == [11111, 16, 455, 6102] and streams["stop"] == [11111]
         original = records[0]["owners"]["paris"]

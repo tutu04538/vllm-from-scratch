@@ -15,6 +15,7 @@ from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import DeepseekV4Engine
 from minivllm.model_loader import get_model
 from minivllm.models.deepseek_v4.parallel import LayerParallel
+from minivllm.worker.gpu.dsv4_memory import memory_snapshot, size_runner
 from minivllm.worker.gpu.dsv4_runner import DeepseekV4Runner
 
 
@@ -23,8 +24,23 @@ class ProfileRunner(DeepseekV4Runner):
     profile_output = None
     profile_tick = 0
 
-    def step(self, ids, positions, owners, *, rows, decode, allow_graph=True):
-        options = {"rows": rows, "decode": decode, "allow_graph": allow_graph}
+    def step(
+        self,
+        ids,
+        positions,
+        owners,
+        *,
+        rows,
+        decode,
+        allow_graph=True,
+        sample_rows=None,
+    ):
+        options = {
+            "rows": rows,
+            "decode": decode,
+            "allow_graph": allow_graph,
+            "sample_rows": sample_rows,
+        }
         if not (
             self.capture_profile
             and self.profile_output
@@ -55,6 +71,7 @@ def main(args):
     local = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)
+    initial = memory_snapshot(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     group = runner = http = stats = None
     try:
@@ -68,16 +85,24 @@ def main(args):
             config,
             device,
             layer_parallel=group,
-            num_blocks=args.blocks,
+            num_blocks=0,
             max_requests=128,
         )
-        runner = ProfileRunner(model)
+        runner, ledger = size_runner(
+            model,
+            initial,
+            blocks=args.blocks,
+            utilization=args.gpu_memory_utilization,
+            budget_gib=args.memory_budget_gib,
+            runner_type=ProfileRunner,
+        )
+        blocks = model.layout.blocks
         runner.profile_output = args.output if local == 0 else None
-        runner.capture()
         engine = DeepseekV4Engine(
-            runner, args.blocks, reserve_full_isl=args.reserve_full_isl
+            runner, blocks, reserve_full_isl=args.reserve_full_isl
         )
         args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / f"memory-{local}.json").write_text(json.dumps(ledger, indent=2))
         if local in (0, 4):
             stats = (args.output / f"dp{group.replica}.jsonl").open("w", buffering=1)
         if local == 0:
@@ -153,7 +178,8 @@ def main(args):
                     "peak_reserved": torch.cuda.max_memory_reserved(),
                     "replays": dict(runner.replays),
                     "eager": dict(runner.eager),
-                    "blocks": args.blocks,
+                    "blocks": blocks,
+                    "cache_pools": runner.cache_tables.statistics(),
                     "preemptions": engine.scheduler.num_preemptions,
                     "free_after": engine.kv.num_free_blocks(),
                 }
@@ -177,7 +203,15 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, default=38441)
-    parser.add_argument("--blocks", type=int, default=150)
+    parser.add_argument(
+        "--blocks", type=int, help="explicit 64-token page count, including null page"
+    )
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.94)
+    parser.add_argument(
+        "--memory-budget-gib",
+        type=float,
+        help="optional limit on process GPU memory above initial device use",
+    )
     parser.add_argument(
         "--reserve-full-isl", action=argparse.BooleanOptionalAction, default=True
     )

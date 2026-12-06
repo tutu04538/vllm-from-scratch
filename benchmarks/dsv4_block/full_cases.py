@@ -10,7 +10,13 @@ from full_graph import error
 from minivllm.worker.gpu.dsv4_runner import CAPTURE_SIZES
 
 
-def kv_sample(model, page, pos, owner):
+def kv_sample(runner, page, pos, owner):
+    model = runner.model
+    swa, c4, c128, history = runner.cache_tables.pools
+    swa_page = int(swa.table.gpu[owner, pos // 64])
+    c4_page = int(c4.table.gpu[owner, pos // 8])
+    c128_page = int(c128.table.gpu[owner, pos // 8])
+    history_page = int(history.table.gpu[owner, pos // 256])
     parts = []
     for b, c in zip(model.blocks, model.caches):
 
@@ -25,19 +31,23 @@ def kv_sample(model, page, pos, owner):
                 )
             )
 
-        parts.append(take(c.swa, page * 64 + pos % 64))
+        parts.append(take(c.swa, swa_page * 64 + pos % 64))
         if b.attn.r:
             for state in c.pool_states.values():
                 parts.append(
-                    state.flatten(0, 1)[page * 64 + pos % 64]
+                    state[c4_page if b.attn.r == 4 else c128_page, pos % 8]
                     .contiguous()
                     .view(torch.uint8)
                 )
             if (pos + 1) % b.attn.r == 0:
-                slot = page * max(1, 64 // b.attn.r) + (pos % 64) // b.attn.r
+                slot = (
+                    page * 16 + pos % 64 // 4
+                    if b.attn.r == 4
+                    else history_page * 2 + pos % 256 // 128
+                )
                 parts.append(take(c.compressed, slot))
                 if c.index_pages is not None:
-                    idx = owner * ((model.max_len + 255) // 256) * 64 + pos // 4
+                    idx = history_page * 64 + pos % 256 // 4
                     a, j = divmod(idx, 64)
                     row = c.index_pages[a].flatten()
                     parts.extend(
@@ -139,7 +149,7 @@ def verify(args, p, model, runner):
                 )
             end_outputs.append(runner.output[:n].clone())
             if n:
-                end_states.append(kv_sample(model, 129 - owners[0], 3, owners[0]))
+                end_states.append(kv_sample(runner, 129 - owners[0], 3, owners[0]))
         delta = error(*end_outputs) if n else None
         kv_bad = int((end_states[0] != end_states[1]).sum()) if n else 0
         buckets.append(
@@ -161,6 +171,7 @@ def verify(args, p, model, runner):
     # Cross the first genuine 513-to-512 selection. Scatter consecutive logical
     # pages to non-contiguous physical pages and replay from the same prefix.
     runner.table[1, :40] = torch.arange(40, 0, -1, device=device, dtype=torch.int32)
+    runner.cache_tables.clear()
     prefix = [100 + (i * 37) % 20000 for i in range(2051)]
     tail = []
     for graph in (False, True):
@@ -185,7 +196,7 @@ def verify(args, p, model, runner):
                 allow_graph=graph,
             )
             logits.append(runner.output[0].clone())
-            snapshots.append(kv_sample(model, 40 - pos // 64, pos, 1))
+            snapshots.append(kv_sample(runner, 40 - pos // 64, pos, 1))
         tail.append((torch.stack(logits), torch.cat(snapshots)))
     long_delta = error(tail[0][0], tail[1][0])
     other = tail[0][0].clone()
@@ -207,8 +218,13 @@ def verify(args, p, model, runner):
         print("long index", p.rank, long_idx, flush=True)
     from service_cases import exercise_service
 
+    runner.cache_tables.clear()
     service = exercise_service(args, p, runner)
+    from greedy_cases import verify_compact_greedy
+
+    runner.close()
     return {
+        "compact_greedy": verify_compact_greedy(args, model),
         "references": references,
         "buckets": buckets,
         "long_index": long_idx,

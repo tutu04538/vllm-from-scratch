@@ -8,67 +8,91 @@ import torch.nn.functional as F
 
 from .cache import Pages
 from .kernels.fused_indexer_q import fused_indexer_q_rope_quant
-
-PAGE = 64
+from .layout import HISTORY_PAGE, PAGE, STATE_PAGE, SWA_WINDOW
 
 
 class LayerCache:
-    def __init__(self, blocks, owners, max_len, ratio, device):
-        self.capacity = blocks * PAGE
-        self.swa = Pages(self.capacity, PAGE, device)
-        self.compressed = (
-            Pages(blocks * max(1, PAGE // ratio), 256 // ratio, device)
-            if ratio
-            else None
-        )
+    def __init__(self, layout, ratio, device):
+        self.swa = Pages(layout.swa_pages * PAGE, PAGE, device)
+        self.compressed = None
         self.pool_states = {}
-        # DeepGEMM SM120 reads 64 compact keys per physical index page.
-        self.index_pages = (
-            torch.zeros(
-                (owners * math.ceil(max_len / 256), 64, 132),
-                dtype=torch.uint8,
+        self.index_pages = None
+        if ratio == 4:
+            self.compressed = Pages(layout.blocks * 16, 64, device)
+            self.pool_states["attn.compressor"] = torch.zeros(
+                layout.c4_state_pages,
+                STATE_PAGE,
+                2048,
                 device=device,
+                dtype=torch.float32,
             )
-            if ratio == 4
-            else None
-        )
+            self.pool_states["attn.indexer.compressor"] = torch.zeros(
+                layout.c4_state_pages,
+                STATE_PAGE,
+                512,
+                device=device,
+                dtype=torch.float32,
+            )
+            self.index_pages = torch.zeros(
+                layout.history_pages, 64, 132, dtype=torch.uint8, device=device
+            )
+        elif ratio == 128:
+            self.compressed = Pages(layout.history_pages * 2, 2, device)
+            self.pool_states["attn.compressor"] = torch.zeros(
+                layout.c128_state_pages,
+                STATE_PAGE,
+                1024,
+                device=device,
+                dtype=torch.float32,
+            )
 
 
 class PagedBatch:
-    def __init__(self, ids, positions, owners, row_tables, valid, max_len, long_index):
-        self.ids, self.pos, self.owners, self.tables = (
-            ids,
-            positions,
-            owners,
-            row_tables,
-        )
+    def __init__(
+        self,
+        ids,
+        positions,
+        row_tables,
+        cache_tables,
+        valid,
+        max_len,
+        long_index,
+        compress_scratch,
+    ):
+        self.ids, self.pos, self.tables = ids, positions, row_tables
         self.max_len, self.long_index = max_len, long_index
+        self.compress_scratch = compress_scratch
         dev = ids.device
         self.rows = torch.arange(len(ids), device=dev, dtype=torch.int32)
-        page = row_tables.gather(1, (positions // PAGE)[:, None]).flatten().long()
-        self.slots = torch.where(valid, page * PAGE + positions % PAGE, -1)
-        self.index_stride = math.ceil(max_len / 256) * 64
-        self.state_tables = {
-            64: row_tables,
-            8: (
-                row_tables[:, :, None] * 8
-                + torch.arange(8, device=dev, dtype=torch.int32)
-            ).flatten(1),
+        self.current_page = (
+            row_tables.gather(1, (positions // PAGE)[:, None]).flatten().long()
+        )
+        swa, c4, c128, self.index_table = cache_tables
+        swa_page = swa.gather(1, (positions // PAGE)[:, None]).flatten().long()
+        self.slots = torch.where(valid, swa_page * PAGE + positions % PAGE, -1)
+        self.index_stride = math.ceil(max_len / HISTORY_PAGE) * 64
+        self.state_tables = {4: c4, 128: c128}
+        self.state_slots = {
+            ratio: torch.where(
+                valid,
+                table.gather(1, (positions // STATE_PAGE)[:, None]).flatten().long()
+                * STATE_PAGE
+                + positions % STATE_PAGE,
+                -1,
+            )
+            for ratio, table in self.state_tables.items()
         }
-        width = 128
+        width = SWA_WINDOW
         self.swa_lengths = torch.where(valid, (positions + 1).clamp_max(width), 0).int()
         off = torch.arange(width, device=dev)
         logical = (positions + 1 - width).clamp_min(0)[:, None] + off
-        p = row_tables.gather(
-            1, (logical // PAGE).clamp_max(row_tables.size(1) - 1)
-        ).long()
+        p = swa.gather(1, (logical // PAGE).clamp_max(swa.size(1) - 1)).long()
         self.swa = (
             (p * PAGE + logical % PAGE)
             .masked_fill(off >= self.swa_lengths[:, None], -1)
             .int()
         )
         self.valid = valid
-        self.current_page = page
         self.prepared = {}
         for r in (4, 128):
             width = 512 if r == 4 else math.ceil(max_len / 128 / 128) * 128
@@ -78,11 +102,6 @@ class PagedBatch:
             )
             self.prepared[r] = (available, col)
         if long_index:
-            stride = self.index_stride // 64
-            self.index_table = (
-                owners.int()[:, None] * stride
-                + torch.arange(stride, device=dev, dtype=torch.int32)
-            ).contiguous()
             lengths = self.prepared[4][0].reshape(-1, 1)
             self.plan = deep_gemm.get_paged_mqa_logits_metadata(
                 lengths, 64, torch.cuda.get_device_properties(dev).multi_processor_count
@@ -90,11 +109,16 @@ class PagedBatch:
 
     def compressed_slots(self, ratio, dim):
         pos = self.pos
-        slots = (
-            self.owners * self.index_stride + pos // 4
-            if dim == 128
-            else self.current_page * max(1, PAGE // ratio) + (pos % PAGE) // ratio
-        )
+        if ratio == 4 and dim == 512:
+            slots = self.current_page * 16 + (pos % PAGE) // 4
+        else:
+            page = (
+                self.index_table.gather(1, (pos // HISTORY_PAGE)[:, None])
+                .flatten()
+                .long()
+            )
+            page_size = HISTORY_PAGE // ratio
+            slots = page * page_size + (pos % HISTORY_PAGE) // ratio
         return torch.where(self.valid, slots, -1).long()
 
     def extra(self, attn, x, qr, cache):
@@ -132,8 +156,12 @@ class PagedBatch:
             logical = torch.where(available[:, None] > 512, top, col)
         # A compressed entry belongs to the page containing the last source token.
         last = ((logical.long() + 1) * r - 1).clamp(0, self.max_len - 1)
-        page = self.tables.gather(1, last // PAGE)
-        ids = page * max(1, PAGE // r) + (last % PAGE) // r
+        if r == 4:
+            page = self.tables.gather(1, last // PAGE)
+            ids = page * 16 + (last % PAGE) // r
+        else:
+            page = self.index_table.gather(1, last // HISTORY_PAGE)
+            ids = page * 2 + (last % HISTORY_PAGE) // r
         return ids.masked_fill(col >= lens[:, None], -1).int(), lens
 
 
