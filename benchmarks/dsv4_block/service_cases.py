@@ -8,10 +8,20 @@ from minivllm.engine.deepseek_v4 import DeepseekV4Engine
 
 
 def exercise_service(args, p, runner):
+    engine = DeepseekV4Engine(
+        runner, args.blocks, max_requests=8, token_budget=48,
+        async_scheduling=args.async_scheduling,
+    )
+    try:
+        return _exercise_service(args, p, runner, engine)
+    finally:
+        engine.close()
+
+
+def _exercise_service(args, p, runner, engine):
     tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
     encoded = tokenizer.encode("The capital of France is").ids
     assert encoded == json.loads((args.oracle / "paris.json").read_text())["prompt"]
-    engine = DeepseekV4Engine(runner, args.blocks, max_requests=8, token_budget=48)
     dp = p.replica
     records = []
     streams = {}

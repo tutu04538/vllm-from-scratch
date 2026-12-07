@@ -8,6 +8,9 @@ import torch
 import torch.distributed as dist
 
 
+DEFAULT_REDUCE_DTYPE = "bf16"
+
+
 @dataclass
 class LayerParallel:
     rank: int = 0
@@ -16,8 +19,8 @@ class LayerParallel:
     group: object = None
     fp32_reduce: bool = False
     sequence_parallel: bool = False
-    ep_reduce_dtype: str = "fp32"
-    tp_reduce_dtype: str = "fp32"
+    ep_reduce_dtype: str = DEFAULT_REDUCE_DTYPE
+    tp_reduce_dtype: str = DEFAULT_REDUCE_DTYPE
 
     def __post_init__(self):
         if (self.tp, self.world) not in (
@@ -39,8 +42,8 @@ class LayerParallel:
         cls,
         *,
         sequence_parallel: bool | None = None,
-        ep_reduce_dtype="fp32",
-        tp_reduce_dtype="fp32",
+        ep_reduce_dtype=DEFAULT_REDUCE_DTYPE,
+        tp_reduce_dtype=DEFAULT_REDUCE_DTYPE,
     ):
         if sequence_parallel is None:
             sequence_parallel = os.environ.get("MINIVLLM_SEQUENCE_PARALLEL", "1") != "0"

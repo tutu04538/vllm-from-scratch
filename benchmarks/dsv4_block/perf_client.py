@@ -78,7 +78,13 @@ async def main(args):
             ) as journal:
 
                 async def one(i, ids, n, batch=run, beg=start):
-                    row = await request(LabelledSession(s, f"{batch}/{i}"), url, ids, n)
+                    row = await request(
+                        LabelledSession(s, f"{batch}/{i}"), url, ids, n,
+                        full_ids=args.full_token_ids,
+                    )
+                    if args.full_token_ids:
+                        row["token_ids"] = row["first_ids"]
+                        row["first_ids"] = row["token_ids"][:16]
                     row.update(index=i, finished=time.perf_counter() - beg)
                     journal.write(json.dumps(row) + "\n")
                     return row
@@ -113,6 +119,8 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, default=38441)
+    parser.add_argument("--full-token-ids", action="store_true",
+                        help="retain every streamed token for sync/async comparison")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument(
         "--runs",

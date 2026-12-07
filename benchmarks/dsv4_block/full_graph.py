@@ -12,8 +12,9 @@ import torch
 import torch.distributed as dist
 
 from minivllm.config import ModelConfig
+from minivllm.engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING
 from minivllm.model_loader import get_model
-from minivllm.models.deepseek_v4.parallel import LayerParallel
+from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
 from minivllm.worker.gpu.dsv4_runner import CAPTURE_SIZES, DeepseekV4Runner
 
 
@@ -109,14 +110,20 @@ if __name__ == "__main__":
     parser.add_argument(
         "--ep-reduce-dtype",
         choices=("fp32", "bf16"),
-        default="fp32",
+        default=DEFAULT_REDUCE_DTYPE,
         help="dtype for the routed-expert reduction (default: %(default)s)",
     )
     parser.add_argument(
         "--tp-reduce-dtype",
         choices=("fp32", "bf16"),
-        default="fp32",
+        default=DEFAULT_REDUCE_DTYPE,
         help="dtype for the tensor-parallel reduction (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--async-scheduling",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_ASYNC_SCHEDULING,
+        help="overlap pure decode scheduling with the preceding GPU replay (default: %(default)s)",
     )
     parser.add_argument("--blocks", type=int, default=150)
     main(parser.parse_args())

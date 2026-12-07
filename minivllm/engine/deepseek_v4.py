@@ -1,17 +1,31 @@
 """Continuous greedy generation on the two request-owning TP4 replicas."""
 
 from collections import deque
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
 
 from ..config import CacheConfig, SchedulerConfig
 from ..core.kv_cache_manager import KVCacheManager
+from ..core.sched.async_scheduler import AsyncScheduler
+from ..core.sched.output import SchedulerOutput
 from ..core.sched.scheduler import Scheduler
 from ..models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET, PAGE
 from ..outputs import ModelRunnerOutput
 from ..request import Request, RequestStatus
 from ..sampling_params import SamplingParams
+
+
+DEFAULT_ASYNC_SCHEDULING = True
+
+
+@dataclass
+class PendingDecode:
+    plan: SchedulerOutput
+    sample_rows: dict[str, int]
+    tokens: torch.Tensor
+    ready: torch.cuda.Event
 
 
 class DeepseekV4Engine:
@@ -25,6 +39,7 @@ class DeepseekV4Engine:
         token_budget=DEFAULT_PREFILL_TOKEN_BUDGET,
         *,
         reserve_full_isl=True,
+        async_scheduling=DEFAULT_ASYNC_SCHEDULING,
     ):
         self.runner = runner
         if (
@@ -40,9 +55,17 @@ class DeepseekV4Engine:
             self.max_len,
             reserve_null_block=True,
         )
-        self.scheduler = Scheduler(
+        self.control_group = (
+            dist.new_group(backend="gloo") if async_scheduling else None
+        )
+        self.pending = None
+        self.ready_events = []
+        self.overlapped_steps = 0
+        schedule_type = AsyncScheduler if async_scheduling else Scheduler
+        self.scheduler = schedule_type(
             SchedulerConfig(
                 max_num_seqs=max_requests,
+                async_scheduling=async_scheduling,
                 max_num_batched_tokens=token_budget,
                 scheduler_reserve_full_isl=reserve_full_isl,
             ),
@@ -57,6 +80,7 @@ class DeepseekV4Engine:
     def submit(
         self, key, token_ids, *, max_tokens=32, ignore_eos=False, stop_token_ids=()
     ):
+        self._flush_pending()
         if key in self.scheduler.requests:
             raise ValueError(f"active request ID {key!r}")
         if not token_ids or len(token_ids) >= self.max_len or max_tokens < 1:
@@ -85,15 +109,42 @@ class DeepseekV4Engine:
         self.pages.pop(key, None)
 
     def cancel(self, key):
+        self._flush_pending()
+        self.ready_events = [e for e in self.ready_events if e["request_id"] != key]
         removed = self.scheduler.finish_requests([key], RequestStatus.FINISHED_ABORTED)
         self._release(key)
         return bool(removed)
 
+    def _flush_pending(self):
+        if self.pending is not None:
+            batch = self.pending
+            batch.ready.synchronize()
+            self.ready_events.extend(
+                self._commit(batch.plan, batch.sample_rows, batch.tokens.tolist())
+            )
+            self.pending = None
+
+    def close(self):
+        self._flush_pending()
+        if self.control_group is not None:
+            dist.destroy_process_group(self.control_group)
+            self.control_group = None
+
     def step(self, allow_graph=True):
+        # A waiting request can be admitted or a running request preempted.
+        # Settle the old plan before changing local ownership in either case.
+        if self.pending is not None and (
+            self.scheduler.waiting
+            or self.kv.num_free_blocks() < len(self.scheduler.running)
+        ):
+            self._flush_pending()
+        previous = self.pending
         plan = self.scheduler.schedule()
         for key in plan.preempted_req_ids or ():
             self._release(key)
         ids, pos, owners, ends = [], [], [], {}
+        previous_rows = {} if self.control_group is not None else None
+        at_limit = False
         prefill = False
         live = {}
         for key, n in plan.num_scheduled_tokens.items():
@@ -107,7 +158,18 @@ class DeepseekV4Engine:
                     self.rows[key], (list(pages),), overwrite=True
                 )
                 self.pages[key] = pages
-            ids.extend(req.all_token_ids[start : start + n])
+            if previous is not None and start == req.num_tokens:
+                # The scheduler reserved this token. Its actual ID is in the
+                # previous replay's sample buffer, at that plan's request row.
+                assert n == 1
+                previous_rows[len(ids)] = previous.sample_rows[key]
+                ids.append(0)
+            else:
+                ids.extend(req.all_token_ids[start : start + n])
+            at_limit |= (
+                req.num_output_tokens + req.num_output_placeholders >= req.max_tokens
+                or start + n + 1 >= self.max_len
+            )
             pos.extend(range(start, start + n))
             owners.extend([self.rows[key]] * n)
             if not req.is_prefill_chunk:
@@ -120,11 +182,25 @@ class DeepseekV4Engine:
                 "pages": pages,
             }
         self.runner.tables.apply_staged_writes()
-        flags = torch.tensor(
-            [len(ids), int(prefill)], device=self.runner.device, dtype=torch.int32
-        )
-        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
-        width, mixed = flags.tolist()
+        if self.control_group is None:
+            flags = torch.tensor(
+                [len(ids), int(prefill)], device=self.runner.device, dtype=torch.int32
+            )
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+            width, mixed = flags.tolist()
+            defer = deliver = False
+        else:
+            # With a small token budget an unscheduled running request may
+            # still have a multi-page prefill ahead of it. Drain at this
+            # boundary, as the next plan can preempt and reuse its pages.
+            partial = len(plan.num_scheduled_tokens) != len(self.scheduler.running)
+            flags = torch.tensor([
+                len(ids), int(prefill), int(at_limit or partial),
+                int(bool(self.ready_events) or previous is not None),
+            ])
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.control_group)
+            width, mixed, last, deliver = flags.tolist()
+            defer = allow_graph and not mixed and not last
         sched_info = {
             "running": len(self.scheduler.running),
             "waiting": len(self.scheduler.waiting),
@@ -132,7 +208,9 @@ class DeepseekV4Engine:
             "owners": live,
         }
         if not width:
-            return [], dict(done=True, **sched_info)
+            self._flush_pending()
+            events, self.ready_events = self.ready_events, []
+            return events, dict(done=not deliver, **sched_info)
         sampled, info = self.runner.step(
             ids,
             pos,
@@ -141,9 +219,34 @@ class DeepseekV4Engine:
             decode=not mixed,
             allow_graph=allow_graph,
             sample_rows=list(ends.values()) if mixed else None,
+            previous_rows=previous_rows,
         )
+        if defer:
+            host = torch.empty(sampled.shape, dtype=sampled.dtype, pin_memory=True)
+            host.copy_(sampled, non_blocking=True)
+            ready = torch.cuda.Event()
+            ready.record()
+            current = PendingDecode(plan, ends, host, ready)
+        else:
+            current = None
+        if previous is not None:
+            self.overlapped_steps += 1
+        # The new forward is already on the same CUDA stream. Fetching
+        # the older D2H copy therefore does not wait for the new replay.
+        self._flush_pending()
+        events, self.ready_events = self.ready_events, []
+        if current is None:
+            events.extend(self._commit(plan, ends, sampled.tolist()))
+        else:
+            # An EOS/stop may retire an owner also used by this lookahead
+            # step. Fence that last use before another call can reuse pages.
+            if any(e["finish_reason"] and e["request_id"] in ends for e in events):
+                current.ready.synchronize()
+            self.pending = current
+        return events, dict(done=False, **sched_info, **info)
+
+    def _commit(self, plan, ends, chosen):
         keys = list(plan.num_scheduled_tokens)
-        chosen = sampled.tolist()
         outputs = ModelRunnerOutput(
             keys,
             {key: i for i, key in enumerate(keys)},
@@ -163,4 +266,4 @@ class DeepseekV4Engine:
                 )
         for key in updated.finished_requests:
             self._release(key)
-        return events, dict(done=False, **sched_info, **info)
+        return events

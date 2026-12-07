@@ -12,10 +12,10 @@ import torch.distributed as dist
 from stream_service import Streams
 
 from minivllm.config import ModelConfig
-from minivllm.engine.deepseek_v4 import DeepseekV4Engine
+from minivllm.engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING, DeepseekV4Engine
 from minivllm.model_loader import get_model
 from minivllm.models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
-from minivllm.models.deepseek_v4.parallel import LayerParallel
+from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
 from minivllm.worker.gpu.dsv4_memory import memory_snapshot, size_runner
 from minivllm.worker.gpu.dsv4_runner import DeepseekV4Runner
 
@@ -35,12 +35,14 @@ class ProfileRunner(DeepseekV4Runner):
         decode,
         allow_graph=True,
         sample_rows=None,
+        previous_rows=None,
     ):
         options = {
             "rows": rows,
             "decode": decode,
             "allow_graph": allow_graph,
             "sample_rows": sample_rows,
+            "previous_rows": previous_rows,
         }
         if not (
             self.capture_profile
@@ -74,7 +76,7 @@ def main(args):
     torch.cuda.set_device(device)
     initial = memory_snapshot(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
-    group = runner = http = stats = None
+    group = runner = http = stats = engine = None
     try:
         group = LayerParallel.eight_gpu(
             sequence_parallel=args.sequence_parallel,
@@ -109,6 +111,7 @@ def main(args):
             blocks,
             token_budget=args.prefill_token_budget,
             reserve_full_isl=args.reserve_full_isl,
+            async_scheduling=args.async_scheduling,
         )
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / f"memory-{local}.json").write_text(json.dumps(ledger, indent=2))
@@ -124,7 +127,7 @@ def main(args):
         last_run = ""
         while True:
             commands = [http.poll(idle) if local == 0 else None]
-            dist.broadcast_object_list(commands, src=0)
+            dist.broadcast_object_list(commands, src=0, group=engine.control_group)
             for cmd in commands[0]:
                 if cmd[0] == "stop":
                     stop = True
@@ -175,7 +178,7 @@ def main(args):
                     else []
                 )
                 gathered = [None] * 8
-                dist.all_gather_object(gathered, sent)
+                dist.all_gather_object(gathered, sent, group=engine.control_group)
                 if http:
                     http.publish(gathered[0] + gathered[4])
                 tick += 1
@@ -188,6 +191,8 @@ def main(args):
                     "replays": dict(runner.replays),
                     "eager": dict(runner.eager),
                     "blocks": blocks,
+                    "async_scheduling": args.async_scheduling,
+                    "overlapped_steps": engine.overlapped_steps,
                     "prefill_token_budget": args.prefill_token_budget,
                     "ep_reduce_dtype": group.ep_reduce_dtype,
                     "tp_reduce_dtype": group.tp_reduce_dtype,
@@ -203,6 +208,8 @@ def main(args):
             http.close()
         if stats:
             stats.close()
+        if engine:
+            engine.close()
         if runner:
             runner.close()
         if group:
@@ -212,6 +219,12 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--async-scheduling",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_ASYNC_SCHEDULING,
+        help="overlap pure decode scheduling with the preceding GPU replay (default: %(default)s)",
+    )
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument(
@@ -222,13 +235,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--ep-reduce-dtype",
         choices=("fp32", "bf16"),
-        default="fp32",
+        default=DEFAULT_REDUCE_DTYPE,
         help="dtype for the routed-expert reduction (default: %(default)s)",
     )
     parser.add_argument(
         "--tp-reduce-dtype",
         choices=("fp32", "bf16"),
-        default="fp32",
+        default=DEFAULT_REDUCE_DTYPE,
         help="dtype for the tensor-parallel reduction (default: %(default)s)",
     )
     parser.add_argument("--port", type=int, default=38441)

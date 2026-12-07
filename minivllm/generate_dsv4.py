@@ -11,10 +11,10 @@ import torch.distributed as dist
 from tokenizers import Tokenizer
 
 from .config import ModelConfig
-from .engine.deepseek_v4 import DeepseekV4Engine
+from .engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING, DeepseekV4Engine
 from .model_loader import get_model
 from .models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
-from .models.deepseek_v4.parallel import LayerParallel
+from .models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
 from .worker.gpu.dsv4_memory import memory_snapshot, size_runner
 
 
@@ -24,7 +24,7 @@ def generate(args):
     torch.cuda.set_device(device)
     initial = memory_snapshot(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
-    parallel = runner = None
+    parallel = runner = engine = None
     try:
         parallel = LayerParallel.eight_gpu(
             sequence_parallel=args.sequence_parallel,
@@ -55,7 +55,10 @@ def generate(args):
             capture=not args.eager,
         )
         engine = DeepseekV4Engine(
-            runner, model.layout.blocks, token_budget=args.prefill_token_budget
+            runner,
+            model.layout.blocks,
+            token_budget=args.prefill_token_budget,
+            async_scheduling=args.async_scheduling,
         )
         for i, ids in enumerate(prompts):
             if i % 2 == parallel.replica:
@@ -66,7 +69,9 @@ def generate(args):
             if info["done"]:
                 break
             gathered = [None] * parallel.world
-            dist.all_gather_object(gathered, events if parallel.shard == 0 else [])
+            dist.all_gather_object(
+                gathered, events if parallel.shard == 0 else [], group=engine.control_group
+            )
             if parallel.rank != 0:
                 continue
             # One writer keeps interleaved token streams valid JSON Lines.
@@ -81,6 +86,8 @@ def generate(args):
                     print(json.dumps(event, ensure_ascii=False), flush=True)
         dist.barrier()
     finally:
+        if engine is not None:
+            engine.close()
         if runner is not None:
             runner.close()
         if parallel is not None:
@@ -98,14 +105,20 @@ if __name__ == "__main__":
     parser.add_argument(
         "--ep-reduce-dtype",
         choices=("fp32", "bf16"),
-        default="fp32",
+        default=DEFAULT_REDUCE_DTYPE,
         help="dtype for the routed-expert reduction (default: %(default)s)",
     )
     parser.add_argument(
         "--tp-reduce-dtype",
         choices=("fp32", "bf16"),
-        default="fp32",
+        default=DEFAULT_REDUCE_DTYPE,
         help="dtype for the tensor-parallel reduction (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--async-scheduling",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_ASYNC_SCHEDULING,
+        help="overlap pure decode scheduling with the preceding GPU replay (default: %(default)s)",
     )
     parser.add_argument("model", type=Path)
     parser.add_argument("--prompt", action="append", required=True)

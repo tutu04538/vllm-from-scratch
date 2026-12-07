@@ -8,6 +8,7 @@ import torch
 
 from ...models.deepseek_v4.layout import PAGE
 from ...models.deepseek_v4.paged import PagedBatch
+from ...utils.torch_utils import async_tensor_h2d
 from .block_table import BlockTables
 from .dsv4_cache_tables import DeepseekV4CacheTables
 from .input_batch import InputBuffers
@@ -164,6 +165,7 @@ class DeepseekV4Runner:
         decode,
         allow_graph=True,
         sample_rows=None,
+        previous_rows=None,
     ):
         if (
             not (len(ids) == len(positions) == len(owners) <= rows <= len(self.owners))
@@ -184,9 +186,16 @@ class DeepseekV4Runner:
             (self.owners, owners),
         ]:
             tensor[:n].zero_()
-            tensor[: len(ids)].copy_(
-                torch.as_tensor(values, dtype=tensor.dtype, device=tensor.device)
-            )
+            if previous_rows is None:
+                source = torch.as_tensor(values, dtype=tensor.dtype, device=tensor.device)
+            else:
+                source = async_tensor_h2d(values, tensor.device, tensor.dtype)
+            tensor[: len(ids)].copy_(source)
+        if previous_rows:
+            src = async_tensor_h2d(list(previous_rows.values()), self.device, torch.long)
+            dst = async_tensor_h2d(list(previous_rows), self.device, torch.long)
+            tokens = self.sampled.index_select(0, src).to(b.input_ids.dtype)
+            b.input_ids.index_copy_(0, dst, tokens)
         b.is_padding[:n].fill_(True)
         b.is_padding[: len(ids)].fill_(False)
         if graph is None:

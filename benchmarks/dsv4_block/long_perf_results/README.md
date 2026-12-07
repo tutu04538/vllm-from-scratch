@@ -2,6 +2,8 @@
 
 目标是 NSSL-5090X8 上 vLLM 0.28.0 的 **3,786.5 tok/s**。两边使用 004 的 seed42 长负载、同一权重、256 请求和 1,036,617 个输出 token。自研使用 TP4 × DP2、EP8、Marlin、Triton mHC 与 Sequence Parallel，预算 2,048，固定 10,600 个逻辑 KV 页。
 
+当前默认使用 EP/TP BF16 归约和纯 decode 异步调度。历史实验的精度、开关和工作负载分别列于下文。[当前默认配置的逐 token 回归与 004 长测 A/B](async_decode.md)
+
 ## 复用 attention 元数据
 
 一个 `PagedBatch` 只服务一次模型前向。各层复用相同的 positions 和页表，所以缓存 C4/C128 compressor 目标 slot，以及无需读取层内分数的静态稀疏索引。C4 长上下文的动态 top-k 继续按层选取。
@@ -25,9 +27,9 @@
 
 长测吞吐提高 **6.4%**，达到 vLLM 参考的 **76.3%**。两次长测的 8,169 个纯图步共省 10.56 秒 engine 时间。旧基线第 1,095 步的单次混合批耗时 12.41 秒，混合批总时间从 26.97 降到 14.75 秒。这次异常长步未复现。两次端到端墙钟差额同时包含这些混合步变化。两轮全部短、长测请求的前 16 个输出 token 一致。逐轮数据、003 日志和汇总保存在 `/data/syh/infra/stage1/dsv4-long-opt-BO2oIJ/metadata`。
 
-## 可选 EP BF16 归约
+## EP BF16 归约对照
 
-Marlin 的局部专家输出本身是 BF16。使用 `--ep-reduce-dtype bf16` 可直接做 EP reduce-scatter，省去 FP32 转换并减小通信张量。默认 FP32，TP 归约仍为 FP32。固定上下文 4,096 的单变量测得每副本 batch 56、128 分别省 **2.43、3.53 ms**。
+Marlin 的局部专家输出本身是 BF16。使用 `--ep-reduce-dtype bf16` 可直接做 EP reduce-scatter，省去 FP32 转换并减小通信张量。这组 A/B 将 TP 归约固定为 FP32。固定上下文 4,096 的单变量测得每副本 batch 56、128 分别省 **2.43、3.53 ms**。
 
 | 指标 | EP FP32 | EP BF16 |
 |---|---:|---:|
@@ -40,11 +42,11 @@ Marlin 的局部专家输出本身是 BF16。使用 `--ep-reduce-dtype bf16` 可
 
 长测吞吐提高 **6.2%**，达到 vLLM 参考的 **81.1%**。两组均完成 1,036,617 个输出 token。短测三轮的前 16 token 全部一致，长测首 token 一致 250/256 条。
 
-同题配对评测中 ARC-Challenge 从 1,119/1,165 到 1,120/1,165，GSM8K 严格从 251/256 到 252/256。EP BF16 的 003 在位置 2051 的合成跨副本用例出现 828 / 407，两个候选分差为 0.125 / 0.1875，超出原有 0.125 门槛。两组验证结果随原始记录保留，默认仍是 EP FP32。端到端和任务评测见 `/data/syh/infra/stage1/dsv4-long-opt-BO2oIJ/ep-bf16`。
+同题配对评测中 ARC-Challenge 从 1,119/1,165 到 1,120/1,165，GSM8K 严格从 251/256 到 252/256。EP BF16 的 003 在位置 2051 的合成跨副本用例出现 828 / 407，两个候选分差为 0.125 / 0.1875，超出原有 0.125 门槛。两组验证结果随原始记录保留，当时的默认值为 EP FP32。端到端和任务评测见 `/data/syh/infra/stage1/dsv4-long-opt-BO2oIJ/ep-bf16`。
 
-## 可选 TP BF16 归约
+## TP BF16 归约对照
 
-在 EP BF16 基础上增加 `--tp-reduce-dtype bf16`。注意力 partial output 和 embedding 的 TP reduce-scatter 直接发送 BF16，省去转换并使通信张量减半。TP 默认仍为 FP32。
+在 EP BF16 基础上增加 `--tp-reduce-dtype bf16`。注意力 partial output 和 embedding 的 TP reduce-scatter 直接发送 BF16，省去转换并使通信张量减半。这组 A/B 将 EP 归约固定为 BF16。
 
 | 指标 | EP BF16 / TP FP32 | EP BF16 / TP BF16 |
 |---|---:|---:|
@@ -57,7 +59,7 @@ Marlin 的局部专家输出本身是 BF16。使用 `--ep-reduce-dtype bf16` 可
 
 长测吞吐提高 **3.7%**，达到同机 vLLM 的 **84.1%**。两轮都生成 1,036,617 token。8,169 个纯 decode 图步累计少 10.62 秒。最后完成的请求 #255 的 TTFT 为 11.54 秒，vLLM 为 11.57 秒。该请求的 TPOT 仍差 6.35 ms，剩余墙钟差为 51.88 秒。短测三轮的前 16 token 全部一致，长测首 token 一致 253/256 条。逐卡设备峰值 30,362 MiB，两组均未发生 KV 抢占。
 
-003 在八卡通过。实验代码扩展了合成 513-to-512 用例允许检查的并列顺序，本次八卡实际均无 token 分歧，因此沿用了原检查可接受的结果。固定题集 ARC-Challenge 从 1,120/1,165 到 1,121/1,165，GSM8K 严格得分从 252/256 到 247/256，接受显式答案格式时从 252/256 到 249/256。这项精度代价随数据保留，TP BF16 需显式启用。原始记录位于 `/data/syh/infra/stage1/dsv4-long-opt-BO2oIJ/tp-bf16`。
+003 在八卡通过。实验代码扩展了合成 513-to-512 用例允许检查的并列顺序，本次八卡实际均无 token 分歧，因此沿用了原检查可接受的结果。固定题集 ARC-Challenge 从 1,120/1,165 到 1,121/1,165，GSM8K 严格得分从 252/256 到 247/256，接受显式答案格式时从 252/256 到 249/256。需要复现这组实验的 TP FP32 对照时，传入 `--tp-reduce-dtype fp32`。原始记录位于 `/data/syh/infra/stage1/dsv4-long-opt-BO2oIJ/tp-bf16`。
 
 ## C4 稀疏索引的稳定 top-k
 
