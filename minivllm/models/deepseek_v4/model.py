@@ -141,8 +141,9 @@ class DeepseekV4ForCausalLM:
         )
         # FP32 accumulation avoids replica-specific BF16 rounding from the
         # different NCCL reduction orders for equally routed tokens.
-        reduced = torch.empty((chunk, x.size(1)), dtype=torch.float32, device=x.device)
-        dist.reduce_scatter_single(reduced, total.float())
+        partial = total.float() if p.ep_reduce_dtype == "fp32" else total
+        reduced = partial.new_empty((chunk, x.size(1)))
+        dist.reduce_scatter_single(reduced, partial)
         own = reduced.to(x.dtype)
         return own if p.sequence_parallel else p.gather_tokens(own, len(x))
 

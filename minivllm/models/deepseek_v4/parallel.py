@@ -16,6 +16,7 @@ class LayerParallel:
     group: object = None
     fp32_reduce: bool = False
     sequence_parallel: bool = False
+    ep_reduce_dtype: str = "fp32"
 
     def __post_init__(self):
         if (self.tp, self.world) not in (
@@ -27,9 +28,11 @@ class LayerParallel:
             )
         if self.world > 1 and self.group is None:
             raise ValueError("distributed layer requires a TP process group")
+        if self.ep_reduce_dtype not in {"fp32", "bf16"}:
+            raise ValueError("EP reduce dtype must be fp32 or bf16")
 
     @classmethod
-    def eight_gpu(cls, *, sequence_parallel: bool | None = None):
+    def eight_gpu(cls, *, sequence_parallel: bool | None = None, ep_reduce_dtype="fp32"):
         if sequence_parallel is None:
             sequence_parallel = os.environ.get("MINIVLLM_SEQUENCE_PARALLEL", "1") != "0"
         if dist.get_world_size() != 8:
@@ -44,7 +47,14 @@ class LayerParallel:
         if len(set(placement)) != 8 or len({host for host, _ in placement}) != 1:
             raise ValueError(f"expected eight distinct GPUs on one host: {placement}")
         groups = [dist.new_group(list(range(start, start + 4))) for start in (0, 4)]
-        return cls(rank, 4, 8, groups[rank // 4], sequence_parallel=sequence_parallel)
+        return cls(
+            rank,
+            4,
+            8,
+            groups[rank // 4],
+            sequence_parallel=sequence_parallel,
+            ep_reduce_dtype=ep_reduce_dtype,
+        )
 
     @property
     def shard(self):

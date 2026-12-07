@@ -26,7 +26,10 @@ def generate(args):
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     parallel = runner = None
     try:
-        parallel = LayerParallel.eight_gpu(sequence_parallel=args.sequence_parallel)
+        parallel = LayerParallel.eight_gpu(
+            sequence_parallel=args.sequence_parallel,
+            ep_reduce_dtype=args.ep_reduce_dtype,
+        )
         tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
         prompts = [tokenizer.encode(s).ids for s in args.prompt]
         if args.max_tokens < 1 or any(not ids or len(ids) >= 9216 for ids in prompts):
@@ -90,6 +93,12 @@ if __name__ == "__main__":
         "--sequence-parallel",
         action=argparse.BooleanOptionalAction,
         help="shard token rows within each TP group (enabled by default)",
+    )
+    parser.add_argument(
+        "--ep-reduce-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="dtype for the routed-expert reduction (default: %(default)s)",
     )
     parser.add_argument("model", type=Path)
     parser.add_argument("--prompt", action="append", required=True)

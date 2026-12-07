@@ -76,7 +76,10 @@ def main(args):
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     group = runner = http = stats = None
     try:
-        group = LayerParallel.eight_gpu(sequence_parallel=args.sequence_parallel)
+        group = LayerParallel.eight_gpu(
+            sequence_parallel=args.sequence_parallel,
+            ep_reduce_dtype=args.ep_reduce_dtype,
+        )
         config = ModelConfig(
             model=str(args.model),
             max_model_len=9216,
@@ -185,6 +188,7 @@ def main(args):
                     "eager": dict(runner.eager),
                     "blocks": blocks,
                     "prefill_token_budget": args.prefill_token_budget,
+                    "ep_reduce_dtype": group.ep_reduce_dtype,
                     "cache_pools": runner.cache_tables.statistics(),
                     "preemptions": engine.scheduler.num_preemptions,
                     "free_after": engine.kv.num_free_blocks(),
@@ -212,6 +216,12 @@ if __name__ == "__main__":
         "--sequence-parallel",
         action=argparse.BooleanOptionalAction,
         help="shard token rows within each TP group (enabled by default)",
+    )
+    parser.add_argument(
+        "--ep-reduce-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="dtype for the routed-expert reduction (default: %(default)s)",
     )
     parser.add_argument("--port", type=int, default=38441)
     parser.add_argument(

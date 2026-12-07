@@ -37,7 +37,10 @@ def main(args):
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     try:
-        p = LayerParallel.eight_gpu(sequence_parallel=args.sequence_parallel)
+        p = LayerParallel.eight_gpu(
+            sequence_parallel=args.sequence_parallel,
+            ep_reduce_dtype=args.ep_reduce_dtype,
+        )
         t = args.output
         t.mkdir(parents=True, exist_ok=True)
         cfg = ModelConfig(
@@ -101,6 +104,12 @@ if __name__ == "__main__":
         "--sequence-parallel",
         action=argparse.BooleanOptionalAction,
         help="shard token rows within each TP group (enabled by default)",
+    )
+    parser.add_argument(
+        "--ep-reduce-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="dtype for the routed-expert reduction (default: %(default)s)",
     )
     parser.add_argument("--blocks", type=int, default=150)
     main(parser.parse_args())
