@@ -79,6 +79,7 @@ def main(args):
         group = LayerParallel.eight_gpu(
             sequence_parallel=args.sequence_parallel,
             ep_reduce_dtype=args.ep_reduce_dtype,
+            tp_reduce_dtype=args.tp_reduce_dtype,
         )
         config = ModelConfig(
             model=str(args.model),
@@ -189,6 +190,7 @@ def main(args):
                     "blocks": blocks,
                     "prefill_token_budget": args.prefill_token_budget,
                     "ep_reduce_dtype": group.ep_reduce_dtype,
+                    "tp_reduce_dtype": group.tp_reduce_dtype,
                     "cache_pools": runner.cache_tables.statistics(),
                     "preemptions": engine.scheduler.num_preemptions,
                     "free_after": engine.kv.num_free_blocks(),
@@ -222,6 +224,12 @@ if __name__ == "__main__":
         choices=("fp32", "bf16"),
         default="fp32",
         help="dtype for the routed-expert reduction (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--tp-reduce-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="dtype for the tensor-parallel reduction (default: %(default)s)",
     )
     parser.add_argument("--port", type=int, default=38441)
     parser.add_argument(

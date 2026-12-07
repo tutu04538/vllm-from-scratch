@@ -40,6 +40,7 @@ def main(args):
         p = LayerParallel.eight_gpu(
             sequence_parallel=args.sequence_parallel,
             ep_reduce_dtype=args.ep_reduce_dtype,
+            tp_reduce_dtype=args.tp_reduce_dtype,
         )
         t = args.output
         t.mkdir(parents=True, exist_ok=True)
@@ -110,6 +111,12 @@ if __name__ == "__main__":
         choices=("fp32", "bf16"),
         default="fp32",
         help="dtype for the routed-expert reduction (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--tp-reduce-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="dtype for the tensor-parallel reduction (default: %(default)s)",
     )
     parser.add_argument("--blocks", type=int, default=150)
     main(parser.parse_args())

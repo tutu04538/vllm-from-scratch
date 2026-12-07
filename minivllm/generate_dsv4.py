@@ -29,6 +29,7 @@ def generate(args):
         parallel = LayerParallel.eight_gpu(
             sequence_parallel=args.sequence_parallel,
             ep_reduce_dtype=args.ep_reduce_dtype,
+            tp_reduce_dtype=args.tp_reduce_dtype,
         )
         tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
         prompts = [tokenizer.encode(s).ids for s in args.prompt]
@@ -99,6 +100,12 @@ if __name__ == "__main__":
         choices=("fp32", "bf16"),
         default="fp32",
         help="dtype for the routed-expert reduction (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--tp-reduce-dtype",
+        choices=("fp32", "bf16"),
+        default="fp32",
+        help="dtype for the tensor-parallel reduction (default: %(default)s)",
     )
     parser.add_argument("model", type=Path)
     parser.add_argument("--prompt", action="append", required=True)

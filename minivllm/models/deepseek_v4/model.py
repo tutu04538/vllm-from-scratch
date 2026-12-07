@@ -16,7 +16,9 @@ class DeepseekV4ForCausalLM:
     def __init__(self, model, parallel, device, max_len, num_blocks, max_requests):
         from .block import DeepSeekV4Block
 
-        parallel = replace(parallel, fp32_reduce=True)
+        parallel = replace(
+            parallel, fp32_reduce=parallel.tp_reduce_dtype == "fp32"
+        )
         path = Path(model)
         self.config = json.loads((path / "config.json").read_text())
         index = json.loads((path / "model.safetensors.index.json").read_text())[
