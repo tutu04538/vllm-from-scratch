@@ -158,13 +158,15 @@ class DeepseekV4ForCausalLM:
         first = F.embedding(local_ids.clamp(0, self.embed.size(0) - 1), self.embed)
         first = first * own[:, None]
         rows = len(batch.ids)
+        not_sp_padding = None
         if p.sequence_parallel:
             first = p.reduce_scatter_tokens(first)
             ids = p.shard_tokens(batch.ids)
-            row_offset = p.shard * len(ids)
-            not_sp_padding = (
-                torch.arange(len(ids), device=ids.device) + row_offset
-            ) < rows
+            if rows % p.tp:
+                row_offset = p.shard * len(ids)
+                not_sp_padding = (
+                    torch.arange(len(ids), device=ids.device) + row_offset
+                ) < rows
         else:
             first = p.sum_tp(first)
             ids = batch.ids
@@ -183,7 +185,7 @@ class DeepseekV4ForCausalLM:
                 att = p.reduce_scatter_tokens(att)
             residual, post, mix, x = b.bridge(att, residual, post, mix, "ffn")
             weights, selected = b.route(x, ids)
-            if p.sequence_parallel:
+            if not_sp_padding is not None:
                 weights = weights.masked_fill(~not_sp_padding[:, None], 0)
                 selected = selected.masked_fill(~not_sp_padding[:, None], 0)
                 x = x.masked_fill(~not_sp_padding[:, None], 0)
