@@ -5,12 +5,7 @@ import torch.nn.functional as F
 
 from .attention import Attention
 from .cache import RequestCache
-from .kernels import experts
-from .kernels.mhc import (
-    mhc_fused_post_pre_tilelang,
-    mhc_post_tilelang,
-    mhc_pre_tilelang,
-)
+from .kernels import experts, mhc_backend
 from .kernels.native import native_ops
 from .parallel import LayerParallel
 from .weights import LayerWeights
@@ -67,7 +62,7 @@ class DeepSeekV4Block:
 
     def pre(self, x, name):
         w, c = self.w, self.c
-        return mhc_pre_tilelang(
+        return mhc_backend.pre(
             x,
             w[f"hc_{name}_fn"],
             w[f"hc_{name}_scale"],
@@ -108,7 +103,7 @@ class DeepSeekV4Block:
 
     def bridge(self, branch, hidden, post, mix, name):
         c, w = self.c, self.w
-        return mhc_fused_post_pre_tilelang(
+        return mhc_backend.bridge(
             branch,
             hidden,
             post,
@@ -202,7 +197,7 @@ class DeepSeekV4Block:
         )
         shared = self.parallel.sum_tp(self.shared_partial(x))
         ffn = routed + shared
-        out = mhc_post_tilelang(ffn, residual, post, mix)
+        out = mhc_backend.post(ffn, residual, post, mix)
         cache.length += len(hidden)
         trace.update(
             attention=attention,

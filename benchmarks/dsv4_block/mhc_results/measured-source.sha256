@@ -1,0 +1,3 @@
+c57215574f92f8ddeb5fd54017b5c2062b172f7fff7b51cf5211ba4290bdadc3  minivllm/models/deepseek_v4/block.py
+7cec554d3f98b7befe9a63f32cb836dcc357b9f4c966ee9db80c16424c663df8  minivllm/models/deepseek_v4/model.py
+ee610a7c97fe301e9e698d13cbdecf59ede58998ce956be24718dee4a7fb742d  minivllm/models/deepseek_v4/kernels/mhc_triton.py

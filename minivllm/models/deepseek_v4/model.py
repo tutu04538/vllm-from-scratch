@@ -145,8 +145,7 @@ class DeepseekV4ForCausalLM:
     @torch.inference_mode()
     def forward(self, batch, layer_trace=None):
         from ...layers.ops.layernorm import rms_norm
-        from .kernels.mhc import mhc_post_tilelang
-        from .kernels.mhc_tiles import hc_head_fuse_tilelang
+        from .kernels import mhc_backend
         from .paged import paged_attention
 
         p = self.parallel
@@ -171,12 +170,12 @@ class DeepseekV4ForCausalLM:
             )
             if layer_trace is not None:
                 layer_trace.append(
-                    mhc_post_tilelang(ffn, residual, post, mix)[-1].clone()
+                    mhc_backend.post(ffn, residual, post, mix)[-1].clone()
                 )
-        hidden = mhc_post_tilelang(ffn, residual, post, mix)
+        hidden = mhc_backend.post(ffn, residual, post, mix)
         out = first.new_empty(first.shape)
         eps = self.config["rms_norm_eps"]
-        hc_head_fuse_tilelang(
+        mhc_backend.head(
             hidden,
             *self.hc,
             out,
