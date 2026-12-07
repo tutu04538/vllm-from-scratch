@@ -25,7 +25,7 @@ def generate(args):
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     parallel = runner = None
     try:
-        parallel = LayerParallel.eight_gpu()
+        parallel = LayerParallel.eight_gpu(sequence_parallel=args.sequence_parallel)
         tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
         prompts = [tokenizer.encode(s).ids for s in args.prompt]
         if args.max_tokens < 1 or any(not ids or len(ids) >= 9216 for ids in prompts):
@@ -82,6 +82,7 @@ def generate(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sequence-parallel", action="store_true")
     parser.add_argument("model", type=Path)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--max-tokens", type=int, default=32)

@@ -165,7 +165,7 @@ class PagedBatch:
         return ids.masked_fill(col >= lens[:, None], -1).int(), lens
 
 
-def paged_attention(attn, x, batch, cache):
+def paged_attention(attn, x, batch, cache, *, partial_output=False):
     trace = {}
     q, qr = attn.project_input(x, batch.pos, batch.slots, cache, trace)
     opts = {}
@@ -190,4 +190,4 @@ def paged_attention(attn, x, batch, cache):
         attn_sink=attn.w["attn.attn_sink"],
         **opts,
     )
-    return attn.project_output(x, out, batch.pos, trace)
+    return attn.project_output(x, out, batch.pos, trace, partial_output=partial_output)

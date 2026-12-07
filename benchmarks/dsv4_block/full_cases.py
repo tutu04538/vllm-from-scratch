@@ -232,6 +232,7 @@ def verify(args, p, model, runner):
         long_idx
     )
     if p.shard == 0:
+        np.save(args.output / f"long-index-dp{p.replica}.npy", tail[0][0].cpu().numpy())
         print("long index", p.rank, long_idx, flush=True)
     from service_cases import exercise_service
 

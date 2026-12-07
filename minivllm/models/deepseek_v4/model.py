@@ -110,12 +110,15 @@ class DeepseekV4ForCausalLM:
         # Each TP rank contributes one disjoint interval. Bucket padding makes
         # sizes constant on both replicas, including when one replica is idle.
         p = self.parallel
-        chunk = (len(x) + p.tp - 1) // p.tp
+        chunk = len(x) if p.sequence_parallel else (len(x) + p.tp - 1) // p.tp
 
         def send(t):
-            padded = t.new_zeros((chunk * p.tp, *t.shape[1:]))
-            padded[: len(t)].copy_(t)
-            local = padded.narrow(0, p.shard * chunk, chunk)
+            if p.sequence_parallel:
+                local = t.contiguous()
+            else:
+                padded = t.new_zeros((chunk * p.tp, *t.shape[1:]))
+                padded[: len(t)].copy_(t)
+                local = padded.narrow(0, p.shard * chunk, chunk)
             gathered = t.new_empty((chunk * p.world, *t.shape[1:]))
             dist.all_gather_single(gathered, local)
             return gathered
@@ -138,9 +141,7 @@ class DeepseekV4ForCausalLM:
         reduced = torch.empty((chunk, x.size(1)), dtype=torch.float32, device=x.device)
         dist.reduce_scatter_single(reduced, total.float())
         own = reduced.to(x.dtype)
-        received = x.new_empty((p.tp * chunk, x.size(1)))
-        dist.all_gather_single(received, own, group=p.group)
-        return received[: len(x)]
+        return own if p.sequence_parallel else p.gather_tokens(own, len(x))
 
     @torch.inference_mode()
     def forward(self, batch, layer_trace=None):
@@ -151,10 +152,19 @@ class DeepseekV4ForCausalLM:
         p = self.parallel
         local_ids = batch.ids.long() - p.shard * self.embed.shape[0]
         own = (local_ids >= 0) & (local_ids < self.embed.size(0))
-        first = p.sum_tp(
-            F.embedding(local_ids.clamp(0, self.embed.size(0) - 1), self.embed)
-            * own[:, None]
-        )
+        first = F.embedding(local_ids.clamp(0, self.embed.size(0) - 1), self.embed)
+        first = first * own[:, None]
+        rows = len(batch.ids)
+        if p.sequence_parallel:
+            first = p.reduce_scatter_tokens(first)
+            ids = p.shard_tokens(batch.ids)
+            row_offset = p.shard * len(ids)
+            not_sp_padding = (
+                torch.arange(len(ids), device=ids.device) + row_offset
+            ) < rows
+        else:
+            first = p.sum_tp(first)
+            ids = batch.ids
         residual = first[:, None, :].expand(-1, self.config["hc_mult"], -1).contiguous()
         ffn = None
         for b, cache in zip(self.blocks, self.caches):
@@ -162,16 +172,28 @@ class DeepseekV4ForCausalLM:
                 post, mix, x = b.pre(residual, "attn")
             else:
                 residual, post, mix, x = b.bridge(ffn, residual, post, mix, "attn")
-            att = paged_attention(b.attn, x, batch, cache)
-            residual, post, mix, x = b.bridge(att, residual, post, mix, "ffn")
-            weights, selected = b.route(x, batch.ids)
-            ffn = self.fixed_experts(b, x, weights, selected) + p.sum_tp(
-                b.shared_partial(x)
+            att_in = p.gather_tokens(x, rows) if p.sequence_parallel else x
+            att = paged_attention(
+                b.attn, att_in, batch, cache, partial_output=p.sequence_parallel
             )
+            if p.sequence_parallel:
+                att = p.reduce_scatter_tokens(att)
+            residual, post, mix, x = b.bridge(att, residual, post, mix, "ffn")
+            weights, selected = b.route(x, ids)
+            if p.sequence_parallel:
+                weights = weights.masked_fill(~not_sp_padding[:, None], 0)
+                selected = selected.masked_fill(~not_sp_padding[:, None], 0)
+                x = x.masked_fill(~not_sp_padding[:, None], 0)
+            routed = self.fixed_experts(b, x, weights, selected)
+            shared = b.shared_partial(x)
+            if not p.sequence_parallel:
+                shared = p.sum_tp(shared)
+            ffn = routed + shared
             if layer_trace is not None:
-                layer_trace.append(
-                    mhc_backend.post(ffn, residual, post, mix)[-1].clone()
-                )
+                value = mhc_backend.post(ffn, residual, post, mix)
+                if p.sequence_parallel:
+                    value = p.gather_tokens(value, rows)
+                layer_trace.append(value[-1].clone())
         hidden = mhc_backend.post(ffn, residual, post, mix)
         out = first.new_empty(first.shape)
         eps = self.config["rms_norm_eps"]
@@ -184,7 +206,8 @@ class DeepseekV4ForCausalLM:
             self.config["hc_eps"],
             self.config["hc_mult"],
         )
-        return rms_norm(out, self.norm, eps)
+        normalized = rms_norm(out, self.norm, eps)
+        return p.gather_tokens(normalized, rows) if p.sequence_parallel else normalized
 
     def logits(self, hidden):
         partial = F.linear(hidden, self.head)

@@ -37,7 +37,7 @@ def main(args):
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     try:
-        p = LayerParallel.eight_gpu()
+        p = LayerParallel.eight_gpu(sequence_parallel=args.sequence_parallel)
         t = args.output
         t.mkdir(parents=True, exist_ok=True)
         cfg = ModelConfig(
@@ -97,5 +97,6 @@ if __name__ == "__main__":
     for name in ("model", "oracle", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--max-len", type=int, default=9216)
+    parser.add_argument("--sequence-parallel", action="store_true")
     parser.add_argument("--blocks", type=int, default=150)
     main(parser.parse_args())

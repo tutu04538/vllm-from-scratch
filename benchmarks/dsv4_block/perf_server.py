@@ -75,7 +75,7 @@ def main(args):
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     group = runner = http = stats = None
     try:
-        group = LayerParallel.eight_gpu()
+        group = LayerParallel.eight_gpu(sequence_parallel=args.sequence_parallel)
         config = ModelConfig(
             model=str(args.model),
             max_model_len=9216,
@@ -202,6 +202,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--sequence-parallel", action="store_true")
     parser.add_argument("--port", type=int, default=38441)
     parser.add_argument(
         "--blocks", type=int, help="explicit 64-token page count, including null page"

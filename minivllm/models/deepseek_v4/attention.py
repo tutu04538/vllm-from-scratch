@@ -266,7 +266,7 @@ class Attention:
         )
         return q, qr
 
-    def project_output(self, x, out, pos, trace):
+    def project_output(self, x, out, pos, trace, *, partial_output=False):
         w, c = self.w, self.c
         fp8, scales = fused_inv_rope_fp8_quant(
             out,
@@ -284,4 +284,5 @@ class Attention:
         )
         flat = z.flatten(1)
         trace["wo_b_input_last"] = flat[-1]
-        return w.parallel.sum_tp(w.projection("attn.wo_b", flat))
+        projected = w.projection("attn.wo_b", flat)
+        return projected if partial_output else w.parallel.sum_tp(projected)

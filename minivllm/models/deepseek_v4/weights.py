@@ -55,6 +55,10 @@ class LayerWeights:
                         axis = 0
                     if short.startswith(("attn.wo_b.", "ffn.shared_experts.w2.")):
                         axis = 1
+                    if self.parallel.sequence_parallel and short.startswith(
+                        "ffn.shared_experts."
+                    ):
+                        axis = None
                     raw = reader.get_slice(name)
                     shape = raw.get_shape()
                     span = None
