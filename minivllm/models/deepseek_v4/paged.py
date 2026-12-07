@@ -93,6 +93,9 @@ class PagedBatch:
             .int()
         )
         self.valid = valid
+        # These positions and page tables are shared by every layer in this step.
+        self._compressed_slots = {}
+        self._static_extra = {}
         self.prepared = {}
         for r in (4, 128):
             width = 512 if r == 4 else math.ceil(max_len / 128 / 128) * 128
@@ -108,6 +111,10 @@ class PagedBatch:
             )
 
     def compressed_slots(self, ratio, dim):
+        key = (ratio, dim)
+        cached = self._compressed_slots.get(key)
+        if cached is not None:
+            return cached
         pos = self.pos
         if ratio == 4 and dim == 512:
             slots = self.current_page * 16 + (pos % PAGE) // 4
@@ -119,9 +126,21 @@ class PagedBatch:
             )
             page_size = HISTORY_PAGE // ratio
             slots = page * page_size + (pos % HISTORY_PAGE) // ratio
-        return torch.where(self.valid, slots, -1).long()
+        slots = torch.where(self.valid, slots, -1).long()
+        self._compressed_slots[key] = slots
+        return slots
 
     def extra(self, attn, x, qr, cache):
+        r = attn.r
+        if r == 4 and self.long_index:
+            return self._build_extra(attn, x, qr, cache)
+        cached = self._static_extra.get(r)
+        if cached is None:
+            cached = self._build_extra(attn, x, qr, cache)
+            self._static_extra[r] = cached
+        return cached
+
+    def _build_extra(self, attn, x, qr, cache):
         r = attn.r
         available, col = self.prepared[r]
         lens = available.clamp_max(col.shape[1])
