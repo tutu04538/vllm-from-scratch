@@ -366,7 +366,7 @@ if __name__ == "__main__":
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=4))
     try:
-        p = LayerParallel.eight_gpu()
+        p = LayerParallel.eight_gpu(sequence_parallel=False)
         transport = gather_records(check_transport(p, device), 8)
         if p.rank == 0:
             (args.out / "transport.json").write_text(json.dumps(transport, indent=2))

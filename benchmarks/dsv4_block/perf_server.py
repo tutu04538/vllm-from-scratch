@@ -202,7 +202,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--sequence-parallel", action="store_true")
+    parser.add_argument(
+        "--sequence-parallel",
+        action=argparse.BooleanOptionalAction,
+        help="shard token rows within each TP group (enabled by default)",
+    )
     parser.add_argument("--port", type=int, default=38441)
     parser.add_argument(
         "--blocks", type=int, help="explicit 64-token page count, including null page"

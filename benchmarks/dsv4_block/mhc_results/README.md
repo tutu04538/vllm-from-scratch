@@ -8,6 +8,8 @@ export MINIVLLM_MHC_BACKEND=tilelang
 
 ## 八卡对照
 
+本页对照使用关闭的 Sequence Parallel。八卡默认配置和单独切换 Sequence Parallel 的结果见 [Sequence Parallel](../sequence_parallel_results/README.md)。
+
 三组对照使用同一份 DeepSeek-V4-Flash-0731 权重和软件快照。代码快照基于 `6eac2e5` 加这次的 mHC 实现，当时通过环境变量显式选择两个后端。本次提交将已测的 Triton 路径设为默认。
 
 | 验证 | 结果 | 明细 |

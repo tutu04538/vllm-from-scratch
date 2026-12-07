@@ -29,7 +29,9 @@ class LayerParallel:
             raise ValueError("distributed layer requires a TP process group")
 
     @classmethod
-    def eight_gpu(cls, *, sequence_parallel=False):
+    def eight_gpu(cls, *, sequence_parallel: bool | None = None):
+        if sequence_parallel is None:
+            sequence_parallel = os.environ.get("MINIVLLM_SEQUENCE_PARALLEL", "1") != "0"
         if dist.get_world_size() != 8:
             raise ValueError("expected two TP4 groups and eight EP ranks")
         rank = dist.get_rank()

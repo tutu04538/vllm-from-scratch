@@ -1,6 +1,7 @@
 """Run a published mHC evaluation archive in a new directory on NSSL-5090X8."""
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -49,8 +50,9 @@ def main():
         for name in FILES[args.suite]:
             archive.extract(name, run_dir)
 
+    env = {**os.environ, "MINIVLLM_SEQUENCE_PARALLEL": "0"}
     for script in SCRIPTS[args.suite]:
-        subprocess.run(["bash", script], cwd=run_dir, check=True)
+        subprocess.run(["bash", script], cwd=run_dir, check=True, env=env)
     analysis, result = ANALYSIS[args.suite]
     with (run_dir / result).open("w") as output:
         subprocess.run([sys.executable, analysis], cwd=run_dir, check=True, stdout=output)

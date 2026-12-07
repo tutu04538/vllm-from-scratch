@@ -97,6 +97,10 @@ if __name__ == "__main__":
     for name in ("model", "oracle", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--max-len", type=int, default=9216)
-    parser.add_argument("--sequence-parallel", action="store_true")
+    parser.add_argument(
+        "--sequence-parallel",
+        action=argparse.BooleanOptionalAction,
+        help="shard token rows within each TP group (enabled by default)",
+    )
     parser.add_argument("--blocks", type=int, default=150)
     main(parser.parse_args())

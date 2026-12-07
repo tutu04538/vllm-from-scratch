@@ -187,7 +187,7 @@ def main(args):
                     torch.cuda.synchronize()
             last = context
         doc = dict(
-            sequence_parallel=args.sequence_parallel,
+            sequence_parallel=p.sequence_parallel,
             blocks=args.blocks,
             rank=rank,
             peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
@@ -210,7 +210,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--sequence-parallel", action="store_true")
+    parser.add_argument(
+        "--sequence-parallel",
+        action=argparse.BooleanOptionalAction,
+        help="shard token rows within each TP group (enabled by default)",
+    )
     parser.add_argument("--repeats", type=int, default=24)
     parser.add_argument("--blocks", type=int, default=10600)
     args = parser.parse_args()
