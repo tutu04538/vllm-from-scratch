@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from .cache import Pages
 from .kernels.fused_indexer_q import fused_indexer_q_rope_quant
+from .kernels.stable_c4_topk import stable_c4_topk
 from .layout import HISTORY_PAGE, PAGE, STATE_PAGE, SWA_WINDOW
 
 
@@ -164,15 +165,18 @@ class PagedBatch:
             )
             # Stable ties select the earlier logical entry. Ordering the chosen
             # set by position also fixes the floating-point MLA reduction order.
-            invalid = torch.arange(scores.size(1), device=x.device) >= lengths
-            ordered = torch.argsort(
-                scores.masked_fill(invalid, float("-inf")),
-                dim=1,
-                descending=True,
-                stable=True,
-            )
-            top = ordered[:, :512].sort(1).values.int()
-            logical = torch.where(available[:, None] > 512, top, col)
+            if scores.size(1) <= 4096:
+                logical = stable_c4_topk(scores, available)
+            else:
+                invalid = torch.arange(scores.size(1), device=x.device) >= lengths
+                ordered = torch.argsort(
+                    scores.masked_fill(invalid, float("-inf")),
+                    dim=1,
+                    descending=True,
+                    stable=True,
+                )
+                top = ordered[:, :512].sort(1).values.int()
+                logical = torch.where(available[:, None] > 512, top, col)
         # A compressed entry belongs to the page containing the last source token.
         last = ((logical.long() + 1) * r - 1).clamp(0, self.max_len - 1)
         if r == 4:
