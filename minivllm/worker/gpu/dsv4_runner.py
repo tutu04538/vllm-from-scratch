@@ -6,7 +6,7 @@ from math import ceil
 
 import torch
 
-from ...models.deepseek_v4.layout import MAX_BATCH_TOKENS, PAGE
+from ...models.deepseek_v4.layout import PAGE
 from ...models.deepseek_v4.paged import PagedBatch
 from .block_table import BlockTables
 from .dsv4_cache_tables import DeepseekV4CacheTables
@@ -40,12 +40,17 @@ class DeepseekV4Runner:
         self,
         model,
         max_requests=128,
-        max_tokens=MAX_BATCH_TOKENS,
+        max_tokens=None,
         capture_sizes=CAPTURE_SIZES,
         *,
         full_logits=False,
     ):
-        if max_tokens > MAX_BATCH_TOKENS or max_requests > model.layout.max_requests:
+        if max_tokens is None:
+            max_tokens = model.layout.max_batch_tokens
+        if (
+            not 0 < max_tokens <= model.layout.max_batch_tokens
+            or max_requests > model.layout.max_requests
+        ):
             raise ValueError("input capacity exceeds cache layout")
         self.model = model
         self.cache_tables = DeepseekV4CacheTables(model.layout, model.device)

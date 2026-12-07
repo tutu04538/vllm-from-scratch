@@ -9,6 +9,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from .layout import DEFAULT_PREFILL_TOKEN_BUDGET, CacheLayout
+
 
 class DeepseekV4ForCausalLM:
     def __init__(self, model, parallel, device, max_len, num_blocks, max_requests):
@@ -94,11 +96,12 @@ class DeepseekV4ForCausalLM:
         if num_blocks:
             self.allocate_cache(num_blocks)
 
-    def allocate_cache(self, blocks):
-        from .layout import CacheLayout
+    def allocate_cache(self, blocks, *, max_batch_tokens=DEFAULT_PREFILL_TOKEN_BUDGET):
         from .paged import LayerCache
 
-        self.layout = CacheLayout(blocks, self.max_requests, self.max_len)
+        self.layout = CacheLayout(
+            blocks, self.max_requests, self.max_len, max_batch_tokens
+        )
         self.caches = [
             LayerCache(self.layout, block.attn.r, self.device) for block in self.blocks
         ]

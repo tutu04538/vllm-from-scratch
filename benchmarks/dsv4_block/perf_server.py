@@ -14,6 +14,7 @@ from stream_service import Streams
 from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import DeepseekV4Engine
 from minivllm.model_loader import get_model
+from minivllm.models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
 from minivllm.models.deepseek_v4.parallel import LayerParallel
 from minivllm.worker.gpu.dsv4_memory import memory_snapshot, size_runner
 from minivllm.worker.gpu.dsv4_runner import DeepseekV4Runner
@@ -94,12 +95,16 @@ def main(args):
             blocks=args.blocks,
             utilization=args.gpu_memory_utilization,
             budget_gib=args.memory_budget_gib,
+            prefill_token_budget=args.prefill_token_budget,
             runner_type=ProfileRunner,
         )
         blocks = model.layout.blocks
         runner.profile_output = args.output if local == 0 else None
         engine = DeepseekV4Engine(
-            runner, blocks, reserve_full_isl=args.reserve_full_isl
+            runner,
+            blocks,
+            token_budget=args.prefill_token_budget,
+            reserve_full_isl=args.reserve_full_isl,
         )
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / f"memory-{local}.json").write_text(json.dumps(ledger, indent=2))
@@ -179,6 +184,7 @@ def main(args):
                     "replays": dict(runner.replays),
                     "eager": dict(runner.eager),
                     "blocks": blocks,
+                    "prefill_token_budget": args.prefill_token_budget,
                     "cache_pools": runner.cache_tables.statistics(),
                     "preemptions": engine.scheduler.num_preemptions,
                     "free_after": engine.kv.num_free_blocks(),
@@ -210,6 +216,12 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=38441)
     parser.add_argument(
         "--blocks", type=int, help="explicit 64-token page count, including null page"
+    )
+    parser.add_argument(
+        "--prefill-token-budget",
+        type=int,
+        default=DEFAULT_PREFILL_TOKEN_BUDGET,
+        help="scheduled tokens per step per replica, including decode (default: %(default)s)",
     )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.94)
     parser.add_argument(

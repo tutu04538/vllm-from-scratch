@@ -8,7 +8,7 @@ import torch.distributed as dist
 from ..config import CacheConfig, SchedulerConfig
 from ..core.kv_cache_manager import KVCacheManager
 from ..core.sched.scheduler import Scheduler
-from ..models.deepseek_v4.layout import PAGE
+from ..models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET, PAGE
 from ..outputs import ModelRunnerOutput
 from ..request import Request, RequestStatus
 from ..sampling_params import SamplingParams
@@ -22,7 +22,7 @@ class DeepseekV4Engine:
         runner,
         num_blocks,
         max_requests=128,
-        token_budget=256,
+        token_budget=DEFAULT_PREFILL_TOKEN_BUDGET,
         *,
         reserve_full_isl=True,
     ):

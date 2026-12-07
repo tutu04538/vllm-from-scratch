@@ -1,12 +1,17 @@
 """Measure DeepSeek V4 startup memory and size its physical KV pools."""
 
 from contextlib import suppress
+from math import ceil
 
 import torch
 import torch.distributed as dist
 
-from ...models.deepseek_v4.layout import CacheLayout
-from .dsv4_runner import DeepseekV4Runner
+from ...models.deepseek_v4.layout import (
+    DEFAULT_PREFILL_TOKEN_BUDGET,
+    PAGE,
+    CacheLayout,
+)
+from .dsv4_runner import CAPTURE_SIZES, DeepseekV4Runner
 
 MIB = 1024**2
 GIB = 1024**3
@@ -30,23 +35,36 @@ def memory_snapshot(device):
 def _exercise(runner, ledger):
     device = runner.device
     runner.table[1, :] = torch.arange(1, runner.table.size(1) + 1, device=device)
-    runner.table[2, :2] = torch.arange(1, 3, device=device) + runner.table.size(1)
-    runner.step(
-        [100] * 256, range(256), [1] * 256, rows=256, decode=False, sample_rows=[255]
+    width = len(runner.owners)
+    late = width // 2
+    fresh = width - late
+    fresh_pages = ceil(fresh / PAGE)
+    runner.table[2, :fresh_pages] = (
+        torch.arange(1, fresh_pages + 1, device=device) + runner.table.size(1)
     )
-    ledger["prefill_256"] = memory_snapshot(device)
+    runner.step(
+        [100] * width,
+        range(width),
+        [1] * width,
+        rows=width,
+        decode=False,
+        sample_rows=[width - 1],
+    )
+    ledger[f"prefill_{width}"] = memory_snapshot(device)
     # Separate request and a late-context chunk to exercise maximum-width
     # indexer scratch, page-boundary reads and the mixed eager path.
-    tail = list(range(runner.model.max_len - 129, runner.model.max_len - 1))
+    runner.cache_tables.clear()
+    end = runner.model.max_len - 1
+    tail = list(range(end - late, end))
     runner.step(
-        [100] * 256,
-        tail + list(range(128)),
-        [1] * 128 + [2] * 128,
-        rows=256,
+        [100] * width,
+        tail + list(range(fresh)),
+        [1] * late + [2] * fresh,
+        rows=width,
         decode=False,
-        sample_rows=[127, 255],
+        sample_rows=[late - 1, width - 1],
     )
-    ledger["mixed_256"] = memory_snapshot(device)
+    ledger[f"mixed_{width}"] = memory_snapshot(device)
     runner.step([100], [runner.model.max_len - 1], [1], rows=128, decode=True)
     ledger["long_decode_128"] = memory_snapshot(device)
     runner.cache_tables.clear()
@@ -55,6 +73,12 @@ def _exercise(runner, ledger):
     runner.table.zero_()
     runner.replays.clear()
     runner.eager.clear()
+
+
+def _profile_blocks(max_len, width):
+    # One request occupies the last context rows and another starts at zero.
+    fresh_rows = width - width // 2
+    return max(150, 1 + ceil(max_len / PAGE) + ceil(fresh_rows / PAGE))
 
 
 def _warm(model, runner, ledger, capture):
@@ -77,7 +101,9 @@ def _warm(model, runner, ledger, capture):
         runner.capture()
         ledger["capture"] = runner.capture_memory
     ledger["after_capture"] = memory_snapshot(device)
-    if model.max_len == 9216 and model.layout.blocks >= 150:
+    if model.max_len == 9216 and model.layout.blocks >= _profile_blocks(
+        model.max_len, len(runner.owners)
+    ):
         _exercise(runner, ledger)
     return runner
 
@@ -89,18 +115,27 @@ def size_runner(
     blocks=None,
     utilization=0.94,
     budget_gib=None,
+    prefill_token_budget=DEFAULT_PREFILL_TOKEN_BUDGET,
     runner_type=DeepseekV4Runner,
     capture=True,
 ):
     """Return a warmed runner and per-rank evidence for the selected capacity."""
     device = model.device
-    ledger = {"initial": initial, "weights": memory_snapshot(device)}
+    if not 0 < prefill_token_budget <= model.max_len:
+        raise ValueError("prefill token budget must be between 1 and max model length")
+    width = max(prefill_token_budget, max(CAPTURE_SIZES))
+    ledger = {
+        "initial": initial,
+        "weights": memory_snapshot(device),
+        "prefill_token_budget": prefill_token_budget,
+        "runner_capacity": width,
+    }
     if not 0 < utilization <= 1 or (budget_gib is not None and budget_gib <= 0):
         raise ValueError("invalid GPU memory budget")
     torch.cuda.reset_peak_memory_stats(device)
     if blocks is None:
-        probe_blocks = 150
-        model.allocate_cache(probe_blocks)
+        probe_blocks = _profile_blocks(model.max_len, width)
+        model.allocate_cache(probe_blocks, max_batch_tokens=width)
         probe = {}
         provisional = runner_type(model)
         _warm(model, provisional, probe, capture)
@@ -130,7 +165,7 @@ def size_runner(
         low, high = 2, model.layout.max_blocks
         while low < high:
             mid = (low + high + 1) // 2
-            layout = CacheLayout(mid, model.max_requests, model.max_len)
+            layout = CacheLayout(mid, model.max_requests, model.max_len, width)
             if sum(layout.sizes(ratios).values()) <= available:
                 low = mid
             else:
@@ -151,10 +186,10 @@ def size_runner(
         }
         if blocks < probe_blocks:
             raise RuntimeError(
-                "GPU memory budget does not fit at least the 150-page profile"
+                f"GPU memory budget does not fit the {probe_blocks}-page profile"
             )
         torch.cuda.reset_peak_memory_stats(device)
-    model.allocate_cache(blocks)
+    model.allocate_cache(blocks, max_batch_tokens=width)
     runner = runner_type(model)
     try:
         _warm(model, runner, ledger, capture)

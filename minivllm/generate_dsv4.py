@@ -13,6 +13,7 @@ from tokenizers import Tokenizer
 from .config import ModelConfig
 from .engine.deepseek_v4 import DeepseekV4Engine
 from .model_loader import get_model
+from .models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
 from .models.deepseek_v4.parallel import LayerParallel
 from .worker.gpu.dsv4_memory import memory_snapshot, size_runner
 
@@ -46,9 +47,12 @@ def generate(args):
             blocks=args.blocks,
             utilization=args.gpu_memory_utilization,
             budget_gib=args.memory_budget_gib,
+            prefill_token_budget=args.prefill_token_budget,
             capture=not args.eager,
         )
-        engine = DeepseekV4Engine(runner, model.layout.blocks)
+        engine = DeepseekV4Engine(
+            runner, model.layout.blocks, token_budget=args.prefill_token_budget
+        )
         for i, ids in enumerate(prompts):
             if i % 2 == parallel.replica:
                 engine.submit(str(i), ids, max_tokens=args.max_tokens)
@@ -92,6 +96,12 @@ if __name__ == "__main__":
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument(
         "--blocks", type=int, help="explicit 64-token page count, including null page"
+    )
+    parser.add_argument(
+        "--prefill-token-budget",
+        type=int,
+        default=DEFAULT_PREFILL_TOKEN_BUDGET,
+        help="scheduled tokens per step per replica, including decode (default: %(default)s)",
     )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.94)
     parser.add_argument("--memory-budget-gib", type=float)
