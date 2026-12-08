@@ -6,6 +6,7 @@ from math import ceil
 
 import torch
 
+from ...models.deepseek_v4.decode_options import DecodeOptions
 from ...models.deepseek_v4.layout import PAGE
 from ...models.deepseek_v4.paged import C4Streams, PagedBatch
 from ...utils.torch_utils import async_tensor_h2d
@@ -50,6 +51,7 @@ class DeepseekV4Runner:
         *,
         full_logits=False,
         c4_aux_streams=DEFAULT_C4_AUX_STREAMS,
+        decode_options=DecodeOptions(),
     ):
         if max_tokens is None:
             max_tokens = model.layout.max_batch_tokens
@@ -59,6 +61,10 @@ class DeepseekV4Runner:
         ):
             raise ValueError("input capacity exceeds cache layout")
         self.model = model
+        self.decode_options = decode_options
+        self.shared_expert_stream = (
+            torch.cuda.Stream(model.device) if decode_options.parallel_shared_experts else None
+        )
         self.c4_streams = C4Streams(model.device) if c4_aux_streams else None
         self.cache_tables = DeepseekV4CacheTables(model.layout, model.device)
         self.device = model.device
@@ -103,9 +109,10 @@ class DeepseekV4Runner:
         self.graphs.clear()
         torch.cuda.synchronize(self.device)
 
-    def _execute(self, n, long_index, sample_rows=None):
+    def _execute(self, n, long_index, sample_rows=None, *, decode=True):
         b = self.buffers
         owners = self.owners[:n]
+        single = decode and n == 1
         meta = PagedBatch(
             b.input_ids[:n],
             b.positions[:n],
@@ -115,6 +122,9 @@ class DeepseekV4Runner:
             self.model.max_len,
             long_index and self.model.max_len >= 2052,
             self.compress_scratch[:n],
+            shared_expert_stream=self.shared_expert_stream if single else None,
+            fuse_c4_page_indices=single and self.decode_options.fuse_c4_page_indices,
+            group_ep_all_gather=single and self.decode_options.group_ep_all_gather,
             c4_streams=self.c4_streams if n <= C4_AUX_MAX_ROWS else None,
         )
         hidden = self.model.forward(meta)
@@ -212,7 +222,7 @@ class DeepseekV4Runner:
                 else ("disabled" if not allow_graph else "uncaptured")
             )
             self.eager[reason] += 1
-            self._execute(n, max(positions, default=0) >= 2051, sample_rows)
+            self._execute(n, max(positions, default=0) >= 2051, sample_rows, decode=decode)
         else:
             graph.replay()
             self.replays[chosen] += 1

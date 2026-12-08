@@ -4,11 +4,15 @@ import json
 
 import torch
 
+from minivllm.models.deepseek_v4.decode_options import DecodeOptions
 from minivllm.worker.gpu.dsv4_runner import DeepseekV4Runner
 
 
 def verify_compact_greedy(args, model):
-    runner = DeepseekV4Runner(model, capture_sizes=(1,))
+    runner = DeepseekV4Runner(
+        model, capture_sizes=(1,), c4_aux_streams=args.c4_aux_streams,
+        decode_options=DecodeOptions.from_args(args),
+    )
     try:
         runner.capture()
         runner.table[1, :8] = torch.arange(1, 9, device=model.device, dtype=torch.int32)

@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from .cache import Pages
+from .kernels.c4_page_indices import single_row_c4_indices
 from .kernels.fused_indexer_q import fused_indexer_q_rope_quant
 from .kernels.stable_c4_topk import stable_c4_topk
 from .layout import HISTORY_PAGE, PAGE, STATE_PAGE, SWA_WINDOW
@@ -95,11 +96,17 @@ class PagedBatch:
         compress_scratch,
         *,
         c4_streams=None,
+        shared_expert_stream=None,
+        fuse_c4_page_indices=False,
+        group_ep_all_gather=False,
     ):
         self.ids, self.pos, self.tables = ids, positions, row_tables
         self.max_len, self.long_index = max_len, long_index
         self.compress_scratch = compress_scratch
         self.c4_streams = c4_streams
+        self.shared_expert_stream = shared_expert_stream
+        self.fuse_c4_page_indices = fuse_c4_page_indices
+        self.group_ep_all_gather = group_ep_all_gather
         dev = ids.device
         self.rows = torch.arange(len(ids), device=dev, dtype=torch.int32)
         self.current_page = (
@@ -181,7 +188,6 @@ class PagedBatch:
     def _build_extra(self, attn, x, qr, cache, weights=None):
         r = attn.r
         available, col = self.prepared[r]
-        lens = available.clamp_max(col.shape[1])
         logical = col
         if r == 4 and self.long_index:
             q = attn.w.projection("attn.indexer.wq_b", qr).view(-1, 64, 128)
@@ -219,6 +225,9 @@ class PagedBatch:
                 )
                 top = ordered[:, :512].sort(1).values.int()
                 logical = torch.where(available[:, None] > 512, top, col)
+            if self.fuse_c4_page_indices:
+                return single_row_c4_indices(logical, self.tables, available, self.max_len)
+        lens = available.clamp_max(col.shape[1])
         # A compressed entry belongs to the page containing the last source token.
         last = ((logical.long() + 1) * r - 1).clamp(0, self.max_len - 1)
         if r == 4:

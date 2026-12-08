@@ -111,7 +111,7 @@ class DeepseekV4ForCausalLM:
     def cache_bytes(self):
         return self.layout.sizes([b.attn.r for b in self.blocks])
 
-    def fixed_experts(self, block, x, weights, ids):
+    def fixed_experts(self, block, x, weights, ids, *, group_gathers=False):
         # Each TP rank contributes one disjoint interval. Bucket padding makes
         # sizes constant on both replicas, including when one replica is idle.
         p = self.parallel
@@ -130,11 +130,25 @@ class DeepseekV4ForCausalLM:
 
         from .kernels.experts import run
 
+        if group_gathers and p.sequence_parallel:
+            # Coalesced c10d collectives require a common dtype. The byte views
+            # preserve each tensor's representation and do not pack or cast it.
+            inputs = [value.contiguous() for value in (x, weights, ids)]
+            gathered = [
+                value.new_empty((p.world * chunk, *value.shape[1:])) for value in inputs
+            ]
+            with dist._coalescing_manager():
+                for output, local in zip(gathered, inputs):
+                    dist.all_gather_single(output.view(torch.uint8), local.view(torch.uint8))
+            all_x, all_weights, all_ids = gathered
+        else:
+            all_x, all_weights, all_ids = send(x), send(weights), send(ids)
+
         total = run(
-            send(x),
+            all_x,
             block.packed,
-            send(weights),
-            send(ids),
+            all_weights,
+            all_ids,
             block.c["n_routed_experts"],
             block.ownership,
             block.workspace,
@@ -192,8 +206,18 @@ class DeepseekV4ForCausalLM:
                 weights = weights.masked_fill(~not_sp_padding[:, None], 0)
                 selected = selected.masked_fill(~not_sp_padding[:, None], 0)
                 x = x.masked_fill(~not_sp_padding[:, None], 0)
-            routed = self.fixed_experts(b, x, weights, selected)
-            shared = b.shared_partial(x)
+            side = batch.shared_expert_stream
+            if side is not None:
+                main = torch.cuda.current_stream(x.device)
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    shared = b.shared_partial(x)
+            routed = self.fixed_experts(b, x, weights, selected, group_gathers=batch.group_ep_all_gather)
+            if side is None:
+                shared = b.shared_partial(x)
+            else:
+                main.wait_stream(side)
+                shared.record_stream(main)
             if not p.sequence_parallel:
                 shared = p.sum_tp(shared)
             ffn = routed + shared

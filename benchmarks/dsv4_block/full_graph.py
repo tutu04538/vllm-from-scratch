@@ -14,6 +14,7 @@ import torch.distributed as dist
 from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING, DEFAULT_FREEZE_GC
 from minivllm.model_loader import get_model
+from minivllm.models.deepseek_v4.decode_options import DecodeOptions
 from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
 from minivllm.worker.gpu.dsv4_runner import CAPTURE_SIZES, DEFAULT_C4_AUX_STREAMS, DeepseekV4Runner
 
@@ -62,7 +63,8 @@ def main(args):
             "cache_blocks": args.blocks,
         }
         runner = DeepseekV4Runner(
-            model, max_tokens=256, full_logits=True, c4_aux_streams=args.c4_aux_streams
+            model, max_tokens=256, full_logits=True, c4_aux_streams=args.c4_aux_streams,
+            decode_options=DecodeOptions.from_args(args),
         )
         captured = {}
         for n in reversed(CAPTURE_SIZES):
@@ -101,6 +103,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    DecodeOptions.add_arguments(parser)
     parser.add_argument(
         "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
         help="freeze the initialized worker heap during serving (default: %(default)s)",

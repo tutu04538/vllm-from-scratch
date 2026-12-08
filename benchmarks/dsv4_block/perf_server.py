@@ -19,6 +19,7 @@ from minivllm.engine.deepseek_v4 import (
 )
 from minivllm.model_loader import get_model
 from minivllm.models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
+from minivllm.models.deepseek_v4.decode_options import DecodeOptions
 from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
 from minivllm.worker.gpu.dsv4_memory import memory_snapshot, size_runner
 from minivllm.worker.gpu.dsv4_runner import DEFAULT_C4_AUX_STREAMS, DeepseekV4Runner
@@ -103,6 +104,7 @@ def main(args):
             model,
             initial,
             c4_aux_streams=args.c4_aux_streams,
+            decode_options=DecodeOptions.from_args(args),
             blocks=args.blocks,
             utilization=args.gpu_memory_utilization,
             budget_gib=args.memory_budget_gib,
@@ -200,6 +202,7 @@ def main(args):
                     "async_scheduling": args.async_scheduling,
                     "overlapped_steps": engine.overlapped_steps,
                     "prefill_token_budget": args.prefill_token_budget,
+                    "single_row_decode": vars(runner.decode_options),
                     "ep_reduce_dtype": group.ep_reduce_dtype,
                     "tp_reduce_dtype": group.tp_reduce_dtype,
                     "cache_pools": runner.cache_tables.statistics(),
@@ -225,6 +228,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    DecodeOptions.add_arguments(parser)
     parser.add_argument(
         "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
         help="freeze the initialized worker heap during serving (default: %(default)s)",

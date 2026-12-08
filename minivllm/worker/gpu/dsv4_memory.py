@@ -119,6 +119,7 @@ def size_runner(
     runner_type=DeepseekV4Runner,
     capture=True,
     c4_aux_streams=DEFAULT_C4_AUX_STREAMS,
+    decode_options=None,
 ):
     """Return a warmed runner and per-rank evidence for the selected capacity."""
     device = model.device
@@ -127,6 +128,8 @@ def size_runner(
     width = max(prefill_token_budget, max(CAPTURE_SIZES))
     # Existing custom runner factories can keep their one-model signature.
     runner_options = {"c4_aux_streams": True} if c4_aux_streams else {}
+    if decode_options is not None:
+        runner_options["decode_options"] = decode_options
     ledger = {
         "initial": initial,
         "weights": memory_snapshot(device),
