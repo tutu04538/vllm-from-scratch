@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from .cache import Pages
-from .kernels.c4_page_indices import single_row_c4_indices
+from .kernels.c4_page_indices import c4_page_indices
 from .kernels.fused_indexer_q import fused_indexer_q_rope_quant
 from .kernels.stable_c4_topk import stable_c4_topk
 from .layout import HISTORY_PAGE, PAGE, STATE_PAGE, SWA_WINDOW
@@ -226,7 +226,7 @@ class PagedBatch:
                 top = ordered[:, :512].sort(1).values.int()
                 logical = torch.where(available[:, None] > 512, top, col)
             if self.fuse_c4_page_indices:
-                return single_row_c4_indices(logical, self.tables, available, self.max_len)
+                return c4_page_indices(logical, self.tables, available, self.max_len)
         lens = available.clamp_max(col.shape[1])
         # A compressed entry belongs to the page containing the last source token.
         last = ((logical.long() + 1) * r - 1).clamp(0, self.max_len - 1)

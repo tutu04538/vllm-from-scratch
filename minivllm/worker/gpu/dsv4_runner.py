@@ -112,7 +112,7 @@ class DeepseekV4Runner:
     def _execute(self, n, long_index, sample_rows=None, *, decode=True):
         b = self.buffers
         owners = self.owners[:n]
-        single = decode and n == 1
+        opts = self.decode_options
         meta = PagedBatch(
             b.input_ids[:n],
             b.positions[:n],
@@ -122,9 +122,11 @@ class DeepseekV4Runner:
             self.model.max_len,
             long_index and self.model.max_len >= 2052,
             self.compress_scratch[:n],
-            shared_expert_stream=self.shared_expert_stream if single else None,
-            fuse_c4_page_indices=single and self.decode_options.fuse_c4_page_indices,
-            group_ep_all_gather=single and self.decode_options.group_ep_all_gather,
+            shared_expert_stream=(
+                self.shared_expert_stream if decode and n <= opts.shared_max_rows else None
+            ),
+            fuse_c4_page_indices=decode and opts.fuse_c4_page_indices and n <= opts.c4_max_rows,
+            group_ep_all_gather=decode and opts.group_ep_all_gather and n <= opts.ep_gather_max_rows,
             c4_streams=self.c4_streams if n <= C4_AUX_MAX_ROWS else None,
         )
         hidden = self.model.forward(meta)

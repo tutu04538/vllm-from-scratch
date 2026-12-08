@@ -202,7 +202,14 @@ def main(args):
                     "async_scheduling": args.async_scheduling,
                     "overlapped_steps": engine.overlapped_steps,
                     "prefill_token_budget": args.prefill_token_budget,
-                    "single_row_decode": vars(runner.decode_options),
+                    "single_row_decode": {
+                        name: getattr(runner.decode_options, name)
+                        for name in ("parallel_shared_experts", "fuse_c4_page_indices", "group_ep_all_gather")
+                    },
+                    "decode_max_rows": {
+                        name: getattr(runner.decode_options, name)
+                        for name in ("shared_max_rows", "c4_max_rows", "ep_gather_max_rows")
+                    },
                     "ep_reduce_dtype": group.ep_reduce_dtype,
                     "tp_reduce_dtype": group.tp_reduce_dtype,
                     "cache_pools": runner.cache_tables.statistics(),
