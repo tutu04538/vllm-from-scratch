@@ -10,7 +10,7 @@ from minivllm.engine.deepseek_v4 import DeepseekV4Engine
 def exercise_service(args, p, runner):
     engine = DeepseekV4Engine(
         runner, args.blocks, max_requests=8, token_budget=48,
-        async_scheduling=args.async_scheduling,
+        async_scheduling=args.async_scheduling, freeze_gc=args.freeze_gc,
     )
     try:
         return _exercise_service(args, p, runner, engine)

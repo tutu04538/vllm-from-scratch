@@ -7,11 +7,15 @@ from math import ceil
 import torch
 
 from ...models.deepseek_v4.layout import PAGE
-from ...models.deepseek_v4.paged import PagedBatch
+from ...models.deepseek_v4.paged import C4Streams, PagedBatch
 from ...utils.torch_utils import async_tensor_h2d
 from .block_table import BlockTables
 from .dsv4_cache_tables import DeepseekV4CacheTables
 from .input_batch import InputBuffers
+
+DEFAULT_C4_AUX_STREAMS = False
+# Larger prefill GEMMs occupy the GPU on their own.
+C4_AUX_MAX_ROWS = 1024
 
 CAPTURE_SIZES = (
     1,
@@ -45,6 +49,7 @@ class DeepseekV4Runner:
         capture_sizes=CAPTURE_SIZES,
         *,
         full_logits=False,
+        c4_aux_streams=DEFAULT_C4_AUX_STREAMS,
     ):
         if max_tokens is None:
             max_tokens = model.layout.max_batch_tokens
@@ -54,6 +59,7 @@ class DeepseekV4Runner:
         ):
             raise ValueError("input capacity exceeds cache layout")
         self.model = model
+        self.c4_streams = C4Streams(model.device) if c4_aux_streams else None
         self.cache_tables = DeepseekV4CacheTables(model.layout, model.device)
         self.device = model.device
         self.buffers = InputBuffers(max_requests + 1, max_tokens, self.device)
@@ -109,6 +115,7 @@ class DeepseekV4Runner:
             self.model.max_len,
             long_index and self.model.max_len >= 2052,
             self.compress_scratch[:n],
+            c4_streams=self.c4_streams if n <= C4_AUX_MAX_ROWS else None,
         )
         hidden = self.model.forward(meta)
         if self.output is not None:

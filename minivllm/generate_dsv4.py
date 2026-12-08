@@ -11,11 +11,16 @@ import torch.distributed as dist
 from tokenizers import Tokenizer
 
 from .config import ModelConfig
-from .engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING, DeepseekV4Engine
+from .engine.deepseek_v4 import (
+    DEFAULT_ASYNC_SCHEDULING,
+    DEFAULT_FREEZE_GC,
+    DeepseekV4Engine,
+)
 from .model_loader import get_model
 from .models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
 from .models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
 from .worker.gpu.dsv4_memory import memory_snapshot, size_runner
+from .worker.gpu.dsv4_runner import DEFAULT_C4_AUX_STREAMS
 
 
 @torch.inference_mode()
@@ -48,6 +53,7 @@ def generate(args):
         runner, _ = size_runner(
             model,
             initial,
+            c4_aux_streams=args.c4_aux_streams,
             blocks=args.blocks,
             utilization=args.gpu_memory_utilization,
             budget_gib=args.memory_budget_gib,
@@ -59,6 +65,7 @@ def generate(args):
             model.layout.blocks,
             token_budget=args.prefill_token_budget,
             async_scheduling=args.async_scheduling,
+            freeze_gc=args.freeze_gc,
         )
         for i, ids in enumerate(prompts):
             if i % 2 == parallel.replica:
@@ -97,6 +104,14 @@ def generate(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
+        help="freeze the initialized worker heap during serving (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--c4-aux-streams", action=argparse.BooleanOptionalAction, default=DEFAULT_C4_AUX_STREAMS,
+        help="overlap C4 projections and compression up to 1024 rows (default: %(default)s)",
+    )
     parser.add_argument(
         "--sequence-parallel",
         action=argparse.BooleanOptionalAction,

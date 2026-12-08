@@ -12,10 +12,10 @@ import torch
 import torch.distributed as dist
 
 from minivllm.config import ModelConfig
-from minivllm.engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING
+from minivllm.engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING, DEFAULT_FREEZE_GC
 from minivllm.model_loader import get_model
 from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
-from minivllm.worker.gpu.dsv4_runner import CAPTURE_SIZES, DeepseekV4Runner
+from minivllm.worker.gpu.dsv4_runner import CAPTURE_SIZES, DEFAULT_C4_AUX_STREAMS, DeepseekV4Runner
 
 
 def error(x, y):
@@ -61,7 +61,9 @@ def main(args):
             "peak_load": torch.cuda.max_memory_allocated(),
             "cache_blocks": args.blocks,
         }
-        runner = DeepseekV4Runner(model, max_tokens=256, full_logits=True)
+        runner = DeepseekV4Runner(
+            model, max_tokens=256, full_logits=True, c4_aux_streams=args.c4_aux_streams
+        )
         captured = {}
         for n in reversed(CAPTURE_SIZES):
             start = time.perf_counter()
@@ -99,6 +101,14 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
+        help="freeze the initialized worker heap during serving (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--c4-aux-streams", action=argparse.BooleanOptionalAction, default=DEFAULT_C4_AUX_STREAMS,
+        help="overlap C4 projections and compression up to 1024 rows (default: %(default)s)",
+    )
     for name in ("model", "oracle", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--max-len", type=int, default=9216)

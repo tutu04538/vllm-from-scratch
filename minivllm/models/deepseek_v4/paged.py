@@ -12,6 +12,40 @@ from .kernels.stable_c4_topk import stable_c4_topk
 from .layout import HISTORY_PAGE, PAGE, STATE_PAGE, SWA_WINDOW
 
 
+class C4Streams:
+    """One set per runner, shared by the sequential C4 layers and graph sizes."""
+
+    def __init__(self, device):
+        self.compressor = torch.cuda.Stream(device)
+        self.index_compressor = torch.cuda.Stream(device)
+        self.weights = torch.cuda.Stream(device)
+
+    def project_and_compress(self, attn, x, batch, cache, trace):
+        main = torch.cuda.current_stream(x.device)
+        ready = main.record_event()
+        self.compressor.wait_event(ready)
+        with torch.cuda.stream(self.compressor):
+            attn.pool("attn.compressor", x, batch.pos, cache, 512, batch)
+        self.index_compressor.wait_event(ready)
+        with torch.cuda.stream(self.index_compressor):
+            attn.pool("attn.indexer.compressor", x, batch.pos, cache, 128, batch)
+
+        weights = None
+        if batch.long_index:
+            self.weights.wait_event(ready)
+            with torch.cuda.stream(self.weights):
+                weights = F.linear(x, attn.w["attn.indexer.weights_proj.weight"])
+
+        q, qr = attn.project_input(x, batch.pos, batch.slots, cache, trace)
+        ids, lens = batch.extra(attn, x, qr, cache, weights=weights)
+        if not batch.long_index:
+            # No logits kernel consumes index_pages on this step. Join its
+            # writer before the next layer/step or allocator reuse.
+            main.wait_stream(self.index_compressor)
+        main.wait_stream(self.compressor)
+        return q, ids, lens
+
+
 class LayerCache:
     def __init__(self, layout, ratio, device):
         self.swa = Pages(layout.swa_pages * PAGE, PAGE, device)
@@ -59,10 +93,13 @@ class PagedBatch:
         max_len,
         long_index,
         compress_scratch,
+        *,
+        c4_streams=None,
     ):
         self.ids, self.pos, self.tables = ids, positions, row_tables
         self.max_len, self.long_index = max_len, long_index
         self.compress_scratch = compress_scratch
+        self.c4_streams = c4_streams
         dev = ids.device
         self.rows = torch.arange(len(ids), device=dev, dtype=torch.int32)
         self.current_page = (
@@ -131,28 +168,33 @@ class PagedBatch:
         self._compressed_slots[key] = slots
         return slots
 
-    def extra(self, attn, x, qr, cache):
+    def extra(self, attn, x, qr, cache, *, weights=None):
         r = attn.r
         if r == 4 and self.long_index:
-            return self._build_extra(attn, x, qr, cache)
+            return self._build_extra(attn, x, qr, cache, weights)
         cached = self._static_extra.get(r)
         if cached is None:
             cached = self._build_extra(attn, x, qr, cache)
             self._static_extra[r] = cached
         return cached
 
-    def _build_extra(self, attn, x, qr, cache):
+    def _build_extra(self, attn, x, qr, cache, weights=None):
         r = attn.r
         available, col = self.prepared[r]
         lens = available.clamp_max(col.shape[1])
         logical = col
         if r == 4 and self.long_index:
             q = attn.w.projection("attn.indexer.wq_b", qr).view(-1, 64, 128)
-            weights = F.linear(x, attn.w["attn.indexer.weights_proj.weight"])
+            if weights is None:
+                weights = F.linear(x, attn.w["attn.indexer.weights_proj.weight"])
+            else:
+                torch.cuda.current_stream(x.device).wait_stream(self.c4_streams.weights)
             q, weights = fused_indexer_q_rope_quant(
                 self.pos, q, attn.trig, weights, 128**-0.5, 64**-0.5, use_fp4=False
             )
             lengths = available.reshape(-1, 1)
+            if self.c4_streams is not None:
+                torch.cuda.current_stream(x.device).wait_stream(self.c4_streams.index_compressor)
             scores = deep_gemm.fp8_fp4_paged_mqa_logits(
                 (q[:, None], None),
                 cache.index_pages.unsqueeze(2),
@@ -190,13 +232,17 @@ class PagedBatch:
 
 def paged_attention(attn, x, batch, cache, *, partial_output=False):
     trace = {}
-    q, qr = attn.project_input(x, batch.pos, batch.slots, cache, trace)
     opts = {}
+    if attn.r == 4 and batch.c4_streams is not None:
+        q, ids, lens = batch.c4_streams.project_and_compress(attn, x, batch, cache, trace)
+    else:
+        q, qr = attn.project_input(x, batch.pos, batch.slots, cache, trace)
+        if attn.r:
+            attn.pool("attn.compressor", x, batch.pos, cache, 512, batch)
+            if attn.r == 4:
+                attn.pool("attn.indexer.compressor", x, batch.pos, cache, 128, batch)
+            ids, lens = batch.extra(attn, x, qr, cache)
     if attn.r:
-        attn.pool("attn.compressor", x, batch.pos, cache, 512, batch)
-        if attn.r == 4:
-            attn.pool("attn.indexer.compressor", x, batch.pos, cache, 128, batch)
-        ids, lens = batch.extra(attn, x, qr, cache)
         opts = {
             "extra_kv_cache": cache.compressed.data,
             "extra_indices": ids,

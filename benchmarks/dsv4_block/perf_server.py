@@ -12,12 +12,16 @@ import torch.distributed as dist
 from stream_service import Streams
 
 from minivllm.config import ModelConfig
-from minivllm.engine.deepseek_v4 import DEFAULT_ASYNC_SCHEDULING, DeepseekV4Engine
+from minivllm.engine.deepseek_v4 import (
+    DEFAULT_ASYNC_SCHEDULING,
+    DEFAULT_FREEZE_GC,
+    DeepseekV4Engine,
+)
 from minivllm.model_loader import get_model
 from minivllm.models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
 from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
 from minivllm.worker.gpu.dsv4_memory import memory_snapshot, size_runner
-from minivllm.worker.gpu.dsv4_runner import DeepseekV4Runner
+from minivllm.worker.gpu.dsv4_runner import DEFAULT_C4_AUX_STREAMS, DeepseekV4Runner
 
 
 class ProfileRunner(DeepseekV4Runner):
@@ -98,6 +102,7 @@ def main(args):
         runner, ledger = size_runner(
             model,
             initial,
+            c4_aux_streams=args.c4_aux_streams,
             blocks=args.blocks,
             utilization=args.gpu_memory_utilization,
             budget_gib=args.memory_budget_gib,
@@ -112,6 +117,7 @@ def main(args):
             token_budget=args.prefill_token_budget,
             reserve_full_isl=args.reserve_full_isl,
             async_scheduling=args.async_scheduling,
+            freeze_gc=args.freeze_gc,
         )
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / f"memory-{local}.json").write_text(json.dumps(ledger, indent=2))
@@ -219,6 +225,14 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
+        help="freeze the initialized worker heap during serving (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--c4-aux-streams", action=argparse.BooleanOptionalAction, default=DEFAULT_C4_AUX_STREAMS,
+        help="overlap C4 projections and compression up to 1024 rows (default: %(default)s)",
+    )
     parser.add_argument(
         "--async-scheduling",
         action=argparse.BooleanOptionalAction,

@@ -11,7 +11,7 @@ from ...models.deepseek_v4.layout import (
     PAGE,
     CacheLayout,
 )
-from .dsv4_runner import CAPTURE_SIZES, DeepseekV4Runner
+from .dsv4_runner import CAPTURE_SIZES, DEFAULT_C4_AUX_STREAMS, DeepseekV4Runner
 
 MIB = 1024**2
 GIB = 1024**3
@@ -118,12 +118,15 @@ def size_runner(
     prefill_token_budget=DEFAULT_PREFILL_TOKEN_BUDGET,
     runner_type=DeepseekV4Runner,
     capture=True,
+    c4_aux_streams=DEFAULT_C4_AUX_STREAMS,
 ):
     """Return a warmed runner and per-rank evidence for the selected capacity."""
     device = model.device
     if not 0 < prefill_token_budget <= model.max_len:
         raise ValueError("prefill token budget must be between 1 and max model length")
     width = max(prefill_token_budget, max(CAPTURE_SIZES))
+    # Existing custom runner factories can keep their one-model signature.
+    runner_options = {"c4_aux_streams": True} if c4_aux_streams else {}
     ledger = {
         "initial": initial,
         "weights": memory_snapshot(device),
@@ -137,7 +140,7 @@ def size_runner(
         probe_blocks = _profile_blocks(model.max_len, width)
         model.allocate_cache(probe_blocks, max_batch_tokens=width)
         probe = {}
-        provisional = runner_type(model)
+        provisional = runner_type(model, **runner_options)
         _warm(model, provisional, probe, capture)
         ledger["probe"] = probe
         measured = list(probe["capture"].values()) if capture else []
@@ -190,7 +193,7 @@ def size_runner(
             )
         torch.cuda.reset_peak_memory_stats(device)
     model.allocate_cache(blocks, max_batch_tokens=width)
-    runner = runner_type(model)
+    runner = runner_type(model, **runner_options)
     try:
         _warm(model, runner, ledger, capture)
     except BaseException:

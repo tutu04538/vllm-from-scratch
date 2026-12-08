@@ -1,7 +1,9 @@
 """Continuous greedy generation on the two request-owning TP4 replicas."""
 
+import gc
 from collections import deque
 from dataclasses import dataclass
+from threading import Lock
 
 import torch
 import torch.distributed as dist
@@ -18,6 +20,34 @@ from ..sampling_params import SamplingParams
 
 
 DEFAULT_ASYNC_SCHEDULING = True
+DEFAULT_FREEZE_GC = True
+
+
+class _WorkerGC:
+    """Share a process-wide frozen generation across live DSV4 engines."""
+
+    def __init__(self):
+        self.users = 0
+        self.owns_freeze = False
+        self.lock = Lock()
+
+    def acquire(self):
+        with self.lock:
+            if self.users == 0 and not gc.get_freeze_count():
+                gc.collect()
+                gc.freeze()
+                self.owns_freeze = True
+            self.users += 1
+
+    def release(self):
+        with self.lock:
+            self.users -= 1
+            if self.users == 0 and self.owns_freeze:
+                gc.unfreeze()
+                self.owns_freeze = False
+
+
+_worker_gc = _WorkerGC()
 
 
 @dataclass
@@ -40,6 +70,7 @@ class DeepseekV4Engine:
         *,
         reserve_full_isl=True,
         async_scheduling=DEFAULT_ASYNC_SCHEDULING,
+        freeze_gc=DEFAULT_FREEZE_GC,
     ):
         self.runner = runner
         if (
@@ -76,6 +107,9 @@ class DeepseekV4Engine:
         self.free_rows = deque(range(1, max_requests + 1))
         self.rows = {}
         self.pages = {}
+        self.freeze_gc = freeze_gc
+        if freeze_gc:
+            _worker_gc.acquire()
 
     def submit(
         self, key, token_ids, *, max_tokens=32, ignore_eos=False, stop_token_ids=()
@@ -125,10 +159,15 @@ class DeepseekV4Engine:
             self.pending = None
 
     def close(self):
-        self._flush_pending()
-        if self.control_group is not None:
-            dist.destroy_process_group(self.control_group)
-            self.control_group = None
+        try:
+            self._flush_pending()
+            if self.control_group is not None:
+                dist.destroy_process_group(self.control_group)
+                self.control_group = None
+        finally:
+            if self.freeze_gc:
+                _worker_gc.release()
+                self.freeze_gc = False
 
     def step(self, allow_graph=True):
         # A waiting request can be admitted or a running request preempted.
