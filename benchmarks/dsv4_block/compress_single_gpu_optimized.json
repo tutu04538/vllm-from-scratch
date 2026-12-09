@@ -1,0 +1,338 @@
+[
+  {
+    "ratio": 4,
+    "tokens": 1,
+    "pattern": "nonboundary",
+    "active": 0,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 0.7469116550793461,
+    "triton_us": 0.789186770810091,
+    "ratio_triton_over_cute": 1.056599887608199,
+    "measurements_us": {
+      "cute": [
+        0.7006221887115461,
+        0.793201121447146
+      ],
+      "triton": [
+        0.8004032101817105,
+        0.7779703314384717
+      ]
+    }
+  },
+  {
+    "ratio": 4,
+    "tokens": 1,
+    "pattern": "boundary",
+    "active": 1,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 5.61227854437703,
+    "triton_us": 3.0110613174707326,
+    "ratio_triton_over_cute": 0.5365131637109369,
+    "measurements_us": {
+      "cute": [
+        5.611284921197698,
+        5.613272167556363
+      ],
+      "triton": [
+        3.0076911049062294,
+        3.014431530035236
+      ]
+    }
+  },
+  {
+    "ratio": 4,
+    "tokens": 32,
+    "pattern": "mixed",
+    "active": 8,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 5.677220985537387,
+    "triton_us": 3.0518713600284118,
+    "ratio_triton_over_cute": 0.5375643061637017,
+    "measurements_us": {
+      "cute": [
+        5.682209834862988,
+        5.672232136211786
+      ],
+      "triton": [
+        3.062394715108122,
+        3.041348004948701
+      ]
+    }
+  },
+  {
+    "ratio": 4,
+    "tokens": 32,
+    "pattern": "boundary",
+    "active": 32,
+    "changed_records": 1,
+    "worst_rel_rms": 8.44210248374111e-08,
+    "cute_us": 5.838326194288746,
+    "triton_us": 3.147608228182998,
+    "ratio_triton_over_cute": 0.5391285316092989,
+    "measurements_us": {
+      "cute": [
+        5.832780148215281,
+        5.843872240362212
+      ],
+      "triton": [
+        3.1417288459264316,
+        3.1534876104395644
+      ]
+    }
+  },
+  {
+    "ratio": 4,
+    "tokens": 128,
+    "pattern": "mixed",
+    "active": 32,
+    "changed_records": 1,
+    "worst_rel_rms": 3.3733604709595966e-07,
+    "cute_us": 5.656427034733333,
+    "triton_us": 3.0159674299732013,
+    "ratio_triton_over_cute": 0.5331930229902428,
+    "measurements_us": {
+      "cute": [
+        5.65261805406134,
+        5.660236015405328
+      ],
+      "triton": [
+        3.0120480112183143,
+        3.0198868487280883
+      ]
+    }
+  },
+  {
+    "ratio": 4,
+    "tokens": 128,
+    "pattern": "boundary",
+    "active": 128,
+    "changed_records": 1,
+    "worst_rel_rms": 2.1063259580955673e-08,
+    "cute_us": 5.902900788189704,
+    "triton_us": 3.43403874817486,
+    "ratio_triton_over_cute": 0.5817544409768078,
+    "measurements_us": {
+      "cute": [
+        5.905198991149291,
+        5.900602585230119
+      ],
+      "triton": [
+        3.4323208430370973,
+        3.435756653312623
+      ]
+    }
+  },
+  {
+    "ratio": 4,
+    "tokens": 256,
+    "pattern": "mixed",
+    "active": 64,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 5.804701777023563,
+    "triton_us": 4.09238401263072,
+    "ratio_triton_over_cute": 0.7050119316774174,
+    "measurements_us": {
+      "cute": [
+        5.810948572301523,
+        5.7984549817456035
+      ],
+      "triton": [
+        4.092656556072248,
+        4.0921114691891916
+      ]
+    }
+  },
+  {
+    "ratio": 4,
+    "tokens": 256,
+    "pattern": "boundary",
+    "active": 256,
+    "changed_records": 2,
+    "worst_rel_rms": 8.621568122180179e-05,
+    "cute_us": 6.11052184757292,
+    "triton_us": 4.464161675139261,
+    "ratio_triton_over_cute": 0.7305696283390938,
+    "measurements_us": {
+      "cute": [
+        6.108577044573368,
+        6.112466650572472
+      ],
+      "triton": [
+        4.470624579004495,
+        4.457698771274026
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 1,
+    "pattern": "nonboundary",
+    "active": 0,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 1.6522897271070733,
+    "triton_us": 1.5458427083707824,
+    "ratio_triton_over_cute": 0.9355760572798182,
+    "measurements_us": {
+      "cute": [
+        1.6580126887169953,
+        1.6465667654971514
+      ],
+      "triton": [
+        1.5552994308607133,
+        1.5363859858808513
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 1,
+    "pattern": "boundary",
+    "active": 1,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 3.709731428751433,
+    "triton_us": 3.769823073973985,
+    "ratio_triton_over_cute": 1.0161983815746944,
+    "measurements_us": {
+      "cute": [
+        3.6984498749708736,
+        3.7210129825319926
+      ],
+      "triton": [
+        3.758976497214373,
+        3.780669650733597
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 32,
+    "pattern": "mixed",
+    "active": 0,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 1.6592461326995442,
+    "triton_us": 1.7453816031363298,
+    "ratio_triton_over_cute": 1.0519124129562658,
+    "measurements_us": {
+      "cute": [
+        1.7693592183852533,
+        1.5491330470138354
+      ],
+      "triton": [
+        1.7940484024198862,
+        1.6967148038527737
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 32,
+    "pattern": "boundary",
+    "active": 32,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 5.676677791974163,
+    "triton_us": 6.286837039149182,
+    "ratio_triton_over_cute": 1.1074852703526132,
+    "measurements_us": {
+      "cute": [
+        5.670653111942142,
+        5.682702472006184
+      ],
+      "triton": [
+        6.289775363386494,
+        6.28389871491187
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 128,
+    "pattern": "mixed",
+    "active": 1,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 4.571767552138963,
+    "triton_us": 4.368703838559371,
+    "ratio_triton_over_cute": 0.9555831062573192,
+    "measurements_us": {
+      "cute": [
+        4.577906946669389,
+        4.565628157608537
+      ],
+      "triton": [
+        4.36847966896535,
+        4.368928008153393
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 128,
+    "pattern": "boundary",
+    "active": 128,
+    "changed_records": 3,
+    "worst_rel_rms": 4.314402394811623e-05,
+    "cute_us": 13.849753210493144,
+    "triton_us": 14.981128345288647,
+    "ratio_triton_over_cute": 1.0816891909625022,
+    "measurements_us": {
+      "cute": [
+        13.85011374659086,
+        13.849392674395427
+      ],
+      "triton": [
+        14.990056309195435,
+        14.97220038138186
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 256,
+    "pattern": "mixed",
+    "active": 2,
+    "changed_records": 0,
+    "worst_rel_rms": 0.0,
+    "cute_us": 5.285086076258786,
+    "triton_us": 5.421712988436343,
+    "ratio_triton_over_cute": 1.0258514071873495,
+    "measurements_us": {
+      "cute": [
+        5.287735990547424,
+        5.282436161970148
+      ],
+      "triton": [
+        5.400305855035905,
+        5.443120121836781
+      ]
+    }
+  },
+  {
+    "ratio": 128,
+    "tokens": 256,
+    "pattern": "boundary",
+    "active": 256,
+    "changed_records": 5,
+    "worst_rel_rms": 0.0006938059232197702,
+    "cute_us": 23.391036139475382,
+    "triton_us": 23.9046619144504,
+    "ratio_triton_over_cute": 1.0219582310040645,
+    "measurements_us": {
+      "cute": [
+        23.507128956616594,
+        23.27494332233417
+      ],
+      "triton": [
+        23.90838445619095,
+        23.900939372709853
+      ]
+    }
+  }
+]

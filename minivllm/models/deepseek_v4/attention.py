@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from deep_gemm import fp8_fp4_mqa_logits
 from flashinfer.mla._sparse_mla_sm120 import _SparseMLAPagedAttentionRunner
 
-from .kernels.compress_cute import compress_norm_rope_store_cutedsl
+from .kernels.compress_backend import compress as compress_main
 from .kernels.fp8 import rope_cache, weight_layout
 from .kernels.fused_compress_quant_cache import compress_norm_rope_store_triton
 from .kernels.fused_indexer_q import fused_indexer_q_rope_quant
@@ -71,7 +71,7 @@ class Attention:
             pdl_kwargs=flags,
         )
         store = (
-            compress_norm_rope_store_cutedsl
+            compress_main
             if dim == 512
             else compress_norm_rope_store_triton
         )
