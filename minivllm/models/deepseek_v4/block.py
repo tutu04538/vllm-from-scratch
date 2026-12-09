@@ -12,7 +12,7 @@ from .weights import LayerWeights
 
 
 class DeepSeekV4Block:
-    def __init__(self, model, layer, capacity=2304, device="cuda:0", parallel=None):
+    def __init__(self, model, layer, capacity=2304, device="cuda:0", parallel=None, *, draft=False):
         if capacity < 1:
             raise ValueError("capacity must be positive")
         device = torch.device(device)
@@ -24,8 +24,9 @@ class DeepSeekV4Block:
             raise ValueError("this block targets the SM120 sparse MLA backend")
         self.layer, self.capacity = layer, capacity
         self.parallel = parallel or LayerParallel()
-        self.w = LayerWeights(model, layer, device, self.parallel)
-        self.w.merge("attn.qkv", "attn.wq_a", "attn.wkv")
+        self.w = LayerWeights(model, layer, device, self.parallel, draft=draft)
+        if not draft:
+            self.w.merge("attn.qkv", "attn.wq_a", "attn.wkv")
         self.w.merge(
             "ffn.shared_experts.gate_up",
             "ffn.shared_experts.w1",

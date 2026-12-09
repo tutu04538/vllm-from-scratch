@@ -14,16 +14,18 @@ from .parallel import LayerParallel
 
 
 class LayerWeights:
-    def __init__(self, model, layer, device, parallel=None):
+    def __init__(self, model, layer, device, parallel=None, *, draft=False):
         self.parallel = parallel or LayerParallel()
         model = Path(model)
         self.config = json.loads((model / "config.json").read_text())
-        if not 0 <= layer < self.config["num_hidden_layers"]:
+        layers = self.config["num_hidden_layers"]
+        valid_layers = range(layers, len(self.config["compress_ratios"])) if draft else range(layers)
+        if layer not in valid_layers:
             raise ValueError(f"invalid layer {layer}")
         index = json.loads((model / "model.safetensors.index.json").read_text())[
             "weight_map"
         ]
-        prefix = f"layers.{layer}."
+        prefix = f"mtp.{layer - layers}." if draft else f"layers.{layer}."
         files = defaultdict(list)
         self.local_experts = self.parallel.experts(self.config["n_routed_experts"])
         for name, shard in index.items():
@@ -44,7 +46,7 @@ class LayerWeights:
                 for name in names:
                     short = name[len(prefix) :]
                     axis = None
-                    if short == "attn.attn_sink" or short.startswith(
+                    if short in ("attn.attn_sink", "markov_head.markov_w2.weight") or short.startswith(
                         (
                             "attn.wq_b.",
                             "attn.wo_a.",

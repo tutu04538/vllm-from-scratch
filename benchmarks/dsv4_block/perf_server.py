@@ -100,6 +100,8 @@ def main(args):
             num_blocks=0,
             max_requests=128,
         )
+        if args.dspark:
+            model.enable_dspark(args.model, args.dspark_tokens, args.dspark_max_batch, args.dspark_verifier)
         runner, ledger = size_runner(
             model,
             initial,
@@ -121,10 +123,12 @@ def main(args):
             async_scheduling=args.async_scheduling,
             freeze_gc=args.freeze_gc,
         )
+        engine.time_draft = args.dspark
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / f"memory-{local}.json").write_text(json.dumps(ledger, indent=2))
         if local in (0, 4):
             stats = (args.output / f"dp{group.replica}.jsonl").open("w", buffering=1)
+        cmd_flag = torch.zeros(1, dtype=torch.int32, device=device)
         if local == 0:
             http = Streams(args.port)
             http.start()
@@ -134,8 +138,18 @@ def main(args):
         idle = True
         last_run = ""
         while True:
-            commands = [http.poll(idle) if local == 0 else None]
-            dist.broadcast_object_list(commands, src=0, group=engine.control_group)
+            if engine.draft is not None and not idle:
+                polled = http.poll(False) if local == 0 else None
+                cmd_flag[0] = int(bool(polled)) if local == 0 else 0
+                dist.broadcast(cmd_flag, src=0)
+                if cmd_flag.item():
+                    commands = [polled if local == 0 else None]
+                    dist.broadcast_object_list(commands, src=0, group=engine.control_group)
+                else:
+                    commands = [[]]
+            else:
+                commands = [http.poll(idle) if local == 0 else None]
+                dist.broadcast_object_list(commands, src=0, group=engine.control_group)
             for cmd in commands[0]:
                 if cmd[0] == "stop":
                     stop = True
@@ -177,18 +191,20 @@ def main(args):
                 )
                 stats.write(json.dumps(log) + "\n")
             if not idle:
-                sent = (
-                    [
+                if local == 4:
+                    sent = [
                         (e["request_id"], e["token_ids"], e["finish_reason"])
                         for e in events
                     ]
-                    if group.shard == 0
-                    else []
-                )
-                gathered = [None] * 8
-                dist.all_gather_object(gathered, sent, group=engine.control_group)
-                if http:
-                    http.publish(gathered[0] + gathered[4])
+                    dist.send_object_list([sent], dst=0, group=engine.control_group)
+                elif local == 0:
+                    sent = [
+                        (e["request_id"], e["token_ids"], e["finish_reason"])
+                        for e in events
+                    ]
+                    peer = [None]
+                    dist.recv_object_list(peer, src=4, group=engine.control_group)
+                    http.publish(sent + peer[0])
                 tick += 1
         (args.output / f"rank-{local}.json").write_text(
             json.dumps(
@@ -200,6 +216,10 @@ def main(args):
                     "eager": dict(runner.eager),
                     "blocks": blocks,
                     "async_scheduling": args.async_scheduling,
+                    "dspark": args.dspark,
+                    "dspark_verifier": args.dspark_verifier if args.dspark else None,
+                    "dspark_tokens": args.dspark_tokens if args.dspark else 0,
+                    "dspark_max_batch": args.dspark_max_batch if args.dspark else 0,
                     "overlapped_steps": engine.overlapped_steps,
                     "prefill_token_budget": args.prefill_token_budget,
                     "single_row_decode": {
@@ -235,6 +255,11 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dspark-verifier", choices=("serial", "block"), default="serial",
+                        help="serial preserves ordinary decode row shapes; block verifies all candidates together")
+    parser.add_argument("--dspark", action="store_true", help="enable fixed-length greedy DSpark verification")
+    parser.add_argument("--dspark-tokens", type=int, default=3, choices=range(1, 6))
+    parser.add_argument("--dspark-max-batch", type=int, default=1, help="maximum requests per replica for drafting")
     DecodeOptions.add_arguments(parser)
     parser.add_argument(
         "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,

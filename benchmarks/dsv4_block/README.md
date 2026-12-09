@@ -1,6 +1,6 @@
 # 001 单卡真实 decoder block 验收
 
-八卡单层见 [002](002.md)，43 层连续生成与 CUDA Graph 的验收和复跑命令见 [003](003.md)。同机固定短负载和 seed42 长负载的吞吐、TTFT、TPOT、KV 容量对照与复现命令见 [004](004.md)。显存布局、自动定容和优化前后实测见 [005](005.md)。Triton mHC 默认后端、TileLang 回退与八卡对照见 [mHC 后端](mhc_results/README.md)。 八卡 Sequence Parallel 的开关、端到端与任务得分见 [Sequence Parallel](sequence_parallel_results/README.md)。 256 与 2,048 的预填调度预算对照见 [prefill token budget](prefill_budget_results/README.md)。 逐项追平 vLLM 的记录见 [长测吞吐优化](long_perf_results/README.md)。
+八卡单层见 [002](002.md)，43 层连续生成与 CUDA Graph 的验收和复跑命令见 [003](003.md)。同机固定短负载和 seed42 长负载的吞吐、TTFT、TPOT、KV 容量对照与复现命令见 [004](004.md)。显存布局、自动定容和优化前后实测见 [005](005.md)。Triton mHC 默认后端、TileLang 回退与八卡对照见 [mHC 后端](mhc_results/README.md)。 八卡 Sequence Parallel 的开关、端到端与任务得分见 [Sequence Parallel](sequence_parallel_results/README.md)。 256 与 2,048 的预填调度预算对照见 [prefill token budget](prefill_budget_results/README.md)。 逐项追平 vLLM 的记录见 [长测吞吐优化](long_perf_results/README.md)。 八卡 DSpark 投机解码实现、优化与验收见 [DSpark 验收](dspark_report.md)。
 
 2026-12-02 在 NSSL-5090X8 的一张 RTX 5090 上完成。使用 DeepSeek-V4-Flash-0731 官方权重，revision `7872f01b1d1fe23eabc4c98b48bffcef5a386062`。环境为 vLLM 0.28.0、FlashInfer 0.6.18、PyTorch 2.13.0+cu130、驱动 590.44.01。仓库分支为 `5090-dpsk-0731`。
 

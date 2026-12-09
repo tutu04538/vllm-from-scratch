@@ -1,6 +1,7 @@
 """Continuous greedy generation on the two request-owning TP4 replicas."""
 
 import gc
+import time
 from collections import deque
 from dataclasses import dataclass
 from threading import Lock
@@ -73,6 +74,13 @@ class DeepseekV4Engine:
         freeze_gc=DEFAULT_FREEZE_GC,
     ):
         self.runner = runner
+        self.draft = getattr(runner.model, "draft", None)
+        self.configured_draft = self.draft
+        self.wants_async = async_scheduling
+        self.new_arrivals = set()
+        self.time_draft = False
+        self.pending_proposal = None
+        self._last_proposal_ms = None
         if (
             not 0 < token_budget <= len(runner.owners)
             or not 0 < max_requests < runner.tables.max_num_reqs
@@ -87,29 +95,93 @@ class DeepseekV4Engine:
             reserve_null_block=True,
         )
         self.control_group = (
-            dist.new_group(backend="gloo") if async_scheduling else None
+            dist.new_group(backend="gloo") if async_scheduling or self.draft else None
         )
         self.pending = None
         self.ready_events = []
         self.overlapped_steps = 0
-        schedule_type = AsyncScheduler if async_scheduling else Scheduler
-        self.scheduler = schedule_type(
-            SchedulerConfig(
-                max_num_seqs=max_requests,
-                async_scheduling=async_scheduling,
-                max_num_batched_tokens=token_budget,
-                scheduler_reserve_full_isl=reserve_full_isl,
-            ),
-            self.kv,
-            self.max_len,
-            use_v2_model_runner=True,
+        self.scheduler_options = dict(
+            max_num_seqs=max_requests, max_num_batched_tokens=token_budget,
+            scheduler_reserve_full_isl=reserve_full_isl,
         )
+        self.scheduler = self._new_scheduler()
         self.free_rows = deque(range(1, max_requests + 1))
         self.rows = {}
         self.pages = {}
         self.freeze_gc = freeze_gc
         if freeze_gc:
             _worker_gc.acquire()
+
+    def _new_scheduler(self):
+        asynchronous = self.wants_async and self.draft is None
+        cls = AsyncScheduler if asynchronous else Scheduler
+        if self.configured_draft is not None:
+            from .dspark import DSparkScheduler
+            cls = DSparkScheduler
+        scheduler = cls(
+            SchedulerConfig(async_scheduling=asynchronous, **self.scheduler_options),
+            self.kv, self.max_len, use_v2_model_runner=True,
+        )
+        if self.configured_draft is not None:
+            scheduler.overlap = asynchronous
+            self.runner.defer_retirement = self.draft is not None
+            if self.draft is not None:
+                # The draft owns a separate sliding window and uses no lookahead pages.
+                scheduler.num_spec_tokens = self.draft.candidates
+        return scheduler
+
+    def _flush_proposal(self):
+        if self.pending_proposal is None:
+            return
+        eligible, host, ready, started = self.pending_proposal
+        self.pending_proposal = None
+        ready.synchronize()
+        guesses = host.tolist()
+        if started is not None:
+            self._last_proposal_ms = (time.perf_counter() - started) * 1000
+        if self.draft is None:
+            return
+        for req, tokens in zip(eligible, guesses):
+            if req.request_id not in self.scheduler.requests:
+                continue
+            limit = min(
+                req.max_tokens - req.num_output_tokens - 1,
+                self.max_len - req.num_tokens - 1,
+            )
+            req.spec_token_ids = tokens[: max(0, limit)]
+
+    def _select_admission_mode(self):
+        # Select at a drained boundary. Never migrate computed rows or pending
+        # CUDA work between the normal async and the verifying scheduler.
+        self._flush_proposal()
+        outstanding = len(self.scheduler.requests) - len(self.new_arrivals)
+        busy = outstanding or self.pending is not None or bool(self.ready_events)
+        if self.draft is not None and self.control_group is not None:
+            state = torch.tensor(
+                [int(bool(busy)), len(self.scheduler.requests)],
+                dtype=torch.int32,
+                device=self.runner.device,
+            )
+            dist.all_reduce(state, op=dist.ReduceOp.MAX)
+        else:
+            state = torch.tensor([int(bool(busy)), len(self.scheduler.requests)], dtype=torch.int32)
+            dist.all_reduce(state, op=dist.ReduceOp.MAX, group=self.control_group)
+        self.new_arrivals.clear()
+        busy, width = state.tolist()
+        if not width:
+            return
+        selected = self.configured_draft if width <= self.configured_draft.max_batch else None
+        if selected is self.draft or (selected is not None and busy):
+            return
+        # A burst can follow the first prompt almost immediately. Discard only
+        # the unverified suggestions; sync verification has already settled all
+        # accepted tokens and page ownership. No live state is moved.
+        for req in self.scheduler.requests.values():
+            req.spec_token_ids = []
+        self.draft = selected
+        self.scheduler.overlap = selected is None and self.wants_async
+        self.scheduler.num_spec_tokens = selected.candidates if selected else 0
+        self.runner.defer_retirement = selected is not None
 
     def submit(
         self, key, token_ids, *, max_tokens=32, ignore_eos=False, stop_token_ids=()
@@ -134,6 +206,8 @@ class DeepseekV4Engine:
             stop_token_ids=list(stop_token_ids),
         )
         self.scheduler.add_request(Request(key, token_ids, params))
+        if self.configured_draft is not None:
+            self.new_arrivals.add(key)
 
     def _release(self, key):
         if key in self.rows:
@@ -145,6 +219,7 @@ class DeepseekV4Engine:
     def cancel(self, key):
         self._flush_pending()
         self.ready_events = [e for e in self.ready_events if e["request_id"] != key]
+        self.new_arrivals.discard(key)
         removed = self.scheduler.finish_requests([key], RequestStatus.FINISHED_ABORTED)
         self._release(key)
         return bool(removed)
@@ -160,6 +235,7 @@ class DeepseekV4Engine:
 
     def close(self):
         try:
+            self._flush_proposal()
             self._flush_pending()
             if self.control_group is not None:
                 dist.destroy_process_group(self.control_group)
@@ -170,6 +246,8 @@ class DeepseekV4Engine:
                 self.freeze_gc = False
 
     def step(self, allow_graph=True):
+        if self.configured_draft is not None:
+            self._select_admission_mode()
         # A waiting request can be admitted or a running request preempted.
         # Settle the old plan before changing local ownership in either case.
         if self.pending is not None and (
@@ -182,6 +260,7 @@ class DeepseekV4Engine:
         for key in plan.preempted_req_ids or ():
             self._release(key)
         ids, pos, owners, ends = [], [], [], {}
+        spans = {}
         previous_rows = {} if self.control_group is not None else None
         at_limit = False
         prefill = False
@@ -197,6 +276,8 @@ class DeepseekV4Engine:
                     self.rows[key], (list(pages),), overwrite=True
                 )
                 self.pages[key] = pages
+            offset = len(ids)
+            spans[key] = (offset, n, start)
             if previous is not None and start == req.num_tokens:
                 # The scheduler reserved this token. Its actual ID is in the
                 # previous replay's sample buffer, at that plan's request row.
@@ -205,6 +286,8 @@ class DeepseekV4Engine:
                 ids.append(0)
             else:
                 ids.extend(req.all_token_ids[start : start + n])
+                if self.draft:
+                    ids.extend(plan.scheduled_spec_decode_tokens.get(key, ()))
             at_limit |= (
                 req.num_output_tokens + req.num_output_placeholders >= req.max_tokens
                 or start + n + 1 >= self.max_len
@@ -213,7 +296,7 @@ class DeepseekV4Engine:
             owners.extend([self.rows[key]] * n)
             if not req.is_prefill_chunk:
                 ends[key] = len(ids) - 1
-            prefill |= n != 1 or start < req.num_prompt_tokens
+            prefill |= (n != 1 and key not in plan.scheduled_spec_decode_tokens) or start < req.num_prompt_tokens
             live[key] = {
                 "row": self.rows[key],
                 "start": start,
@@ -221,6 +304,7 @@ class DeepseekV4Engine:
                 "pages": pages,
             }
         self.runner.tables.apply_staged_writes()
+        serial = False
         if self.control_group is None:
             flags = torch.tensor(
                 [len(ids), int(prefill)], device=self.runner.device, dtype=torch.int32
@@ -233,14 +317,32 @@ class DeepseekV4Engine:
             # still have a multi-page prefill ahead of it. Drain at this
             # boundary, as the next plan can preempt and reuse its pages.
             partial = len(plan.num_scheduled_tokens) != len(self.scheduler.running)
-            flags = torch.tensor([
-                len(ids), int(prefill), int(at_limit or partial),
-                int(bool(self.ready_events) or previous is not None),
-            ])
-            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.control_group)
-            width, mixed, last, deliver = flags.tolist()
-            defer = allow_graph and not mixed and not last
+            if self.draft:
+                flags = torch.tensor(
+                    [
+                        len(ids),
+                        int(prefill),
+                        int(at_limit or partial),
+                        int(bool(self.ready_events) or previous is not None),
+                        int(bool(plan.scheduled_spec_decode_tokens)),
+                        len(spans),
+                    ],
+                    dtype=torch.int64,
+                    device=self.runner.device,
+                )
+                dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+            else:
+                flags = torch.tensor([
+                    len(ids), int(prefill), int(at_limit or partial),
+                    int(bool(self.ready_events) or previous is not None),
+                ])
+                dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.control_group)
+            width, mixed, last, deliver, *extra = flags.tolist()
+            has_candidates = bool(extra and extra[0])
+            serial = has_candidates and self.draft.verifier == "serial"
+            defer = self.wants_async and self.draft is None and allow_graph and not mixed and not last
         sched_info = {
+            "dspark_active": self.draft is not None,
             "running": len(self.scheduler.running),
             "waiting": len(self.scheduler.waiting),
             "free_pages": self.kv.num_free_blocks(),
@@ -250,6 +352,18 @@ class DeepseekV4Engine:
             self._flush_pending()
             events, self.ready_events = self.ready_events, []
             return events, dict(done=not deliver, **sched_info)
+        sample_rows = list(ends.values()) if mixed else None
+        if self.draft and mixed:
+            for key, candidates in plan.scheduled_spec_decode_tokens.items():
+                sample_rows.extend(range(ends[key] - len(candidates), ends[key]))
+        timed = time.perf_counter() if self.time_draft else None
+        if serial:
+            from .dspark import finish_round, verify_serial
+            chosen, info, examined = verify_serial(self, plan, spans, ends, ids, pos, owners, allow_graph)
+            verify_ms = (time.perf_counter() - timed) * 1000 if timed is not None else None
+            events, stats = finish_round(self, plan, spans, ends, pos, owners, chosen, observed=True, examined=examined)
+            stats["verify_wall_ms"] = verify_ms
+            return events, dict(done=False, **sched_info, **info, **stats)
         sampled, info = self.runner.step(
             ids,
             pos,
@@ -257,9 +371,16 @@ class DeepseekV4Engine:
             rows=width,
             decode=not mixed,
             allow_graph=allow_graph,
-            sample_rows=list(ends.values()) if mixed else None,
+            sample_rows=sample_rows,
             previous_rows=previous_rows,
         )
+        if self.draft:
+            from .dspark import finish_round
+            chosen = sampled.tolist()
+            verify_ms = (time.perf_counter() - timed) * 1000 if timed is not None else None
+            events, stats = finish_round(self, plan, spans, ends, pos, owners, chosen)
+            stats["verify_wall_ms"] = verify_ms
+            return events, dict(done=False, **sched_info, **info, **stats)
         if defer:
             host = torch.empty(sampled.shape, dtype=sampled.dtype, pin_memory=True)
             host.copy_(sampled, non_blocking=True)
@@ -284,11 +405,12 @@ class DeepseekV4Engine:
             self.pending = current
         return events, dict(done=False, **sched_info, **info)
 
-    def _commit(self, plan, ends, chosen):
+    def _commit(self, plan, ends, chosen, verified=None):
         keys = list(plan.num_scheduled_tokens)
         outputs = ModelRunnerOutput(
             keys,
             {key: i for i, key in enumerate(keys)},
+            [verified.get(key, []) for key in keys] if verified is not None else
             [[chosen[ends[key]]] if key in ends else [] for key in keys],
         )
         updated = self.scheduler.update_from_output(plan, outputs)

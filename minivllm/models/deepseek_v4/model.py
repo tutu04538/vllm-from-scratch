@@ -94,9 +94,29 @@ class DeepseekV4ForCausalLM:
         if self.audit["missing"] or self.audit["unexpected"]:
             raise ValueError("checkpoint coverage mismatch")
 
+        torch.cuda.empty_cache()
+        self.draft = None
         self.max_requests = max_requests
         if num_blocks:
             self.allocate_cache(num_blocks)
+
+    def enable_dspark(self, path, candidates=3, max_batch=1, verifier="serial"):
+        from .dspark import DSpark
+        before = torch.cuda.memory_allocated(self.device)
+        self.draft = DSpark(self, path, candidates, max_batch, verifier)
+        torch.cuda.empty_cache()
+        self.draft.resident_bytes = torch.cuda.memory_allocated(self.device) - before
+        local = {key for block in self.draft.blocks for key in block.w.manifest}
+        owned = self.blocks[0].w.local_experts
+        remote = {
+            key for key in self.audit["draft"] if ".ffn.experts." in key
+            and int(key.split(".ffn.experts.", 1)[1].split(".", 1)[0]) not in owned
+        }
+        if local | remote != set(self.audit["draft"]):
+            raise ValueError("DSpark checkpoint coverage mismatch")
+        self.audit["loaded"] = sorted(set(self.audit["loaded"]) | local)
+        self.audit["other_ranks"] = sorted(set(self.audit["other_ranks"]) | remote)
+        self.audit["draft"] = []
 
     def allocate_cache(self, blocks, *, max_batch_tokens=DEFAULT_PREFILL_TOKEN_BUDGET):
         from .paged import LayerCache
@@ -164,7 +184,7 @@ class DeepseekV4ForCausalLM:
         return own if p.sequence_parallel else p.gather_tokens(own, len(x))
 
     @torch.inference_mode()
-    def forward(self, batch, layer_trace=None):
+    def forward(self, batch, layer_trace=None, *, collect_draft=True):
         from ...layers.ops.layernorm import rms_norm
         from .kernels import mhc_backend
         from .paged import paged_attention
@@ -221,6 +241,11 @@ class DeepseekV4ForCausalLM:
             if not p.sequence_parallel:
                 shared = p.sum_tp(shared)
             ffn = routed + shared
+            if collect_draft and self.draft is not None and b.layer in self.draft.layers:
+                state = mhc_backend.post(ffn, residual, post, mix).mean(dim=1)
+                if p.sequence_parallel:
+                    state = p.gather_tokens(state, rows)
+                self.draft.features[:rows, self.draft.layers.index(b.layer)].copy_(state)
             if layer_trace is not None:
                 value = mhc_backend.post(ffn, residual, post, mix)
                 if p.sequence_parallel:
@@ -250,7 +275,10 @@ class DeepseekV4ForCausalLM:
         return shards.transpose(0, 1).reshape(len(hidden), -1).float()
 
     def greedy(self, hidden):
-        scores, local_ids = F.linear(hidden, self.head).max(dim=1)
+        return self.greedy_from_shard(F.linear(hidden, self.head))
+
+    def greedy_from_shard(self, local_logits):
+        scores, local_ids = local_logits.max(dim=1)
         scores_and_ids = torch.stack((scores.float(), local_ids.float()))
         gathered = scores_and_ids.new_empty((self.parallel.tp, *scores_and_ids.shape))
         dist.all_gather_single(

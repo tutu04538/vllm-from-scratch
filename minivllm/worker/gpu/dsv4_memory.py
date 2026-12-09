@@ -136,8 +136,18 @@ def size_runner(
         "prefill_token_budget": prefill_token_budget,
         "runner_capacity": width,
     }
+    if getattr(model, "draft", None):
+        draft = model.draft
+        ledger["dspark"] = {
+            "resident_bytes_before_runner": draft.resident_bytes,
+            "draft_window_bytes": draft.cache.nbytes,
+            "feature_buffer_bytes": width * len(draft.layers) * model.config["hidden_size"] * 2,
+            "verifier": draft.verifier, "candidates": draft.candidates,
+            "max_batch_per_replica": draft.max_batch,
+        }
     if not 0 < utilization <= 1 or (budget_gib is not None and budget_gib <= 0):
         raise ValueError("invalid GPU memory budget")
+    torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
     if blocks is None:
         probe_blocks = _profile_blocks(model.max_len, width)
@@ -192,7 +202,9 @@ def size_runner(
         }
         if blocks < probe_blocks:
             raise RuntimeError(
-                f"GPU memory budget does not fit the {probe_blocks}-page profile"
+                f"GPU memory budget does not fit the {probe_blocks}-page profile "
+                f"(selected={blocks}, peak={peak_device / GIB:.2f}GiB, "
+                f"budget={budget / GIB:.2f}GiB, available={available / GIB:.2f}GiB)"
             )
         torch.cuda.reset_peak_memory_stats(device)
     model.allocate_cache(blocks, max_batch_tokens=width)

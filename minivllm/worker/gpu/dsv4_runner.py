@@ -61,6 +61,9 @@ class DeepseekV4Runner:
         ):
             raise ValueError("input capacity exceeds cache layout")
         self.model = model
+        if model.draft is not None:
+            model.draft.bind(max_tokens)
+        self.defer_retirement = False
         self.decode_options = decode_options
         self.shared_expert_stream = (
             torch.cuda.Stream(model.device) if decode_options.parallel_shared_experts else None
@@ -80,7 +83,16 @@ class DeepseekV4Runner:
         )
         self.table = self.tables.block_tables[0].gpu
         self.table.zero_()
-        self.sizes = tuple(sorted(set(capture_sizes)))
+        sizes = set(capture_sizes)
+        if model.draft is not None:
+            stride = model.draft.candidates + 1
+            limit_cap = min(max_requests, max_tokens)
+            for b in (1, 2, 4, 8, 16):
+                if b <= model.draft.max_batch and stride * b <= limit_cap:
+                    sizes.add(stride * b)
+            if stride * model.draft.max_batch <= limit_cap:
+                sizes.add(stride * model.draft.max_batch)
+        self.sizes = tuple(sorted(sizes))
         if any(n < 1 or n > min(max_requests, max_tokens) for n in self.sizes):
             raise ValueError("capture shape exceeds runner capacity")
         self.graphs = {}
@@ -104,6 +116,8 @@ class DeepseekV4Runner:
 
     def close(self):
         torch.cuda.synchronize(self.device)
+        if self.model.draft:
+            self.model.draft.release_graphs()
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()
@@ -129,7 +143,15 @@ class DeepseekV4Runner:
             group_ep_all_gather=decode and opts.group_ep_all_gather and n <= opts.ep_gather_max_rows,
             c4_streams=self.c4_streams if n <= C4_AUX_MAX_ROWS else None,
         )
-        hidden = self.model.forward(meta)
+        draft = self.model.draft
+        if draft is None:
+            hidden = self.model.forward(meta)
+        else:
+            # A wider pure-decode graph is only reachable on the ordinary path.
+            limit = (draft.candidates + 1) * draft.max_batch
+            at = bisect_left(self.sizes, limit)
+            limit = self.sizes[at] if at < len(self.sizes) else limit
+            hidden = self.model.forward(meta, collect_draft=not decode or n <= limit)
         if self.output is not None:
             logits = self.model.logits(hidden)
             self.output[:n].copy_(logits)
@@ -151,6 +173,8 @@ class DeepseekV4Runner:
     def capture(self, sizes=None):
         # Slot zero and page zero are permanently reserved. Warmup and capture
         # can therefore be called at request boundaries without touching live KV.
+        if self.model.draft and self.model.draft.graph is None:
+            self.model.draft.capture_one(pool=self.pool, shared_expert_stream=self.shared_expert_stream)
         self.buffers.input_ids.zero_()
         self.buffers.positions.zero_()
         self.buffers.is_padding.fill_(True)
@@ -229,7 +253,8 @@ class DeepseekV4Runner:
             graph.replay()
             self.replays[chosen] += 1
             reason = None
-        self.cache_tables.retire(spans)
+        if not self.defer_retirement:
+            self.cache_tables.retire(spans)
         return self.sampled[: len(ids)], {
             "active": len(ids),
             "global_rows": rows,

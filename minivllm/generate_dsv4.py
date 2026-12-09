@@ -51,6 +51,8 @@ def generate(args):
         model = get_model(
             config, device, layer_parallel=parallel, num_blocks=0, max_requests=128
         )
+        if args.dspark:
+            model.enable_dspark(args.model, args.dspark_tokens, args.dspark_max_batch, args.dspark_verifier)
         runner, _ = size_runner(
             model,
             initial,
@@ -106,6 +108,11 @@ def generate(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dspark-verifier", choices=("serial", "block"), default="serial",
+                        help="serial preserves ordinary decode row shapes; block verifies all candidates together")
+    parser.add_argument("--dspark", action="store_true", help="enable fixed-length greedy DSpark verification")
+    parser.add_argument("--dspark-tokens", type=int, default=3, choices=range(1, 6))
+    parser.add_argument("--dspark-max-batch", type=int, default=1, help="maximum requests per replica for drafting")
     DecodeOptions.add_arguments(parser)
     parser.add_argument(
         "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
