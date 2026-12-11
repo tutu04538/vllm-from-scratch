@@ -23,7 +23,7 @@ def test_burst_keeps_owners_and_discards_only_unverified_suggestions(monkeypatch
     engine = SimpleNamespace(scheduler=scheduler, new_arrivals={"new"}, runner=SimpleNamespace(),
                              configured_draft=draft, draft=draft, wants_async=True,
                              control_group=None, pending=None, pending_proposal=None,
-                             _flush_proposal=lambda: None, ready_events=[])
+                             _flush_proposal=lambda: None, draft_probs={}, ready_events=[])
     select = deepseek_v4.DeepseekV4Engine._select_admission_mode
     select(engine)
     assert engine.draft is None and scheduler.overlap and scheduler.num_spec_tokens == 0

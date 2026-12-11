@@ -73,7 +73,16 @@ def generate(args):
         )
         for i, ids in enumerate(prompts):
             if i % 2 == parallel.replica:
-                engine.submit(str(i), ids, max_tokens=args.max_tokens)
+                engine.submit(
+                    str(i),
+                    ids,
+                    max_tokens=args.max_tokens,
+                    temperature=args.temperature,
+                    top_k=args.top_k,
+                    top_p=args.top_p,
+                    min_p=args.min_p,
+                    seed=args.seed,
+                )
         generated = {}
         while True:
             events, info = engine.step(allow_graph=not args.eager)
@@ -148,6 +157,11 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-k", type=int, default=-1)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--min-p", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
         "--blocks", type=int, help="explicit 64-token page count, including null page"
     )

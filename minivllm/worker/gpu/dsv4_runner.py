@@ -9,6 +9,7 @@ import torch
 from ...models.deepseek_v4.decode_options import DecodeOptions
 from ...models.deepseek_v4.layout import PAGE
 from ...models.deepseek_v4.paged import C4Streams, PagedBatch
+from ...models.deepseek_v4.sampler import sample_from_logits
 from ...utils.torch_utils import async_tensor_h2d
 from .block_table import BlockTables
 from .dsv4_cache_tables import DeepseekV4CacheTables
@@ -110,6 +111,12 @@ class DeepseekV4Runner:
             (max_tokens, 512), device=self.device, dtype=torch.float32
         )
         self.capture_memory = {}
+        self.hidden = torch.empty(
+            (max(self.sizes), model.config["hidden_size"]),
+            device=self.device,
+            dtype=torch.bfloat16,
+        )
+        self._last_hidden = None
         self.sampled = torch.empty(max_tokens, device=self.device, dtype=torch.long)
         self.replays = Counter()
         self.eager = Counter()
@@ -152,6 +159,10 @@ class DeepseekV4Runner:
             at = bisect_left(self.sizes, limit)
             limit = self.sizes[at] if at < len(self.sizes) else limit
             hidden = self.model.forward(meta, collect_draft=not decode or n <= limit)
+        if decode and n <= len(self.hidden):
+            self.hidden[:n].copy_(hidden)
+        else:
+            self._last_hidden = hidden
         if self.output is not None:
             logits = self.model.logits(hidden)
             self.output[:n].copy_(logits)
@@ -197,6 +208,10 @@ class DeepseekV4Runner:
                 "free": torch.cuda.mem_get_info(self.device)[0],
             }
 
+    def last_hidden(self, active):
+        src = self.hidden if self._last_hidden is None else self._last_hidden
+        return src[:active]
+
     @torch.inference_mode()
     def step(
         self,
@@ -209,6 +224,7 @@ class DeepseekV4Runner:
         allow_graph=True,
         sample_rows=None,
         previous_rows=None,
+        sampling_specs=None,
     ):
         if (
             not (len(ids) == len(positions) == len(owners) <= rows <= len(self.owners))
@@ -248,11 +264,24 @@ class DeepseekV4Runner:
                 else ("disabled" if not allow_graph else "uncaptured")
             )
             self.eager[reason] += 1
+            self._last_hidden = None
             self._execute(n, max(positions, default=0) >= 2051, sample_rows, decode=decode)
         else:
+            self._last_hidden = None
             graph.replay()
             self.replays[chosen] += 1
             reason = None
+        if sampling_specs:
+            src_hidden = self.hidden if (self._last_hidden is None) else self._last_hidden
+            row_idxs = sorted(sampling_specs)
+            idx_t = torch.tensor(row_idxs, device=self.device, dtype=torch.long)
+            sub_logits = self.model.logits(src_hidden.index_select(0, idx_t))
+            specs = [sampling_specs[r][0] for r in row_idxs]
+            gens = [sampling_specs[r][1] for r in row_idxs]
+            toks = sample_from_logits(
+                sub_logits, specs, gens, parallel=self.model.parallel
+            )
+            self.sampled.index_copy_(0, idx_t, toks)
         if not self.defer_retirement:
             self.cache_tables.retire(spans)
         return self.sampled[: len(ids)], {

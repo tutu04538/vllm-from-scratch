@@ -41,6 +41,7 @@ class ProfileRunner(DeepseekV4Runner):
         allow_graph=True,
         sample_rows=None,
         previous_rows=None,
+        sampling_specs=None,
     ):
         options = {
             "rows": rows,
@@ -48,6 +49,7 @@ class ProfileRunner(DeepseekV4Runner):
             "allow_graph": allow_graph,
             "sample_rows": sample_rows,
             "previous_rows": previous_rows,
+            "sampling_specs": sampling_specs,
         }
         if not (
             self.capture_profile

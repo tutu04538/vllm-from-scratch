@@ -2,11 +2,13 @@
 from bisect import bisect_left
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 from ...layers.ops.layernorm import rms_norm
 from .block import DeepSeekV4Block
 from .kernels import mhc_backend
+from .sampler import SamplingSpec, prepare_probs
 
 
 def rotate(x, trig):
@@ -61,6 +63,9 @@ class DSpark:
         self.graphs = {}
         self.graph_inputs = {}
         self.graph_outputs = {}
+        self.logits_graphs = {}
+        self.logits_graph_inputs = {}
+        self.logits_graph_outputs = {}
         self.graph_sizes = ()
         self.observe_graph = None
         self.observe_graphs = {}
@@ -241,15 +246,38 @@ class DSpark:
             self.graph_inputs[bucket] = buf
             self.graph_outputs[bucket] = out
             self.graphs[bucket] = g
+
+            # Capture 3-stage draft logits graph for stochastic rejection sampling.
+            lbuf = torch.zeros((3, bucket), device=device, dtype=torch.long)
+            self._forward_logits(*lbuf.unbind())
+            torch.cuda.synchronize(device)
+            lg = torch.cuda.CUDAGraph()
+            lctx = (
+                torch.cuda.graph(lg, pool=pool)
+                if pool is not None
+                else torch.cuda.graph(lg)
+            )
+            with lctx:
+                lout = self._forward_logits(*lbuf.unbind())
+            self.logits_graph_inputs[bucket] = lbuf
+            self.logits_graph_outputs[bucket] = lout
+            self.logits_graphs[bucket] = lg
         self.graph = self.graphs[1]
 
     def release_graphs(self):
-        for g in list(self.graphs.values()) + list(self.observe_graphs.values()):
+        for g in (
+            list(self.graphs.values())
+            + list(self.logits_graphs.values())
+            + list(self.observe_graphs.values())
+        ):
             if g is not None:
                 g.reset()
         self.graphs.clear()
         self.graph_inputs.clear()
         self.graph_outputs.clear()
+        self.logits_graphs.clear()
+        self.logits_graph_inputs.clear()
+        self.logits_graph_outputs.clear()
         self.observe_graphs.clear()
         self.observe_inputs_map.clear()
         self.observe_padding_map.clear()
@@ -291,7 +319,87 @@ class DSpark:
             torch.tensor(positions, device=device, dtype=torch.long),
         )
 
-    def _propose(self, owners, anchors, positions):
+    def _run_logits(self, owners, anchors, positions):
+        n = len(owners)
+        at = bisect_left(self.graph_sizes, n) if self.graph_sizes else -1
+        if 0 <= at < len(self.graph_sizes):
+            bucket = self.graph_sizes[at]
+            cpu = self._propose_cpu
+            cpu[0, :n] = torch.tensor(owners, dtype=torch.long)
+            cpu[1, :n] = torch.tensor(anchors, dtype=torch.long)
+            cpu[2, :n] = torch.tensor(positions, dtype=torch.long)
+            if n < bucket:
+                cpu[:, n:bucket].zero_()
+            self.logits_graph_inputs[bucket].copy_(cpu[:, :bucket], non_blocking=True)
+            self.logits_graphs[bucket].replay()
+            return self.logits_graph_outputs[bucket][:n]
+        device = self.model.device
+        return self._forward_logits(
+            torch.tensor(owners, device=device, dtype=torch.long),
+            torch.tensor(anchors, device=device, dtype=torch.long),
+            torch.tensor(positions, device=device, dtype=torch.long),
+        )
+
+    def propose_stochastic(self, owners, anchors, positions, specs, generators):
+        """Propose K candidates and return (tokens [n, K], draft_probs {row: [K, V]}).
+
+        Rows with greedy SamplingSpec use argmax; rows with temperature >= 1e-5
+        sample from the filtered draft distribution and return q_0..q_{K-1} on
+        TP shard 0 for lossless rejection sampling.
+        """
+        model = self.model
+        p = model.parallel
+        device = model.device
+        n = len(owners)
+        local_logits = self._run_logits(owners, anchors, positions)
+        w = self.blocks[-1].w
+        token = torch.tensor(anchors, device=device, dtype=torch.long)
+        proposed = []
+        active_stoch = [i for i, s in enumerate(specs) if not s.is_greedy]
+        probs_per_row = {i: [] for i in active_stoch}
+
+        for j in range(self.candidates):
+            embed = F.embedding(token, w["markov_head.markov_w1.weight"])
+            bias = torch.mm(
+                embed, w["markov_head.markov_w2.weight"].T, out_dtype=torch.float32
+            )
+            shard_logits = local_logits[:, j] + bias
+            if not active_stoch:
+                token = model.greedy_from_shard(shard_logits)
+            else:
+                # Gather full vocab logits across TP4 for stochastic rows.
+                shards = torch.empty(
+                    (p.tp, *shard_logits.shape), dtype=torch.float32, device=device
+                )
+                dist.all_gather_single(
+                    shards.flatten(0, 1), shard_logits.contiguous(), group=p.group
+                )
+                full_logits = shards.transpose(0, 1).reshape(n, -1)
+                if p.shard == 0:
+                    next_tok = full_logits.argmax(dim=-1)
+                    s_idx = torch.tensor(active_stoch, device=device, dtype=torch.long)
+                    s_specs = [specs[i] for i in active_stoch]
+                    q_probs = prepare_probs(full_logits.index_select(0, s_idx), s_specs)
+                    for local_i, orig_i in enumerate(active_stoch):
+                        gen = generators[orig_i]
+                        next_tok[orig_i] = torch.multinomial(
+                            q_probs[local_i], num_samples=1, generator=gen
+                        )[0]
+                        probs_per_row[orig_i].append(q_probs[local_i])
+                    token = next_tok
+                else:
+                    token = torch.empty(n, device=device, dtype=torch.long)
+                dist.broadcast(token, src=p.replica * p.tp, group=p.group)
+            proposed.append(token)
+
+        out_probs = (
+            {i: torch.stack(rows, dim=0) for i, rows in probs_per_row.items()}
+            if p.shard == 0
+            else {}
+        )
+        return torch.stack(proposed, dim=1), out_probs
+
+    def _forward_logits(self, owners, anchors, positions):
         """positions are the absolute positions of the first uncomputed target tokens."""
         model = self.model
         p = model.parallel
@@ -393,9 +501,11 @@ class DSpark:
         out = rms_norm(out, w["norm.weight"], eps)
         if p.sequence_parallel:
             out = p.gather_tokens(out, rows)
-        local_logits = torch.mm(out, model.head.T, out_dtype=torch.float32).view(
-            n, width, -1
-        )
+        return torch.mm(out, model.head.T, out_dtype=torch.float32).view(n, width, -1)
+
+    def _propose(self, owners, anchors, positions):
+        local_logits = self._forward_logits(owners, anchors, positions)
+        w = self.blocks[-1].w
         token = anchors
         proposed = []
         for j in range(self.candidates):
@@ -403,6 +513,6 @@ class DSpark:
             bias = torch.mm(
                 embed, w["markov_head.markov_w2.weight"].T, out_dtype=torch.float32
             )
-            token = model.greedy_from_shard(local_logits[:, j] + bias)
+            token = self.model.greedy_from_shard(local_logits[:, j] + bias)
             proposed.append(token)
         return torch.stack(proposed, dim=1)

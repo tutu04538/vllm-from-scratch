@@ -17,6 +17,7 @@ from ..core.sched.scheduler import Scheduler
 from ..models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET, PAGE
 from ..outputs import ModelRunnerOutput
 from ..request import Request, RequestStatus
+from ..models.deepseek_v4.sampler import SamplingSpec
 from ..sampling_params import SamplingParams
 
 
@@ -108,6 +109,9 @@ class DeepseekV4Engine:
         self.free_rows = deque(range(1, max_requests + 1))
         self.rows = {}
         self.pages = {}
+        self.sampling_specs = {}
+        self.generators = {}
+        self.draft_probs = {}
         self.freeze_gc = freeze_gc
         if freeze_gc:
             _worker_gc.acquire()
@@ -178,13 +182,25 @@ class DeepseekV4Engine:
         # accepted tokens and page ownership. No live state is moved.
         for req in self.scheduler.requests.values():
             req.spec_token_ids = []
+        self.draft_probs.clear()
         self.draft = selected
         self.scheduler.overlap = selected is None and self.wants_async
         self.scheduler.num_spec_tokens = selected.candidates if selected else 0
         self.runner.defer_retirement = selected is not None
 
     def submit(
-        self, key, token_ids, *, max_tokens=32, ignore_eos=False, stop_token_ids=()
+        self,
+        key,
+        token_ids,
+        *,
+        max_tokens=32,
+        ignore_eos=False,
+        stop_token_ids=(),
+        temperature=0.0,
+        top_k=-1,
+        top_p=1.0,
+        min_p=0.0,
+        seed=None,
     ):
         self._flush_pending()
         if key in self.scheduler.requests:
@@ -198,13 +214,27 @@ class DeepseekV4Engine:
             for t in token_ids
         ):
             raise ValueError("token ID outside vocabulary")
+        spec = SamplingSpec(
+            temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed
+        )
         params = SamplingParams(
-            temperature=0,
+            temperature=spec.temperature,
+            top_k=spec.top_k,
+            top_p=spec.top_p,
+            min_p=spec.min_p,
+            seed=spec.seed,
             max_tokens=max_tokens,
             ignore_eos=ignore_eos,
             eos_token_id=self.runner.model.config["eos_token_id"],
             stop_token_ids=list(stop_token_ids),
         )
+        self.sampling_specs[key] = spec
+        if seed is not None and self.runner.model.parallel.shard == 0:
+            gen = torch.Generator(device=self.runner.device)
+            gen.manual_seed(int(seed))
+            self.generators[key] = gen
+        else:
+            self.generators[key] = None
         self.scheduler.add_request(Request(key, token_ids, params))
         if self.configured_draft is not None:
             self.new_arrivals.add(key)
@@ -215,6 +245,9 @@ class DeepseekV4Engine:
             self.runner.cache_tables.release_owner(owner)
             self.free_rows.appendleft(owner)
         self.pages.pop(key, None)
+        self.sampling_specs.pop(key, None)
+        self.generators.pop(key, None)
+        self.draft_probs.pop(key, None)
 
     def cancel(self, key):
         self._flush_pending()
@@ -305,6 +338,9 @@ class DeepseekV4Engine:
             }
         self.runner.tables.apply_staged_writes()
         serial = False
+        local_has_stoch = any(
+            not self.sampling_specs.get(k, SamplingSpec()).is_greedy for k in ends
+        )
         if self.control_group is None:
             flags = torch.tensor(
                 [len(ids), int(prefill)], device=self.runner.device, dtype=torch.int32
@@ -325,7 +361,7 @@ class DeepseekV4Engine:
                         int(at_limit or partial),
                         int(bool(self.ready_events) or previous is not None),
                         int(bool(plan.scheduled_spec_decode_tokens)),
-                        len(spans),
+                        int(local_has_stoch),
                     ],
                     dtype=torch.int64,
                     device=self.runner.device,
@@ -339,7 +375,8 @@ class DeepseekV4Engine:
                 dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.control_group)
             width, mixed, last, deliver, *extra = flags.tolist()
             has_candidates = bool(extra and extra[0])
-            serial = has_candidates and self.draft.verifier == "serial"
+            any_stoch_draft = bool(extra and len(extra) > 1 and extra[1])
+            serial = has_candidates and self.draft.verifier == "serial" and not any_stoch_draft
             defer = self.wants_async and self.draft is None and allow_graph and not mixed and not last
         sched_info = {
             "dspark_active": self.draft is not None,
@@ -364,6 +401,15 @@ class DeepseekV4Engine:
             events, stats = finish_round(self, plan, spans, ends, pos, owners, chosen, observed=True, examined=examined)
             stats["verify_wall_ms"] = verify_ms
             return events, dict(done=False, **sched_info, **info, **stats)
+        sampling_specs = None
+        if not self.draft:
+            stoch_rows = {
+                ends[k]: (self.sampling_specs[k], self.generators.get(k))
+                for k in ends
+                if k in self.sampling_specs and not self.sampling_specs[k].is_greedy
+            }
+            if stoch_rows:
+                sampling_specs = stoch_rows
         sampled, info = self.runner.step(
             ids,
             pos,
@@ -373,12 +419,16 @@ class DeepseekV4Engine:
             allow_graph=allow_graph,
             sample_rows=sample_rows,
             previous_rows=previous_rows,
+            sampling_specs=sampling_specs,
         )
         if self.draft:
             from .dspark import finish_round
             chosen = sampled.tolist()
             verify_ms = (time.perf_counter() - timed) * 1000 if timed is not None else None
-            events, stats = finish_round(self, plan, spans, ends, pos, owners, chosen)
+            hidden_states = self.runner.last_hidden(len(ids)) if local_has_stoch else None
+            events, stats = finish_round(
+                self, plan, spans, ends, pos, owners, chosen, hidden_states=hidden_states
+            )
             stats["verify_wall_ms"] = verify_ms
             return events, dict(done=False, **sched_info, **info, **stats)
         if defer:
