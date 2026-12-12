@@ -10,10 +10,8 @@ from ...models.deepseek_v4.decode_options import DecodeOptions
 from ...models.deepseek_v4.layout import PAGE
 from ...models.deepseek_v4.paged import C4Streams, PagedBatch
 from ...models.deepseek_v4.sampler import sample_from_logits
-from ...utils.torch_utils import async_tensor_h2d
-from .block_table import BlockTables
+from .buffers import InputBuffers, StagedWriteTensor, async_tensor_h2d
 from .dsv4_cache_tables import DeepseekV4CacheTables
-from .input_batch import InputBuffers
 
 DEFAULT_C4_AUX_STREAMS = False
 # Larger prefill GEMMs occupy the GPU on their own.
@@ -72,18 +70,12 @@ class DeepseekV4Runner:
         self.c4_streams = C4Streams(model.device) if c4_aux_streams else None
         self.cache_tables = DeepseekV4CacheTables(model.layout, model.device)
         self.device = model.device
-        self.buffers = InputBuffers(max_requests + 1, max_tokens, self.device)
+        self.buffers = InputBuffers(max_tokens, self.device)
         self.owners = torch.zeros(max_tokens, device=self.device, dtype=torch.long)
-        self.tables = BlockTables(
-            [PAGE],
-            max_requests + 1,
-            max_tokens,
-            [ceil(model.max_len / PAGE)],
-            self.device,
-            [PAGE],
+        self.page_table = StagedWriteTensor(
+            (max_requests + 1, ceil(model.max_len / PAGE)), torch.int32, self.device
         )
-        self.table = self.tables.block_tables[0].gpu
-        self.table.zero_()
+        self.table = self.page_table.gpu
         sizes = set(capture_sizes)
         if model.draft is not None:
             stride = model.draft.candidates + 1
@@ -151,16 +143,17 @@ class DeepseekV4Runner:
             c4_streams=self.c4_streams if n <= C4_AUX_MAX_ROWS else None,
         )
         draft = self.model.draft
-        if draft is None:
-            hidden = self.model.forward(meta)
-        else:
-            # A wider pure-decode graph is only reachable on the ordinary path.
-            limit = (draft.candidates + 1) * draft.max_batch
-            at = bisect_left(self.sizes, limit)
-            limit = self.sizes[at] if at < len(self.sizes) else limit
-            hidden = self.model.forward(meta, collect_draft=not decode or n <= limit)
-        if decode and n <= len(self.hidden):
+        collect_draft = (
+            draft is not None
+            and (
+                not decode
+                or n <= draft.max_batch * (draft.candidates + 1)
+            )
+        )
+        hidden = self.model.forward(meta, collect_draft=collect_draft)
+        if decode and n <= self.hidden.size(0):
             self.hidden[:n].copy_(hidden)
+            self._last_hidden = None
         else:
             self._last_hidden = hidden
         if self.output is not None:
@@ -184,8 +177,6 @@ class DeepseekV4Runner:
     def capture(self, sizes=None):
         # Slot zero and page zero are permanently reserved. Warmup and capture
         # can therefore be called at request boundaries without touching live KV.
-        if self.model.draft and self.model.draft.graph is None:
-            self.model.draft.capture_one(pool=self.pool, shared_expert_stream=self.shared_expert_stream)
         self.buffers.input_ids.zero_()
         self.buffers.positions.zero_()
         self.buffers.is_padding.fill_(True)
@@ -207,10 +198,13 @@ class DeepseekV4Runner:
                 "reserved": torch.cuda.memory_reserved(self.device),
                 "free": torch.cuda.mem_get_info(self.device)[0],
             }
+        if self.model.draft:
+            self.model.draft.capture(self.pool)
 
     def last_hidden(self, active):
-        src = self.hidden if self._last_hidden is None else self._last_hidden
-        return src[:active]
+        if self._last_hidden is not None:
+            return self._last_hidden[:active]
+        return self.hidden[:active]
 
     @torch.inference_mode()
     def step(
@@ -264,7 +258,6 @@ class DeepseekV4Runner:
                 else ("disabled" if not allow_graph else "uncaptured")
             )
             self.eager[reason] += 1
-            self._last_hidden = None
             self._execute(n, max(positions, default=0) >= 2051, sample_rows, decode=decode)
         else:
             self._last_hidden = None
@@ -272,16 +265,14 @@ class DeepseekV4Runner:
             self.replays[chosen] += 1
             reason = None
         if sampling_specs:
-            src_hidden = self.hidden if (self._last_hidden is None) else self._last_hidden
-            row_idxs = sorted(sampling_specs)
-            idx_t = torch.tensor(row_idxs, device=self.device, dtype=torch.long)
-            sub_logits = self.model.logits(src_hidden.index_select(0, idx_t))
-            specs = [sampling_specs[r][0] for r in row_idxs]
-            gens = [sampling_specs[r][1] for r in row_idxs]
-            toks = sample_from_logits(
-                sub_logits, specs, gens, parallel=self.model.parallel
-            )
-            self.sampled.index_copy_(0, idx_t, toks)
+            rows_idx = sorted(sampling_specs)
+            index = torch.as_tensor(rows_idx, device=self.device, dtype=torch.long)
+            h_src = self._last_hidden if self._last_hidden is not None else self.hidden
+            logits = self.model.logits(h_src.index_select(0, index))
+            specs = [sampling_specs[r][0] for r in rows_idx]
+            gens = [sampling_specs[r][1] for r in rows_idx]
+            tok = sample_from_logits(logits, specs, gens, parallel=self.model.parallel)
+            self.sampled.index_copy_(0, index, tok)
         if not self.defer_retirement:
             self.cache_tables.retire(spans)
         return self.sampled[: len(ids)], {

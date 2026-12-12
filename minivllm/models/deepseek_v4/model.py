@@ -102,6 +102,7 @@ class DeepseekV4ForCausalLM:
 
     def enable_dspark(self, path, candidates=3, max_batch=1, verifier="serial"):
         from .dspark import DSpark
+
         before = torch.cuda.memory_allocated(self.device)
         self.draft = DSpark(self, path, candidates, max_batch, verifier)
         torch.cuda.empty_cache()
@@ -109,7 +110,9 @@ class DeepseekV4ForCausalLM:
         local = {key for block in self.draft.blocks for key in block.w.manifest}
         owned = self.blocks[0].w.local_experts
         remote = {
-            key for key in self.audit["draft"] if ".ffn.experts." in key
+            key
+            for key in self.audit["draft"]
+            if ".ffn.experts." in key
             and int(key.split(".ffn.experts.", 1)[1].split(".", 1)[0]) not in owned
         }
         if local | remote != set(self.audit["draft"]):
@@ -185,8 +188,8 @@ class DeepseekV4ForCausalLM:
 
     @torch.inference_mode()
     def forward(self, batch, layer_trace=None, *, collect_draft=True):
-        from ...layers.ops.layernorm import rms_norm
-        from .kernels import mhc_backend
+        from .kernels.rms_norm import rms_norm
+        from .kernels import mhc_triton
         from .paged import paged_attention
 
         p = self.parallel
@@ -242,19 +245,19 @@ class DeepseekV4ForCausalLM:
                 shared = p.sum_tp(shared)
             ffn = routed + shared
             if collect_draft and self.draft is not None and b.layer in self.draft.layers:
-                state = mhc_backend.post(ffn, residual, post, mix).mean(dim=1)
+                state = mhc_triton.post(ffn, residual, post, mix).mean(dim=1)
                 if p.sequence_parallel:
                     state = p.gather_tokens(state, rows)
                 self.draft.features[:rows, self.draft.layers.index(b.layer)].copy_(state)
             if layer_trace is not None:
-                value = mhc_backend.post(ffn, residual, post, mix)
+                value = mhc_triton.post(ffn, residual, post, mix)
                 if p.sequence_parallel:
                     value = p.gather_tokens(value, rows)
                 layer_trace.append(value[-1].clone())
-        hidden = mhc_backend.post(ffn, residual, post, mix)
+        hidden = mhc_triton.post(ffn, residual, post, mix)
         out = first.new_empty(first.shape)
         eps = self.config["rms_norm_eps"]
-        mhc_backend.head(
+        mhc_triton.head(
             hidden,
             *self.hc,
             out,

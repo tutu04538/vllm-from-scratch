@@ -1,4 +1,4 @@
-"""Continuous greedy generation on the two request-owning TP4 replicas."""
+"""Continuous generation on two request-owning TP4 replicas (greedy, stochastic, and DSpark)."""
 
 import gc
 import time
@@ -9,17 +9,9 @@ from threading import Lock
 import torch
 import torch.distributed as dist
 
-from ..config import CacheConfig, SchedulerConfig
-from ..core.kv_cache_manager import KVCacheManager
-from ..core.sched.async_scheduler import AsyncScheduler
-from ..core.sched.output import SchedulerOutput
-from ..core.sched.scheduler import Scheduler
 from ..models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET, PAGE
-from ..outputs import ModelRunnerOutput
-from ..request import Request, RequestStatus
 from ..models.deepseek_v4.sampler import SamplingSpec
-from ..sampling_params import SamplingParams
-
+from .scheduler import PagePool, Plan, Request, Scheduler
 
 DEFAULT_ASYNC_SCHEDULING = True
 DEFAULT_FREEZE_GC = True
@@ -54,7 +46,7 @@ _worker_gc = _WorkerGC()
 
 @dataclass
 class PendingDecode:
-    plan: SchedulerOutput
+    plan: Plan
     sample_rows: dict[str, int]
     tokens: torch.Tensor
     ready: torch.cuda.Event
@@ -84,28 +76,34 @@ class DeepseekV4Engine:
         self._last_proposal_ms = None
         if (
             not 0 < token_budget <= len(runner.owners)
-            or not 0 < max_requests < runner.tables.max_num_reqs
+            or not 0 < max_requests < runner.table.size(0)
         ):
-            raise ValueError("scheduler does not fit the V2 input buffers")
+            raise ValueError("scheduler does not fit the runner input buffers")
         if num_blocks != runner.model.layout.blocks:
             raise ValueError("scheduler and model must share a physical page capacity")
         self.max_len = min(runner.model.max_len, (num_blocks - 1) * PAGE)
-        self.kv = KVCacheManager(
-            CacheConfig(block_size=PAGE, num_gpu_blocks=num_blocks),
-            self.max_len,
-            reserve_null_block=True,
-        )
+        self.kv = PagePool(num_blocks, PAGE)
         self.control_group = (
             dist.new_group(backend="gloo") if async_scheduling or self.draft else None
         )
         self.pending = None
         self.ready_events = []
         self.overlapped_steps = 0
-        self.scheduler_options = dict(
-            max_num_seqs=max_requests, max_num_batched_tokens=token_budget,
-            scheduler_reserve_full_isl=reserve_full_isl,
+        asynchronous = async_scheduling and self.draft is None
+        self.scheduler = Scheduler(
+            self.kv,
+            self.max_len,
+            max_requests,
+            token_budget,
+            reserve_full_isl,
+            asynchronous,
         )
-        self.scheduler = self._new_scheduler()
+        if self.configured_draft is not None:
+            self.scheduler.overlap = asynchronous
+            self.runner.defer_retirement = self.draft is not None
+            if self.draft is not None:
+                # The draft owns a separate sliding window and uses no lookahead pages.
+                self.scheduler.num_spec_tokens = self.draft.candidates
         self.free_rows = deque(range(1, max_requests + 1))
         self.rows = {}
         self.pages = {}
@@ -115,24 +113,6 @@ class DeepseekV4Engine:
         self.freeze_gc = freeze_gc
         if freeze_gc:
             _worker_gc.acquire()
-
-    def _new_scheduler(self):
-        asynchronous = self.wants_async and self.draft is None
-        cls = AsyncScheduler if asynchronous else Scheduler
-        if self.configured_draft is not None:
-            from .dspark import DSparkScheduler
-            cls = DSparkScheduler
-        scheduler = cls(
-            SchedulerConfig(async_scheduling=asynchronous, **self.scheduler_options),
-            self.kv, self.max_len, use_v2_model_runner=True,
-        )
-        if self.configured_draft is not None:
-            scheduler.overlap = asynchronous
-            self.runner.defer_retirement = self.draft is not None
-            if self.draft is not None:
-                # The draft owns a separate sliding window and uses no lookahead pages.
-                scheduler.num_spec_tokens = self.draft.candidates
-        return scheduler
 
     def _flush_proposal(self):
         if self.pending_proposal is None:
@@ -168,13 +148,17 @@ class DeepseekV4Engine:
             )
             dist.all_reduce(state, op=dist.ReduceOp.MAX)
         else:
-            state = torch.tensor([int(bool(busy)), len(self.scheduler.requests)], dtype=torch.int32)
+            state = torch.tensor(
+                [int(bool(busy)), len(self.scheduler.requests)], dtype=torch.int32
+            )
             dist.all_reduce(state, op=dist.ReduceOp.MAX, group=self.control_group)
         self.new_arrivals.clear()
         busy, width = state.tolist()
         if not width:
             return
-        selected = self.configured_draft if width <= self.configured_draft.max_batch else None
+        selected = (
+            self.configured_draft if width <= self.configured_draft.max_batch else None
+        )
         if selected is self.draft or (selected is not None and busy):
             return
         # A burst can follow the first prompt almost immediately. Discard only
@@ -217,17 +201,9 @@ class DeepseekV4Engine:
         spec = SamplingSpec(
             temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed
         )
-        params = SamplingParams(
-            temperature=spec.temperature,
-            top_k=spec.top_k,
-            top_p=spec.top_p,
-            min_p=spec.min_p,
-            seed=spec.seed,
-            max_tokens=max_tokens,
-            ignore_eos=ignore_eos,
-            eos_token_id=self.runner.model.config["eos_token_id"],
-            stop_token_ids=list(stop_token_ids),
-        )
+        stop_ids = set(stop_token_ids)
+        if not ignore_eos:
+            stop_ids.add(self.runner.model.config["eos_token_id"])
         self.sampling_specs[key] = spec
         if seed is not None and self.runner.model.parallel.shard == 0:
             gen = torch.Generator(device=self.runner.device)
@@ -235,7 +211,9 @@ class DeepseekV4Engine:
             self.generators[key] = gen
         else:
             self.generators[key] = None
-        self.scheduler.add_request(Request(key, token_ids, params))
+        self.scheduler.add_request(
+            Request(key, list(token_ids), len(token_ids), max_tokens, frozenset(stop_ids))
+        )
         if self.configured_draft is not None:
             self.new_arrivals.add(key)
 
@@ -253,9 +231,9 @@ class DeepseekV4Engine:
         self._flush_pending()
         self.ready_events = [e for e in self.ready_events if e["request_id"] != key]
         self.new_arrivals.discard(key)
-        removed = self.scheduler.finish_requests([key], RequestStatus.FINISHED_ABORTED)
+        removed = self.scheduler.remove(key)
         self._release(key)
-        return bool(removed)
+        return removed
 
     def _flush_pending(self):
         if self.pending is not None:
@@ -303,11 +281,9 @@ class DeepseekV4Engine:
             start = req.num_computed_tokens - n
             if key not in self.rows:
                 self.rows[key] = self.free_rows.popleft()
-            pages = tuple(self.kv.get_blocks(key).get_block_ids()[0])
+            pages = tuple(self.kv.pages[key])
             if self.pages.get(key) != pages:
-                self.runner.tables.append_block_ids(
-                    self.rows[key], (list(pages),), overwrite=True
-                )
+                self.runner.page_table.stage_write(self.rows[key], 0, pages)
                 self.pages[key] = pages
             offset = len(ids)
             spans[key] = (offset, n, start)
@@ -329,14 +305,16 @@ class DeepseekV4Engine:
             owners.extend([self.rows[key]] * n)
             if not req.is_prefill_chunk:
                 ends[key] = len(ids) - 1
-            prefill |= (n != 1 and key not in plan.scheduled_spec_decode_tokens) or start < req.num_prompt_tokens
+            prefill |= (
+                n != 1 and key not in plan.scheduled_spec_decode_tokens
+            ) or start < req.num_prompt_tokens
             live[key] = {
                 "row": self.rows[key],
                 "start": start,
                 "count": n,
                 "pages": pages,
             }
-        self.runner.tables.apply_staged_writes()
+        self.runner.page_table.apply_write()
         serial = False
         local_has_stoch = any(
             not self.sampling_specs.get(k, SamplingSpec()).is_greedy for k in ends
@@ -368,16 +346,30 @@ class DeepseekV4Engine:
                 )
                 dist.all_reduce(flags, op=dist.ReduceOp.MAX)
             else:
-                flags = torch.tensor([
-                    len(ids), int(prefill), int(at_limit or partial),
-                    int(bool(self.ready_events) or previous is not None),
-                ])
+                flags = torch.tensor(
+                    [
+                        len(ids),
+                        int(prefill),
+                        int(at_limit or partial),
+                        int(bool(self.ready_events) or previous is not None),
+                    ]
+                )
                 dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.control_group)
             width, mixed, last, deliver, *extra = flags.tolist()
             has_candidates = bool(extra and extra[0])
             any_stoch_draft = bool(extra and len(extra) > 1 and extra[1])
-            serial = has_candidates and self.draft.verifier == "serial" and not any_stoch_draft
-            defer = self.wants_async and self.draft is None and allow_graph and not mixed and not last
+            serial = (
+                has_candidates
+                and self.draft.verifier == "serial"
+                and not any_stoch_draft
+            )
+            defer = (
+                self.wants_async
+                and self.draft is None
+                and allow_graph
+                and not mixed
+                and not last
+            )
         sched_info = {
             "dspark_active": self.draft is not None,
             "running": len(self.scheduler.running),
@@ -396,9 +388,24 @@ class DeepseekV4Engine:
         timed = time.perf_counter() if self.time_draft else None
         if serial:
             from .dspark import finish_round, verify_serial
-            chosen, info, examined = verify_serial(self, plan, spans, ends, ids, pos, owners, allow_graph)
-            verify_ms = (time.perf_counter() - timed) * 1000 if timed is not None else None
-            events, stats = finish_round(self, plan, spans, ends, pos, owners, chosen, observed=True, examined=examined)
+
+            chosen, info, examined = verify_serial(
+                self, plan, spans, ends, ids, pos, owners, allow_graph
+            )
+            verify_ms = (
+                (time.perf_counter() - timed) * 1000 if timed is not None else None
+            )
+            events, stats = finish_round(
+                self,
+                plan,
+                spans,
+                ends,
+                pos,
+                owners,
+                chosen,
+                observed=True,
+                examined=examined,
+            )
             stats["verify_wall_ms"] = verify_ms
             return events, dict(done=False, **sched_info, **info, **stats)
         sampling_specs = None
@@ -423,9 +430,14 @@ class DeepseekV4Engine:
         )
         if self.draft:
             from .dspark import finish_round
+
             chosen = sampled.tolist()
-            verify_ms = (time.perf_counter() - timed) * 1000 if timed is not None else None
-            hidden_states = self.runner.last_hidden(len(ids)) if local_has_stoch else None
+            verify_ms = (
+                (time.perf_counter() - timed) * 1000 if timed is not None else None
+            )
+            hidden_states = (
+                self.runner.last_hidden(len(ids)) if local_has_stoch else None
+            )
             events, stats = finish_round(
                 self, plan, spans, ends, pos, owners, chosen, hidden_states=hidden_states
             )
@@ -456,25 +468,21 @@ class DeepseekV4Engine:
         return events, dict(done=False, **sched_info, **info)
 
     def _commit(self, plan, ends, chosen, verified=None):
-        keys = list(plan.num_scheduled_tokens)
-        outputs = ModelRunnerOutput(
-            keys,
-            {key: i for i, key in enumerate(keys)},
-            [verified.get(key, []) for key in keys] if verified is not None else
-            [[chosen[ends[key]]] if key in ends else [] for key in keys],
-        )
-        updated = self.scheduler.update_from_output(plan, outputs)
         events = []
-        for o in updated.outputs:
-            reason = None if o.finish_reason is None else o.finish_reason.name.lower()
-            if o.new_token_ids or reason:
+        for key, row in ends.items():
+            req = self.scheduler.requests.get(key)
+            if req is None:
+                continue  # The preceding in-flight step already finished this request.
+            tokens = verified.get(key, []) if verified is not None else [chosen[row]]
+            num_spec = len(plan.scheduled_spec_decode_tokens.get(key, ()))
+            committed, reason = self.scheduler.commit_tokens(
+                req, tokens, num_scheduled_spec=num_spec
+            )
+            if committed or reason:
                 events.append(
-                    {
-                        "request_id": o.request_id,
-                        "token_ids": list(o.new_token_ids),
-                        "finish_reason": reason,
-                    }
+                    dict(request_id=key, token_ids=committed, finish_reason=reason)
                 )
-        for key in updated.finished_requests:
-            self._release(key)
+            if reason:
+                self.scheduler.remove(key)
+                self._release(key)
         return events

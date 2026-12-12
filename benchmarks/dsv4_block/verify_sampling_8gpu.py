@@ -17,9 +17,8 @@ import torch
 import torch.distributed as dist
 from tokenizers import Tokenizer
 
-from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import DeepseekV4Engine
-from minivllm.model_loader import get_model
+from minivllm.models.deepseek_v4 import DeepseekV4ForCausalLM
 from minivllm.models.deepseek_v4.parallel import LayerParallel
 from minivllm.worker.gpu.dsv4_memory import memory_snapshot, size_runner
 
@@ -89,17 +88,13 @@ def main(args: argparse.Namespace) -> None:
             ep_reduce_dtype="bf16",
             tp_reduce_dtype="bf16",
         )
-        config = ModelConfig(
-            model=str(args.model),
-            max_model_len=4096,
-            hf_config=json.loads((args.model / "config.json").read_text()),
-        )
-        model = get_model(
-            config,
+        model = DeepseekV4ForCausalLM(
+            args.model,
+            group,
             device,
-            layer_parallel=group,
-            num_blocks=0,
-            max_requests=32,
+            4096,
+            0,
+            32,
         )
         if args.mode == "dspark":
             model.enable_dspark(args.model, 3, 16, "block")

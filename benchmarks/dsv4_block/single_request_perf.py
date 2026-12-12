@@ -3,15 +3,14 @@
 import argparse
 import asyncio
 import json
-import sys
 from pathlib import Path
 
 import aiohttp
 
+from http_client import request
+
 
 async def measure(args):
-    sys.path.insert(0, str(args.baseline.resolve()))
-    from sweep import request
 
     cases = json.loads((args.baseline / "seed42-256.json").read_text())
     base = [token for ids, _ in cases for token in ids][:4096]

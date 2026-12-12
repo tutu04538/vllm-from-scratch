@@ -10,13 +10,12 @@ import torch
 import torch.distributed as dist
 from tokenizers import Tokenizer
 
-from .config import ModelConfig
 from .engine.deepseek_v4 import (
     DEFAULT_ASYNC_SCHEDULING,
     DEFAULT_FREEZE_GC,
     DeepseekV4Engine,
 )
-from .model_loader import get_model
+from .models.deepseek_v4 import DeepseekV4ForCausalLM
 from .models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
 from .models.deepseek_v4.decode_options import DecodeOptions
 from .models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
@@ -43,16 +42,13 @@ def generate(args):
             raise ValueError(
                 "supply 1..9215 prompt tokens and a positive output budget"
             )
-        config = ModelConfig(
-            model=str(args.model),
-            max_model_len=9216,
-            hf_config=json.loads((args.model / "config.json").read_text()),
-        )
-        model = get_model(
-            config, device, layer_parallel=parallel, num_blocks=0, max_requests=128
+        model = DeepseekV4ForCausalLM(
+            args.model, parallel, device, 9216, 0, 128
         )
         if args.dspark:
-            model.enable_dspark(args.model, args.dspark_tokens, args.dspark_max_batch, args.dspark_verifier)
+            model.enable_dspark(
+                args.model, args.dspark_tokens, args.dspark_max_batch, args.dspark_verifier
+            )
         runner, _ = size_runner(
             model,
             initial,
@@ -117,11 +113,15 @@ def generate(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dspark-verifier", choices=("serial", "block"), default="serial",
-                        help="serial preserves ordinary decode row shapes; block verifies all candidates together")
-    parser.add_argument("--dspark", action="store_true", help="enable fixed-length greedy DSpark verification")
+    parser.add_argument("--dspark", action="store_true", help="enable DSpark speculative decoding")
+    parser.add_argument("--dspark-verifier", choices=("serial", "block"), default="block")
     parser.add_argument("--dspark-tokens", type=int, default=3, choices=range(1, 6))
-    parser.add_argument("--dspark-max-batch", type=int, default=1, help="maximum requests per replica for drafting")
+    parser.add_argument("--dspark-max-batch", type=int, default=16)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-k", type=int, default=-1)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--min-p", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=None)
     DecodeOptions.add_arguments(parser)
     parser.add_argument(
         "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
@@ -157,11 +157,6 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument("--max-tokens", type=int, default=32)
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--top-k", type=int, default=-1)
-    parser.add_argument("--top-p", type=float, default=1.0)
-    parser.add_argument("--min-p", type=float, default=0.0)
-    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
         "--blocks", type=int, help="explicit 64-token page count, including null page"
     )

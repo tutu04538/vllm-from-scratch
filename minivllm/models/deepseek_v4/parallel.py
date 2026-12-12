@@ -13,24 +13,19 @@ DEFAULT_REDUCE_DTYPE = "bf16"
 
 @dataclass
 class LayerParallel:
-    rank: int = 0
-    tp: int = 1
-    world: int = 1
-    group: object = None
+    rank: int
+    tp: int
+    world: int
+    group: object
     fp32_reduce: bool = False
     sequence_parallel: bool = False
     ep_reduce_dtype: str = DEFAULT_REDUCE_DTYPE
     tp_reduce_dtype: str = DEFAULT_REDUCE_DTYPE
 
     def __post_init__(self):
-        if (self.tp, self.world) not in (
-            (1, 1),
-            (4, 8),
-        ) or not 0 <= self.rank < self.world:
-            raise ValueError(
-                "supported layer topologies are TP1 and TP4 x DP2 with EP8"
-            )
-        if self.world > 1 and self.group is None:
+        if (self.tp, self.world) != (4, 8) or not 0 <= self.rank < self.world:
+            raise ValueError("expected TP4 x DP2 with EP8")
+        if self.group is None:
             raise ValueError("distributed layer requires a TP process group")
         if self.ep_reduce_dtype not in {"fp32", "bf16"}:
             raise ValueError("EP reduce dtype must be fp32 or bf16")
@@ -84,12 +79,11 @@ class LayerParallel:
         return range(self.rank * width, (self.rank + 1) * width)
 
     def sum_tp(self, x):
-        if self.tp > 1:
-            if self.fp32_reduce and x.dtype in (torch.bfloat16, torch.float16):
-                partial = x.float()
-                dist.all_reduce(partial, group=self.group)
-                return partial.to(x.dtype)
-            dist.all_reduce(x, group=self.group)
+        if self.fp32_reduce and x.dtype in (torch.bfloat16, torch.float16):
+            partial = x.float()
+            dist.all_reduce(partial, group=self.group)
+            return partial.to(x.dtype)
+        dist.all_reduce(x, group=self.group)
         return x
 
     def pad_tokens(self, x):
@@ -113,59 +107,3 @@ class LayerParallel:
         shard = partial.new_empty((len(partial) // self.tp, *x.shape[1:]))
         dist.reduce_scatter_single(shard, partial, group=self.group)
         return shard.to(x.dtype)
-
-    def routed(self, x, weights, ids, compute, profile=None):
-        if self.world == 1:
-            return compute(x, weights, ids)
-        # Within a replica all TP ranks see identical rows. Assign each row once.
-        n = len(x)
-        start, end = n * self.shard // self.tp, n * (self.shard + 1) // self.tp
-        counts_tensor = torch.empty(self.world, device=x.device, dtype=torch.int32)
-        dist.all_gather_single(counts_tensor, counts_tensor.new_tensor([end - start]))
-        counts = counts_tensor.tolist()
-        width = max(counts)
-        if width == 0:
-            return torch.empty_like(x)
-
-        def clock():
-            if profile is None:
-                return 0
-            torch.cuda.synchronize(x.device)
-            return time.perf_counter()
-
-        begin = clock()
-
-        def gather(t):
-            local = t.new_zeros((width, *t.shape[1:]))
-            local[: end - start].copy_(t[start:end])
-            gathered = t.new_empty((self.world * width, *t.shape[1:]))
-            dist.all_gather_single(gathered, local)
-            return torch.cat(
-                [part[:c] for part, c in zip(gathered.split(width), counts)]
-            )
-
-        all_x, all_weights, all_ids = gather(x), gather(weights), gather(ids)
-        dispatched = clock()
-        partial = compute(all_x, all_weights, all_ids)
-        calculated = clock()
-        padded = partial.new_zeros((self.world, width, partial.size(1)))
-        for rank, part in enumerate(partial.split(counts)):
-            padded[rank, : len(part)].copy_(part)
-        own = partial.new_empty((width, partial.size(1)))
-        dist.reduce_scatter_single(own, padded.flatten(0, 1))
-        received = partial.new_empty((self.tp * width, partial.size(1)))
-        dist.all_gather_single(received, own, group=self.group)
-        local_counts = counts[self.replica * self.tp : (self.replica + 1) * self.tp]
-        result = torch.cat(
-            [part[:c] for part, c in zip(received.split(width), local_counts)]
-        )
-        if profile is not None:
-            ended = clock()
-            profile.update(
-                rows_by_rank=counts,
-                padded_rows=width,
-                dispatch_ms=(dispatched - begin) * 1e3,
-                experts_ms=(calculated - dispatched) * 1e3,
-                combine_ms=(ended - calculated) * 1e3,
-            )
-        return result

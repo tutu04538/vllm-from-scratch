@@ -5,11 +5,12 @@ import asyncio
 import hashlib
 import json
 import statistics
-import sys
 import time
 from pathlib import Path
 
 import aiohttp
+
+from http_client import request
 
 
 class LabelledSession:
@@ -21,14 +22,7 @@ class LabelledSession:
 
 
 async def main(args):
-    sys.path.insert(0, str(args.baseline.resolve()))
-    from sweep import request, seed_tokens, tokenizer
-
-    short = []
-    for i in range(256):
-        ids = (seed_tokens * (128 // len(seed_tokens) + 2))[:128]
-        ids[1] = tokenizer.encode(str(i), add_special_tokens=False)[0]
-        short.append((ids, 256))
+    short = json.loads((args.baseline / "short-input.json").read_text())
     longfile = args.baseline / "seed42-256.json"
     long = json.loads(longfile.read_text())
     assert (len(long), sum(len(x) for x, _ in long), sum(k for _, k in long)) == (
@@ -45,7 +39,7 @@ async def main(args):
                 for f in (
                     longfile,
                     args.output / "short-input.json",
-                    args.baseline / "sweep.py",
+                    Path(__file__).with_name("http_client.py"),
                 )
             },
             indent=2,

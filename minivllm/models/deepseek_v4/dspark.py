@@ -5,9 +5,9 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from ...layers.ops.layernorm import rms_norm
 from .block import DeepSeekV4Block
-from .kernels import mhc_backend
+from .kernels import mhc_triton as mhc_backend
+from .kernels.rms_norm import rms_norm
 from .sampler import SamplingSpec, prepare_probs
 
 

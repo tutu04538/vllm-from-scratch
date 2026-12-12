@@ -2,6 +2,7 @@
 
 import torch
 
+from .dispatch import align_local
 from .native import native_ops
 
 # Exponent=2, mantissa=1, signed, finite-only, no NaN (see core/scalar_type.hpp).
@@ -73,32 +74,13 @@ def gemm(x, weight, scale, workspace, alignment, gates, block_size, topk, weight
     )
 
 
-def align(ids, count, tile, ownership):
-    size = ids.numel() + count * (tile - 1)
-    size = min(size, ids.numel() * tile)
-
-    def buf(n):
-        return torch.empty(n, device=ids.device, dtype=torch.int32)
-
-    indices, experts, padded = buf(size), buf((size + tile - 1) // tile), buf(1)
-    native_ops().moe_align_block_size(
-        ids, count, tile, indices, experts, padded, ownership
-    )
-    return indices, experts, padded
-
-
-def run(x, packed, gates, ids, count, ownership, workspace, limit, first_expert=None):
+def run(x, packed, gates, ids, count, ownership, workspace, limit, first_expert):
     if not len(x):
         return torch.empty_like(x)
     w13, w2, s13, s2 = packed
     k = ids.size(1)
     tile = next((t for t in (8, 16, 32, 48) if ids.numel() / count < t * 0.9), 64)
-    if first_expert is None:
-        alignment = align(ids, count, tile, ownership)
-    else:
-        from .dispatch import align_local
-
-        alignment = align_local(ids, tile, first_expert, len(w13))
+    alignment = align_local(ids, tile, first_expert, len(w13))
     width = w2.size(1) * 16
     gate_up = gemm(x, w13, s13, workspace, alignment, gates, tile, k, False, 2 * width)
     activation = x.new_empty((len(x) * k, width))
@@ -106,8 +88,6 @@ def run(x, packed, gates, ids, count, ownership, workspace, limit, first_expert=
     products = gemm(
         activation, w2, s2, workspace, alignment, gates, tile, 1, True, x.size(1)
     ).view(len(x), k, -1)
-    if ownership is None:
-        return products.sum(1)
     output = torch.empty_like(x)
     native_ops().moe_sum(products, output, ids, ownership)
     return output

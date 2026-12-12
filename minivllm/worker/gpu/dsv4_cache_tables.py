@@ -6,7 +6,7 @@ from math import ceil
 import torch
 
 from ...models.deepseek_v4.layout import HISTORY_PAGE, PAGE, STATE_PAGE, SWA_WINDOW
-from .buffer_utils import StagedWriteTensor
+from .buffers import StagedWriteTensor
 
 
 class CachePageTable:

@@ -29,13 +29,12 @@ import torch
 import torch.distributed as dist
 import zmq
 
-from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import (
     DEFAULT_ASYNC_SCHEDULING,
     DEFAULT_FREEZE_GC,
     DeepseekV4Engine,
 )
-from minivllm.model_loader import get_model
+from minivllm.models.deepseek_v4 import DeepseekV4ForCausalLM
 from minivllm.models.deepseek_v4.decode_options import DecodeOptions
 from minivllm.models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
 from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
@@ -139,17 +138,13 @@ def main(args: argparse.Namespace) -> None:
             tp_reduce_dtype=args.tp_reduce_dtype,
         )
         hf_config = json.loads((args.model / "config.json").read_text())
-        config = ModelConfig(
-            model=str(args.model),
-            max_model_len=args.max_model_len,
-            hf_config=hf_config,
-        )
-        model = get_model(
-            config,
+        model = DeepseekV4ForCausalLM(
+            args.model,
+            group,
             device,
-            layer_parallel=group,
-            num_blocks=0,
-            max_requests=args.max_requests,
+            args.max_model_len,
+            0,
+            args.max_requests,
         )
         if args.dspark:
             model.enable_dspark(

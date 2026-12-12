@@ -1,11 +1,10 @@
 """Commit a verified greedy or rejection-sampled prefix before retiring compressor pages."""
+
 import time
 
 import torch
 import torch.distributed as dist
 
-from ..core.sched.async_scheduler import AsyncScheduler
-from ..core.sched.scheduler import Scheduler
 from ..models.deepseek_v4.sampler import (
     SamplingSpec,
     rejection_sample_prefix,
@@ -13,20 +12,6 @@ from ..models.deepseek_v4.sampler import (
 )
 
 _GREEDY_SPEC = SamplingSpec()
-
-
-class DSparkScheduler(AsyncScheduler):
-    """Keep one request queue and page pool across synchronous verification and ordinary decode."""
-
-    def _update_after_schedule(self, plan):
-        if self.overlap:
-            return super()._update_after_schedule(plan)
-        return Scheduler._update_after_schedule(self, plan)
-
-    def _update_request_with_output(self, request, new_token_ids, *, is_stale=False):
-        if self.overlap:
-            return super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
-        return Scheduler._update_request_with_output(request, new_token_ids, is_stale=is_stale)
 
 
 def greedy_prefix(target, candidates):
@@ -103,10 +88,14 @@ def finish_round(
             spec = engine.sampling_specs.get(key, _GREEDY_SPEC)
             if not spec.is_greedy:
                 if hidden_states is None:
-                    raise RuntimeError("hidden_states required for stochastic DSpark verification")
+                    raise RuntimeError(
+                        "hidden_states required for stochastic DSpark verification"
+                    )
                 gen = engine.generators.get(key)
                 q_probs = engine.draft_probs.pop(key, None)
-                examined_count = len(candidates) if examined is None else examined.get(key, 0)
+                examined_count = (
+                    len(candidates) if examined is None else examined.get(key, 0)
+                )
                 result = _verify_stochastic_request(
                     runner,
                     hidden_states[first : first + examined_count + 1],
@@ -118,14 +107,18 @@ def finish_round(
                 )
             else:
                 engine.draft_probs.pop(key, None)
-                examined_count = len(candidates) if examined is None else examined.get(key, 0)
+                examined_count = (
+                    len(candidates) if examined is None else examined.get(key, 0)
+                )
                 result = greedy_prefix(
                     target[first : first + examined_count + 1],
                     candidates[:examined_count],
                 )
             result = result[:shared_limit]
             outputs[key] = result
-            proposed += len(candidates) if examined is None else min(len(candidates), len(result))
+            proposed += (
+                len(candidates) if examined is None else min(len(candidates), len(result))
+            )
             accepted += len(result) - 1
             count -= len(candidates) - (len(result) - 1)
         indices.extend(range(offset, offset + count))
@@ -134,9 +127,13 @@ def finish_round(
     # absolute position. Retire SWA/C4/C128 only through the accepted prefix.
     runner.cache_tables.retire(retire)
     if not observed:
-        draft.observe(indices, [owners[i] for i in indices], [positions[i] for i in indices])
+        draft.observe(
+            indices, [owners[i] for i in indices], [positions[i] for i in indices]
+        )
     events = engine._commit(plan, ends, None, verified=outputs)
-    eligible = [engine.scheduler.requests[k] for k in outputs if k in engine.scheduler.requests]
+    eligible = [
+        engine.scheduler.requests[k] for k in outputs if k in engine.scheduler.requests
+    ]
     local_stoch = any(
         not engine.sampling_specs.get(r.request_id, _GREEDY_SPEC).is_greedy
         for r in eligible
@@ -158,7 +155,9 @@ def finish_round(
         anchor_ids = [r.all_token_ids[-1] for r in eligible] + [0] * pad
         pos_ids = [r.num_computed_tokens for r in eligible] + [0] * pad
         if any_stoch:
-            specs = [engine.sampling_specs.get(k, _GREEDY_SPEC) for k in keys] + [_GREEDY_SPEC] * pad
+            specs = [engine.sampling_specs.get(k, _GREEDY_SPEC) for k in keys] + [
+                _GREEDY_SPEC
+            ] * pad
             gens = [engine.generators.get(k) for k in keys] + [None] * pad
             out_gpu, probs_map = draft.propose_stochastic(
                 owner_ids, anchor_ids, pos_ids, specs, gens
@@ -222,7 +221,8 @@ def verify_serial(engine, plan, spans, ends, ids, positions, owners, allow_graph
             groups = {k: [i] for k, i in next_rows.items()}
         source = [i for group in groups.values() for i in group]
         prefill = any(
-            len(group) > 1 or positions[group[0]] < engine.scheduler.requests[k].num_prompt_tokens
+            len(group) > 1
+            or positions[group[0]] < engine.scheduler.requests[k].num_prompt_tokens
             for k, group in groups.items()
         )
         shape = torch.tensor([len(source), int(prefill)], dtype=torch.int64)
@@ -231,7 +231,9 @@ def verify_serial(engine, plan, spans, ends, ids, positions, owners, allow_graph
         if not width:
             break
         index = {i: j for j, i in enumerate(source)}
-        sample = [index[g[-1]] for k, g in groups.items() if k in ends] if mixed else None
+        sample = (
+            [index[g[-1]] for k, g in groups.items() if k in ends] if mixed else None
+        )
         result, stats = runner.step(
             [ids[i] for i in source],
             [positions[i] for i in source],
@@ -255,7 +257,10 @@ def verify_serial(engine, plan, spans, ends, ids, positions, owners, allow_graph
             i = g[-1]
             chosen[i] = values[index[i]]
             examined[key] = depth
-            if depth < len(candidates.get(key, ())) and chosen[i] == candidates[key][depth]:
+            if (
+                depth < len(candidates.get(key, ()))
+                and chosen[i] == candidates[key][depth]
+            ):
                 next_rows[key] = i + 1
         stop = torch.tensor([int(len(next_rows) != len(groups))], dtype=torch.int64)
         dist.all_reduce(stop, op=dist.ReduceOp.MAX, group=engine.control_group)

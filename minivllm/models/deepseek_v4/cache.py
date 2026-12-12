@@ -15,25 +15,3 @@ class Pages:
             dtype=torch.uint8,
             device=device,
         )
-
-
-class RequestCache:
-    def __init__(self, capacity, ratio, device, layer):
-        self.capacity, self.ratio, self.layer = capacity, ratio, layer
-        self.length = 0
-        self.swa = Pages(capacity, 64, device)
-        self.compressed = (
-            Pages(capacity // ratio, 256 // ratio, device) if ratio else None
-        )
-        self.pool_states = {}
-        self.index_pages = (
-            torch.zeros(
-                math.ceil(capacity / 256), 64, 132, device=device, dtype=torch.uint8
-            )
-            if ratio == 4
-            else None
-        )
-
-    def reset(self):
-        self.length = 0
-        self.pool_states.clear()

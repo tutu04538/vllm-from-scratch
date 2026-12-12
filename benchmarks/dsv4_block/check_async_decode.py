@@ -9,9 +9,8 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import DeepseekV4Engine
-from minivllm.model_loader import get_model
+from minivllm.models.deepseek_v4 import DeepseekV4ForCausalLM
 from minivllm.models.deepseek_v4.parallel import LayerParallel
 from minivllm.worker.gpu.dsv4_memory import memory_snapshot, size_runner
 
@@ -68,9 +67,9 @@ def main(args):
     try:
         group = LayerParallel.eight_gpu()
         assert (group.ep_reduce_dtype, group.tp_reduce_dtype) == ("bf16", "bf16")
-        config = ModelConfig(model=str(args.model), max_model_len=9216,
-                             hf_config=json.loads((args.model / "config.json").read_text()))
-        model = get_model(config, device, layer_parallel=group, num_blocks=0, max_requests=128)
+        model = DeepseekV4ForCausalLM(
+            args.model, group, device, 9216, 0, 128
+        )
         runner, _ = size_runner(model, initial, blocks=10600, prefill_token_budget=512)
         cases = json.loads(args.workload.read_text())[:32]
         # Find the stop ID in this precision mode and identical batch composition.

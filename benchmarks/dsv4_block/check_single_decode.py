@@ -8,8 +8,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from minivllm.config import ModelConfig
-from minivllm.model_loader import get_model
+from minivllm.models.deepseek_v4 import DeepseekV4ForCausalLM
 from minivllm.models.deepseek_v4.decode_options import DecodeOptions
 from minivllm.models.deepseek_v4.parallel import LayerParallel
 from minivllm.worker.gpu.dsv4_runner import DeepseekV4Runner
@@ -47,9 +46,9 @@ def main(args):
     dist.init_process_group("nccl", device_id=device)
     group = LayerParallel.eight_gpu()
     try:
-        config = ModelConfig(model=str(args.model), max_model_len=9216,
-                             hf_config=json.loads((args.model / "config.json").read_text()))
-        model = get_model(config, device, layer_parallel=group, num_blocks=0, max_requests=2)
+        model = DeepseekV4ForCausalLM(
+            args.model, group, device, 9216, 0, 2
+        )
         workload = json.loads(args.workload.read_text())
         base = [token for prompt, _ in workload for token in prompt][:4096]
         modes = {

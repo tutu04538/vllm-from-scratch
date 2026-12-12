@@ -11,13 +11,12 @@ import torch
 import torch.distributed as dist
 from stream_service import Streams
 
-from minivllm.config import ModelConfig
 from minivllm.engine.deepseek_v4 import (
     DEFAULT_ASYNC_SCHEDULING,
     DEFAULT_FREEZE_GC,
     DeepseekV4Engine,
 )
-from minivllm.model_loader import get_model
+from minivllm.models.deepseek_v4 import DeepseekV4ForCausalLM
 from minivllm.models.deepseek_v4.layout import DEFAULT_PREFILL_TOKEN_BUDGET
 from minivllm.models.deepseek_v4.decode_options import DecodeOptions
 from minivllm.models.deepseek_v4.parallel import DEFAULT_REDUCE_DTYPE, LayerParallel
@@ -90,20 +89,13 @@ def main(args):
             ep_reduce_dtype=args.ep_reduce_dtype,
             tp_reduce_dtype=args.tp_reduce_dtype,
         )
-        config = ModelConfig(
-            model=str(args.model),
-            max_model_len=9216,
-            hf_config=json.loads((args.model / "config.json").read_text()),
-        )
-        model = get_model(
-            config,
-            device,
-            layer_parallel=group,
-            num_blocks=0,
-            max_requests=128,
+        model = DeepseekV4ForCausalLM(
+            args.model, group, device, 9216, 0, 128
         )
         if args.dspark:
-            model.enable_dspark(args.model, args.dspark_tokens, args.dspark_max_batch, args.dspark_verifier)
+            model.enable_dspark(
+                args.model, args.dspark_tokens, args.dspark_max_batch, args.dspark_verifier
+            )
         runner, ledger = size_runner(
             model,
             initial,
@@ -193,20 +185,18 @@ def main(args):
                 )
                 stats.write(json.dumps(log) + "\n")
             if not idle:
-                if local == 4:
-                    sent = [
+                sent = (
+                    [
                         (e["request_id"], e["token_ids"], e["finish_reason"])
                         for e in events
                     ]
-                    dist.send_object_list([sent], dst=0, group=engine.control_group)
-                elif local == 0:
-                    sent = [
-                        (e["request_id"], e["token_ids"], e["finish_reason"])
-                        for e in events
-                    ]
-                    peer = [None]
-                    dist.recv_object_list(peer, src=4, group=engine.control_group)
-                    http.publish(sent + peer[0])
+                    if group.shard == 0
+                    else []
+                )
+                gathered = [None] * 8
+                dist.all_gather_object(gathered, sent, group=engine.control_group)
+                if http:
+                    http.publish(gathered[0] + gathered[4])
                 tick += 1
         (args.output / f"rank-{local}.json").write_text(
             json.dumps(
@@ -257,11 +247,22 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dspark-verifier", choices=("serial", "block"), default="serial",
-                        help="serial preserves ordinary decode row shapes; block verifies all candidates together")
-    parser.add_argument("--dspark", action="store_true", help="enable fixed-length greedy DSpark verification")
+    parser.add_argument(
+        "--dspark-verifier",
+        choices=("serial", "block"),
+        default="serial",
+        help="serial preserves ordinary decode row shapes; block verifies all candidates together",
+    )
+    parser.add_argument(
+        "--dspark", action="store_true", help="enable DSpark speculative decoding"
+    )
     parser.add_argument("--dspark-tokens", type=int, default=3, choices=range(1, 6))
-    parser.add_argument("--dspark-max-batch", type=int, default=1, help="maximum requests per replica for drafting")
+    parser.add_argument(
+        "--dspark-max-batch",
+        type=int,
+        default=1,
+        help="maximum requests per replica for drafting",
+    )
     DecodeOptions.add_arguments(parser)
     parser.add_argument(
         "--freeze-gc", action=argparse.BooleanOptionalAction, default=DEFAULT_FREEZE_GC,
