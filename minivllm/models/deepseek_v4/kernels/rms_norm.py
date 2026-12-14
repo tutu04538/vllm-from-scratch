@@ -1,4 +1,4 @@
-"""Final BF16 RMSNorm with the reduction order used by the reference CUDA kernel."""
+"""Generic FP32-accumulated Triton RMSNorm for arbitrary hidden dimensions."""
 
 import torch
 import triton
@@ -6,31 +6,37 @@ import triton.language as tl
 
 
 @triton.jit
-def _norm(x, weight, out, EPS: tl.constexpr, LANES: tl.constexpr, DIM: tl.constexpr):
-    row = tl.program_id(0)
-    lane = tl.arange(0, LANES)
-    acc = tl.full((LANES,), 0, tl.float32)
-    for group in tl.static_range(DIM // (8 * LANES)):
-        for j in tl.static_range(8):
-            v = tl.load(x + row * DIM + (group * LANES + lane) * 8 + j).to(tl.float32)
-            acc = tl.fma(v, v, acc)
-    # CUB reduces adjacent lanes in each warp, then sums warp leaders in order.
-    for shift in tl.static_range(5):
-        acc += tl.gather(acc, lane ^ (1 << shift), 0)
-    total = tl.full((1,), 0, tl.float32)
-    for warp in tl.static_range(LANES // 32):
-        total += tl.gather(acc, tl.full((1,), warp * 32, tl.int32), 0)
-    inv = tl.rsqrt(total / DIM + EPS)
-    col = tl.arange(0, DIM)
-    v = tl.load(x + row * DIM + col).to(tl.float32)
-    w = tl.load(weight + col).to(tl.float32)
-    tl.store(out + row * DIM + col, v * inv * w)
+def _rms_norm_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    x_stride,
+    out_stride,
+    eps,
+    DIM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < DIM
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    variance = tl.sum(x * x, axis=0) / DIM
+    rrms = tl.rsqrt(variance + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = x * rrms * w
+    tl.store(out_ptr + row * out_stride + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def rms_norm(x, weight, eps):
-    rows, dim = x.shape
-    if dim != 4096 or not x.is_contiguous():
-        raise ValueError("expected contiguous DeepSeek V4 Flash hidden rows")
-    out = torch.empty_like(x)
-    _norm[(rows,)](x, weight, out, eps, 512 if rows < 256 else 256, dim)
-    return out
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    if x.ndim < 2 or weight.ndim != 1 or x.shape[-1] != weight.shape[0]:
+        raise ValueError(f"incompatible shapes: x={tuple(x.shape)}, weight={tuple(weight.shape)}")
+    x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    w = weight.contiguous()
+    rows, dim = x_2d.shape
+    out = torch.empty_like(x_2d)
+    if rows > 0:
+        block_size = triton.next_power_of_2(dim)
+        _rms_norm_kernel[(rows,)](
+            x_2d, w, out, x_2d.stride(0), out.stride(0), eps, DIM=dim, BLOCK_SIZE=block_size
+        )
+    return out.reshape(x.shape)
