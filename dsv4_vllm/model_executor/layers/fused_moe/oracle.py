@@ -19,6 +19,8 @@ def select_mxfp4_experts(
         return MarlinMxfp4Experts(moe_config, device)
     if backend == "deep_gemm":
         return DeepGemmMxfp4Experts(moe_config, device, dispatch_mode="contiguous")
+    if backend == "deep_gemm_masked":
+        return DeepGemmMxfp4Experts(moe_config, device, dispatch_mode="masked")
     if backend == "hybrid":
         # Single native MXFP4 weight copy: contiguous for prefill, masked/custom for decode.
         return DeepGemmMxfp4Experts(moe_config, device, dispatch_mode="auto")

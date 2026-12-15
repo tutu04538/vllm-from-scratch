@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-MoEBackendName = Literal["marlin", "deep_gemm", "hybrid"]
+MoEBackendName = Literal["marlin", "deep_gemm", "deep_gemm_masked", "hybrid"]
 MHCBackendName = Literal["triton", "tilelang"]
 CompressBackendName = Literal["triton", "cute"]
 
@@ -19,9 +19,12 @@ class KernelConfig:
     moe_hybrid_tokens_per_expert_threshold: float = 24.0
     mhc_backend: MHCBackendName = "triton"
     compress_backend: CompressBackendName = "triton"
+    # Phase 4A: 8x RTX 5090 (170-SM) Marlin block-size tuning and fused mHC+FP8 quant.
+    marlin_5090_tuned: bool = True
+    fuse_mhc_fp8: bool = False
 
     def __post_init__(self) -> None:
-        if self.moe_backend not in ("marlin", "deep_gemm", "hybrid"):
+        if self.moe_backend not in ("marlin", "deep_gemm", "deep_gemm_masked", "hybrid"):
             raise ValueError(f"Unsupported moe_backend: {self.moe_backend!r}")
         if self.mhc_backend not in ("triton", "tilelang"):
             raise ValueError(f"Unsupported mhc_backend: {self.mhc_backend!r}")

@@ -55,6 +55,9 @@ class Scheduler:
         self.num_preemptions = 0
         self._last_block_ids: dict[str, tuple[int, ...]] = {}
 
+    def has_unfinished_requests(self) -> bool:
+        return bool(self.requests)
+
     def add_request(self, request: Request) -> None:
         if request.request_id in self.requests:
             raise ValueError(f"Duplicate active request_id: {request.request_id!r}")

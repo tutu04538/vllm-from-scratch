@@ -35,6 +35,7 @@ class GPUWorker:
         self.model: DeepseekV4ForCausalLM | None = None
         self.model_runner: GPUModelRunner | None = None
         self.memory_ledger: dict = {}
+        self.num_blocks: int = 0
 
     def init_device(self) -> None:
         torch.cuda.set_device(self.device)
@@ -64,7 +65,7 @@ class GPUWorker:
         self.model.load_weights()
         return self.model
 
-    def initialize_cache(self) -> int:
+    def determine_num_available_blocks(self) -> int:
         assert self.model is not None
         cc = self.vllm_config.cache_config
         sc = self.vllm_config.scheduler_config
@@ -77,6 +78,14 @@ class GPUWorker:
             fixed_blocks=cc.num_gpu_blocks,
         )
         self.memory_ledger = ledger
+        return num_blocks
+
+    def initialize_cache(self, num_blocks: int | None = None) -> int:
+        assert self.model is not None
+        sc = self.vllm_config.scheduler_config
+        if num_blocks is None:
+            num_blocks = self.determine_num_available_blocks()
+        self.num_blocks = num_blocks
         width = max(sc.max_num_batched_tokens, sc.max_num_seqs)
         self.model.allocate_kv_caches(num_blocks, max_batch_tokens=width)
         self.model_runner = GPUModelRunner(self.vllm_config, self.model, self.device)
