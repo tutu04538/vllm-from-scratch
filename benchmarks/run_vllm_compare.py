@@ -101,7 +101,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
         if "marlin" in target:
             vllm_cmd += ["--moe-backend", "marlin"]
         else:
-            vllm_cmd += ["--moe-backend", "deepgemm"]
+            vllm_cmd += ["--moe-backend", "deep_gemm"]
         if target.endswith("-dspark"):
             vllm_cmd += [
                 "--speculative-config",
