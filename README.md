@@ -33,7 +33,7 @@ Full 4-suite report & root-cause analysis: [docs/benchmark_8x5090_report.md](doc
   - `dsv4_vllm/entrypoints/openai/` (decoupled CPU FastAPI/Uvicorn server + unified launcher, `vllm bench serve` verified)
 - **Phase 4 & 4++ — 8×RTX 5090 Surpassing Optimizations** ([docs/phase4_review_guide.md](docs/phase4_review_guide.md))
   - Custom SM120 Native W4A8 V2 Tensor Core MoE (`m16n8k32.e4m3`, `ldmatrix.m8n8.x4`, 4-inst `PRMT/SHF/LOP3` FP4 unpack, true double-buffered `cp.async.cg.16`) + buffer-aliased DeepGEMM Prefill (`96 MB` shared scratch)
-  - Single-Shot EP8 `FP8 + Routing` Collective (`pack_fp8_routing_comm` / `unpack_fp8_routing_comm`: `8240 → 4176 B/row`, `-49.3%` bytes, `129 → 43` `all_gather`s/step)
+  - Single-Shot EP8 `FP8 + Routing` Collective (`pack_fp8_routing_comm` / `unpack_fp8_routing_comm`: packs FP8+SF+routing into one `4176 B/row` buffer for 1 `ncclAllGather`/layer vs 4 separate tensors in vLLM `AgRsAll2AllManager`, and `-49.3%` bytes vs Marlin W4A16 BF16)
   - Dynamic PCIe-Topology NUMA CPU Affinity (`dsv4_vllm/distributed/numa.py`, `-16% ~ 4.3×` cross-NUMA `SYS` collectives)
   - Fused `mHC + RMSNorm + FP8 1×128 UE8M0` Triton kernel (`--fuse-mhc-fp8`) & Zero-H2D Async Sampler (`4cbb87c`)
 
