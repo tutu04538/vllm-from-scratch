@@ -219,7 +219,6 @@ def main(args: argparse.Namespace) -> None:
     engine: EngineCore | None = None
     control_group = None
     coord_gloo = None
-    peer_gloo = None
     try:
         vllm_cfg = build_vllm_config(args)
         if single:
@@ -247,8 +246,6 @@ def main(args: argparse.Namespace) -> None:
             # Dedicated Gloo groups for coordinator control-plane & rank 0<->4 P2P events
             # (strictly isolated from NCCL WORLD data-plane so P2P never collides with all_reduce!).
             coord_gloo = dist.new_group(backend="gloo")
-            if dp_size > 1:
-                peer_gloo = dist.new_group(ranks=[0, 4], backend="gloo")
             # Use Gloo for pure decode (zero GPU sync overhead), NCCL when DSpark is enabled.
             control_group = dist.group.WORLD if args.dspark else coord_gloo
 
@@ -413,13 +410,16 @@ def main(args: argparse.Namespace) -> None:
                                 r0_active[rep] = max(0, r0_active[rep] - 1)
                     bridge.publish_events(events)
             else:
-                if world_rank == peer_rank:
-                    dist.send_object_list([events], dst=0, group=peer_gloo)
-                elif world_rank == 0:
-                    assert bridge is not None
-                    peer = [None]
-                    dist.recv_object_list(peer, src=peer_rank, group=peer_gloo)
-                    merged = events + (peer[0] or [])
+                gathered = [None] * dist.get_world_size() if world_rank == 0 else None
+                dist.gather_object(
+                    events if world_rank in (0, peer_rank) else None,
+                    gathered,
+                    dst=0,
+                    group=coord_gloo,
+                )
+                if world_rank == 0:
+                    assert bridge is not None and gathered is not None
+                    merged = (gathered[0] or []) + (gathered[peer_rank] or [])
                     for req_id, _toks, reason in merged:
                         if reason is not None:
                             rep = r0_owners.pop(req_id, None)
@@ -434,8 +434,6 @@ def main(args: argparse.Namespace) -> None:
             bridge.close()
         if engine is not None:
             engine.close()
-        if peer_gloo is not None:
-            dist.destroy_process_group(peer_gloo)
         if coord_gloo is not None:
             dist.destroy_process_group(coord_gloo)
         if control_group is not None and control_group not in (dist.group.WORLD, coord_gloo):
