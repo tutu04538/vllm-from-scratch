@@ -156,6 +156,7 @@ def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
         enable_tbo=args.enable_tbo,
         tbo_decode_token_threshold=args.tbo_threshold,
         enable_fp8_comm=args.enable_fp8_comm,
+        enable_prefill_a2a=args.enable_prefill_a2a,
     )
     cache_cfg = CacheConfig(
         gpu_memory_utilization=args.gpu_memory_utilization,
@@ -321,6 +322,7 @@ def main(args: argparse.Namespace) -> None:
                     "compress_backend": args.compress_backend,
                     "enable_tbo": args.enable_tbo,
                     "enable_fp8_comm": args.enable_fp8_comm,
+                    "enable_prefill_a2a": args.enable_prefill_a2a,
                     "marlin_5090_tuned": args.marlin_5090_tuned,
                     "fuse_mhc_fp8": args.fuse_mhc_fp8,
                 }
@@ -469,6 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable-tbo", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--tbo-threshold", type=int, default=16)
     p.add_argument("--enable-fp8-comm", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--enable-prefill-a2a", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--ep-reduce-dtype", choices=("fp32", "bf16"), default="fp32")
     p.add_argument("--tp-reduce-dtype", choices=("fp32", "bf16"), default="fp32")

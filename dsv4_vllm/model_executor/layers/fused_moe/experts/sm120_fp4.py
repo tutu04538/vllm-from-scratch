@@ -121,32 +121,40 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         self._act_sf_buf = buf["act_sf_buf"]
         self._cap_m = buf["cap_m"]
 
-    def _ensure_prefill_scratch(self, max_padded: int, h: int) -> dict:
-        cfg = self.moe_config
+    def _ensure_prefill_align(self, max_padded: int) -> dict:
         buf = _PREFILL_SCRATCH.get(self.device)
-        if buf is None or max_padded > buf["cap_padded"] or h != buf["h"]:
-            # Buffer-aliased Prefill scratch pool (~96 MB total across all 43 layers):
+        if buf is None:
+            buf = {"cap_align": 0, "cap_compute": 0, "h": 0}
+            _PREFILL_SCRATCH[self.device] = buf
+        if max_padded > buf["cap_align"]:
+            cap = max(max_padded, 16384)
+            buf["cap_align"] = cap
+            buf["sorted_ids"] = torch.empty(cap, dtype=torch.int32, device=self.device)
+            buf["expert_ids"] = torch.empty((cap + 127) // 128, dtype=torch.int32, device=self.device)
+            buf["num_padded"] = torch.empty(1, dtype=torch.int32, device=self.device)
+        return buf
+
+    def _ensure_prefill_compute(self, total_padded: int, h: int) -> dict:
+        cfg = self.moe_config
+        buf = _PREFILL_SCRATCH[self.device]
+        if total_padded > buf["cap_compute"] or h != buf["h"]:
+            # Buffer-aliased Prefill compute scratch sized to ACTUAL local `total_padded`
+            # (~1/EP of global pairs, ~96-240 MB across all 43 layers even at budget=8192):
             # - mm2 reuses mm1 (dead after fused SwiGLU+FP8 quant)
             # - act_q reuses dg_q (dead after w13 GEMM)
-            cap = max(max_padded, 8192)
+            cap = max(total_padded, 8192)
             max_bf16_cols = max(2 * cfg.intermediate_size, h)
             max_fp8_cols = max(h, cfg.intermediate_size)
-            buf = {
-                "cap_padded": cap,
-                "h": h,
-                "sorted_ids": torch.empty(cap, dtype=torch.int32, device=self.device),
-                "expert_ids": torch.empty((cap + 127) // 128, dtype=torch.int32, device=self.device),
-                "num_padded": torch.empty(1, dtype=torch.int32, device=self.device),
-                "fp8_buf": torch.empty(cap * max_fp8_cols, dtype=torch.float8_e4m3fn, device=self.device),
-                "sf_buf": torch.empty(
-                    cap * (max_fp8_cols // 512), dtype=torch.int32, device=self.device
-                ),
-                "m_indices": torch.empty(cap, dtype=torch.int32, device=self.device),
-                "bf16_buf": torch.empty(
-                    cap * max_bf16_cols, dtype=torch.bfloat16, device=self.device
-                ),
-            }
-            _PREFILL_SCRATCH[self.device] = buf
+            buf["cap_compute"] = cap
+            buf["h"] = h
+            buf["fp8_buf"] = torch.empty(cap * max_fp8_cols, dtype=torch.float8_e4m3fn, device=self.device)
+            buf["sf_buf"] = torch.empty(
+                cap * (max_fp8_cols // 512), dtype=torch.int32, device=self.device
+            )
+            buf["m_indices"] = torch.empty(cap, dtype=torch.int32, device=self.device)
+            buf["bf16_buf"] = torch.empty(
+                cap * max_bf16_cols, dtype=torch.bfloat16, device=self.device
+            )
         return buf
 
     def _apply_decode_sm120(
@@ -244,7 +252,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
 
         max_padded = r + cfg.num_local_experts * align
         max_tiles = (max_padded + align - 1) // align
-        pbuf = self._ensure_prefill_scratch(max_padded, h)
+        pbuf = self._ensure_prefill_align(max_padded)
         sorted_ids = pbuf["sorted_ids"][:max_padded]
         expert_ids = pbuf["expert_ids"][:max_tiles]
         num_padded_t = pbuf["num_padded"]
@@ -262,6 +270,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         out.zero_()
         if total_padded == 0:
             return out
+        pbuf = self._ensure_prefill_compute(total_padded, h)
 
         h_sf_cols = h // 512
         i_sf_cols = cfg.intermediate_size // 512

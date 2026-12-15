@@ -15,7 +15,7 @@ All runs were executed on the same 8×RTX 5090 node on the same day under identi
 - **Zero `vllm` runtime imports**: Every `dsv4_vllm` worker and frontend server runs under `benchmarks/isolated.py`, which blocks any import of `vllm*` at `sys.meta_path` level.
 - **Identical Frontend Thickness**: Both systems expose decoupled OpenAI HTTP/SSE (`FastAPI` + `Uvicorn` on CPU) connected via ZMQ IPC to the multi-GPU `EngineCore` (`DPCoordinator`).
 - **Identical Client & Traffic**: Same `vllm bench serve` binary, same random seeds, same ShareGPT dataset (`/data/syh/infra/stage1/tp8-vllm-speed-sweep/sharegpt.json`, 100 prompts), same `temperature` / `top_p`, and zero failed requests (`failed=0`) across all reported runs.
-- **Symmetric Baselines**: Upstream `vLLM 0.28.0` is evaluated with **both** its best Decode backend (`vllm-dp4-marlin`) and its best Prefill backend (`vllm-dp4-deepgemm`), plus both DSpark variants (`vllm-dp4-marlin-dspark`, `vllm-dp4-deepgemm-dspark`).
+- **Symmetric Baselines & `torch.compile` Fairness**: Upstream `vLLM 0.28.0` is evaluated with **both** its best Decode backend (`vllm-dp4-marlin`) and its best Prefill backend (`vllm-dp4-deepgemm`), plus both DSpark variants (`vllm-dp4-marlin-dspark`, `vllm-dp4-deepgemm-dspark`). Note: `DeepseekV4ForCausalLM` in `vLLM 0.28.0` does **not** carry `@support_torch_compile` — upstream `vllm/config/vllm.py:1311–1345` explicitly auto-enables `VLLM_USE_BREAKABLE_CUDAGRAPH=1` and forces `CompilationMode.NONE` (`mode=0`). We verified this empirically on 8×5090 (`full_8x5090_pareto_vllm_compile`): leaving `mode` unset produces identical `CompilationMode.NONE` (`c=1: 87.28`, `c=128: 2397.49 tok/s`).
 - **Raw JSON Artifacts**: All raw `vllm bench serve` outputs are preserved under `benchmarks/results/full_8x5090_*`.
 
 ---
@@ -25,7 +25,7 @@ All runs were executed on the same 8×RTX 5090 node on the same day under identi
 `dsv4-vllm-sm120fp4` (SM120 native W4A8 V2 Tensor Core MoE + Single-Shot EP8 FP8/Routing + Fused mHC-FP8 + PCIe-NUMA affinity + Zero-H2D Async Sampler) **outperforms BOTH `vllm-dp4-marlin` AND `vllm-dp4-deepgemm` across all 4 benchmark suites**:
 
 - **Pareto Sweep (`in=512, out=256, T=0.0`, `c=1..128`)**: Beats **Marlin by `+8.3% ~ +98.7%`** and **DeepGEMM by `+21.1% ~ +153.4%`** at every single concurrency; peak output throughput reaches **`2,831.74 tok/s`** (`8,495.22 total tok/s`, `TPOT 35.13 ms` vs Marlin `44.35 ms` / DeepGEMM `46.98 ms`).
-- **4K Long Context (`in=4096, out=256, c=32, T=0.0`)**: **`599.07 out / 10,184.22 total tok/s`** (**`+14.1%` vs Marlin**, matching DeepGEMM's Prefill throughput `605.39`), while cutting **`TPOT` to `32.99 ms`** (**`-17.4%` vs DeepGEMM**, **`-26.4%` vs Marlin**).
+- **4K Long Context (`in=4096, out=256, c=32, T=0.0`)**: **`637.09 out / 10,830.46 total tok/s`** (**`+5.2%` vs DeepGEMM `605.39`**, **`+21.3%` vs Marlin `525.14`**), while cutting **`TPOT` to `31.95 ms`** (**`-20.0%` vs DeepGEMM**, **`-28.7%` vs Marlin**).
 - **Real-Traffic ShareGPT QPS (`T=0.6, top_p=0.95`, `QPS=4/8/16`)**: Beats **Marlin by `+12.4% ~ +22.4%`** and **DeepGEMM by `+11.8% ~ +18.0%`** output throughput, with **`5.6× ~ 8.9×` lower Mean TTFT** at QPS 4/8 and **`-17.3% ~ -73.8%` lower Mean TPOT**.
 - **Stochastic Sampling (`in=512, out=256, T=0.6, top_p=0.95`, `c=1/16`)**: **`92.10 tok/s` (`TPOT 10.37 ms`)** at `c=1` (**`+6.2%` vs Marlin, `+18.8%` vs DeepGEMM**) and **`993.78 tok/s` (`TPOT 13.22 ms`)** at `c=16` (**`+18.6%` vs Marlin, `+24.9%` vs DeepGEMM**).
 
@@ -59,15 +59,19 @@ Source: `benchmarks/results/full_8x5090_pareto/` & `full_8x5090_pareto_part2/`
 
 ### Suite 2 — 4K Long Context Prefill + Decode (`in=4096, out=256, c=32, T=0.0`, `failed=0`)
 
-Source: `benchmarks/results/full_8x5090_longctx4k/`
+Source: `benchmarks/results/full_8x5090_longctx4k/`, `full_8x5090_longctx4k_b4096_a2a/`, `full_8x5090_longctx4k_b8192/` & `full_8x5090_longctx4k_b8192_a2a/`
 
 | Target | Out tok/s | Total tok/s | Mean TTFT (ms) | Mean TPOT (ms) | P99 ITL (ms) | Notes |
 |---|---:|---:|---:|---:|---:|---|
 | `vllm-dp4-marlin` | 525.14 | 8,927.40 | 4,059.77 | 44.80 | 344.68 | W4A16 dequant bottleneck in 4K prefill |
-| `vllm-dp4-deepgemm` | **605.39** | **10,291.59** | **3,229.86** | 39.92 | **274.60** | Fast FP8×FP4 prefill, slower masked decode |
-| **`dsv4-vllm-sm120fp4`** | **599.07** | **10,184.22** | 5,202.04 | **32.99** | 1,020.17 | **+14.1% vs Marlin**, matches DeepGEMM prefill, **-17.4% TPOT vs DeepGEMM / -26.4% vs Marlin** |
+| `vllm-dp4-deepgemm` | 605.39 | 10,291.59 | **3,229.86** | 39.92 | **274.60** | Fast FP8×FP4 prefill, slower masked decode |
+| `dsv4-vllm-sm120fp4` (`AG+RS`, pre-A2A) | 599.07 | 10,184.22 | 5,202.04 | 32.99 | 1,020.17 | Baseline before Prefill FP8 All-to-All & vectorized staging |
+| **`dsv4-vllm-sm120fp4` (`+ FP8-A2A + VecStaging`)** | **637.09** | **10,830.46** | 4,647.93 | **31.95** | 979.78 | **+5.2% out / -20.0% TPOT vs DeepGEMM; +21.3% out / -28.7% TPOT vs Marlin** (`6,820` KV blocks) |
 
-> **Why `dsv4-vllm-sm120fp4` gets the best of both worlds**: Hybrid routing dispatches Decode (`M ≤ 1024`) to our native SM120 W4A8 V2 Tensor Core kernel (`m16n8k32.e4m3×e4m3`, zero FP4->BF16 global traffic) and Prefill (`M > 1024`) to buffer-aliased DeepGEMM contiguous FP8×FP4 (`96 MB` shared scratch across all 43 layers).
+> **Why `dsv4-vllm-sm120fp4` beats BOTH Marlin and DeepGEMM in 4K Long Context**:
+> 1. **Hybrid MoE + Hybrid EP8 Comm**: Decode (`M ≤ 1024`) uses SM120 W4A8 V2 + Single-Shot FP8 `AllGather`; Large Prefill (`M > 1536`) switches to buffer-aliased DeepGEMM FP8×FP4 + **Deduplicated Pure-NCCL `FP8 All-to-All`** (sending each token only to ranks owning its top-k experts, cutting cross-NUMA dispatch+combine bytes by `-33.6%` under uniform top-8 and up to `-50%` under grouped routing).
+> 2. **8×5090 NCCL Microbenchmark (`benchmarks/bench_prefill_a2a.py`)**: Exact crossover at `M=2048` (`M=1024`: `0.92×`, `M=2048`: `1.04×`, `M=4096`: `1.08×` uniform / `1.47×` grouped, `M=8192`: `1.10×` uniform / `1.62×` grouped, saving `19.4–82.6 ms` per 43-layer step). End-to-end ablation at identical `budget=8192` (`300` blocks) also confirmed `+4.4%` serving gain (`348.2 → 363.7 tok/s`, TTFT `-5.0%`).
+> 3. **32 GiB VRAM Budget Lesson (`budget=4096` vs `8192`)**: Raising `--prefill-token-budget` from `4096` to `8192` on 32 GiB RTX 5090 added ~2.7 GiB of `CacheLayout` window pages + 8K peak activation headroom, squeezing KV cache from `6,820` down to `300` blocks (forcing `c=32` into 8 serialized waves of 4 reqs/replica, `363.7 tok/s`); keeping `budget=4096` fits a 4K prompt in 1 chunk while retaining `6,820` blocks (`436K` tokens/replica) for full concurrency (`637.09 tok/s`).
 
 ---
 
@@ -142,4 +146,7 @@ Source: `benchmarks/results/full_8x5090_temp06/` & `full_8x5090_temp06_v2/`
    - Fix: zero-copy `h_src[:active]` slicing + scalar FlashInfer `top_k/top_p` (zero H2D on uniform sampling params) + `pin_memory=True, non_blocking=True` fallback. Result: `temp06 c=1` jumped **`59.29 → 92.10 tok/s` (+55.3%)**, `c=16` jumped **`711.07 → 993.78 tok/s` (+39.8%)**, and ShareGPT QPS 4/8/16 jumped **+22%–26%** with **-43% to -74% TPOT** vs vLLM!
 5. **DP2 Control-Plane Isolation (`bce5bec`, `a6fc27f`, `a5d575d`) & Exact Concave KV Binary Search + 1-Sync Vectorized Rejection Sampling**:
    - Isolated DP2 rank-0/rank-4 control messages onto a dedicated 8-rank Gloo group (`coord_gloo`) and made `can_overlap` `all_reduce` unconditional across idle/busy DP replicas (fixing `con=1` DP2 deadlock).
-   - Replaced concave linear slope interpolation in `memory_profiler.py` with exact binary search on `CacheLayout(mid)` (`145 → 276` KV blocks for DSpark, `+90.3%`) and collapsed `60–80` serial `.item()`/`.tolist()` syncs in `dspark_proposer.py` into a single vectorized GPU rejection-sampling pass (`qps=16` TTFT `1,184 → 478.6 ms`, `+31.8%` throughput).
+   - Replaced concave linear slope interpolation in `memory_profiler.py` with exact binary search on `CacheLayout(mid)` (`145 → 276` KV blocks for DSpark, `+90.3%`, and `1,695 → 6,820` KV blocks for non-DSpark) and collapsed `60–80` serial `.item()`/`.tolist()` syncs in `dspark_proposer.py` into a single vectorized GPU rejection-sampling pass (`qps=16` TTFT `1,184 → 478.6 ms`, `+31.8%` throughput).
+6. **Hybrid Prefill `FP8 All-to-All` + Pinned Eager Staging (`benchmarks/bench_prefill_a2a.py`)**:
+   - Added deduplicated pure-NCCL `FP8 + Routing` `all_to_all_single` dispatch + BF16 `all_to_all_single` combine for large Prefill (`M > 1536`, outside CUDA Graph capture), verified to 1–2 BF16 ULPs across all 8 GPUs.
+   - Eliminated all remaining pageable H2D copies in `InputBuffers.prepare_step()` and `model_runner.py` `sample_rows`, reduced `windows.prepare()` from $O(\text{num\_tokens})$ to $O(\text{num\_reqs})$ via precomputed `owner_spans`, and sized DeepGEMM Prefill compute scratch to actual local `total_padded` (~6× lower VRAM). Combined result: Suite 2 4K Long Context jumped **`599.07 → 637.09 tok/s` (+6.3%)**, overtaking `vllm-dp4-deepgemm` (`605.39 tok/s`) by **+5.2% throughput and -20.0% TPOT**.

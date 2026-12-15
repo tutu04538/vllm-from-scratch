@@ -69,7 +69,14 @@ def wait_healthy(port: int, proc: subprocess.Popen, log_path: Path, timeout_s: i
     raise TimeoutError(f"Server on port {port} did not become healthy within {timeout_s}s")
 
 
-def server_command(target: str, port: int, master_port: int) -> list[str]:
+def server_command(
+    target: str,
+    port: int,
+    master_port: int,
+    *,
+    dsv4_prefill_a2a: bool = False,
+    vllm_compile: bool = False,
+) -> list[str]:
     if target in (
         "vllm-dp4-marlin",
         "vllm-dp4-deepgemm",
@@ -93,7 +100,11 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--block-size", "256",
             "--tokenizer-mode", "deepseek_v4",
             "--attention-config", '{"indexer_kv_dtype":"fp8"}',
-            "--compilation-config", '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]}',
+            "--compilation-config", (
+                '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]}'
+                if vllm_compile
+                else '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]}'
+            ),
             "--no-enable-prefix-caching",
             "--disable-custom-all-reduce",
             "--api-server-count", "1",
@@ -122,10 +133,12 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
     ]
     if target == "dsv4-vllm-sm120fp4":
         return base + [
+            "--prefill-token-budget", "4096",
             "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
             "--no-enable-tbo",
+            "--enable-prefill-a2a" if dsv4_prefill_a2a else "--no-enable-prefill-a2a",
         ]
     if target == "dsv4-vllm-sm120fp4-dspark":
         return base + [
@@ -233,6 +246,8 @@ def main() -> None:
     p.add_argument("--master-port", type=int, default=29610)
     p.add_argument("--output-dir", type=Path, default=REPO_ROOT / "benchmarks/results/latest")
     p.add_argument("--skip-gpu-check", action="store_true")
+    p.add_argument("--dsv4-prefill-a2a", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--vllm-compile", action="store_true")
     args = p.parse_args()
 
     if not args.skip_gpu_check:
@@ -250,7 +265,7 @@ def main() -> None:
         port = args.port + t_idx
         mport = args.master_port + t_idx
         log_path = args.output_dir / f"{target}.server.log"
-        cmd = server_command(target, port, mport)
+        cmd = server_command(target, port, mport, dsv4_prefill_a2a=args.dsv4_prefill_a2a, vllm_compile=args.vllm_compile)
         env = os.environ.copy()
         env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
         print(f"\n=== Launching {target} on port {port} ===", flush=True)

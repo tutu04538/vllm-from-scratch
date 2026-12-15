@@ -136,6 +136,8 @@ class DeepseekV4MoE(nn.Module):
         )
         self.experts = FusedMoE(moe_cfg, device)
         self.enable_fp8_comm = pc.enable_fp8_comm
+        self.enable_prefill_a2a = pc.enable_prefill_a2a
+        self.prefill_a2a_min_rows = pc.prefill_a2a_min_rows
 
         # In SP mode each TP rank runs replicated shared experts on its token shard;
         # without SP, shared experts are TP-sharded and reduced across TP.
@@ -198,6 +200,8 @@ class DeepseekV4MoE(nn.Module):
             group_ep_all_gather=group_ep_all_gather,
             fp8_input=fp8_input,
             enable_fp8_comm=self.enable_fp8_comm,
+            enable_prefill_a2a=self.enable_prefill_a2a,
+            prefill_a2a_min_rows=self.prefill_a2a_min_rows,
         )
         if shared_expert_stream is None:
             shared = self.shared_experts(x, fp8_input=fp8_input)

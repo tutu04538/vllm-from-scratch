@@ -88,6 +88,9 @@ class GPUModelRunner:
         self._stoch_idx_pin = torch.empty(
             self.max_tokens, dtype=torch.long, pin_memory=True
         )
+        self._sample_rows_pin = torch.empty(
+            self.max_tokens, dtype=torch.long, pin_memory=True
+        )
         self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
 
     def _build_attention_metadata(
@@ -173,7 +176,9 @@ class GPUModelRunner:
         if sample_rows is None:
             self.sampled[:n].copy_(self.model.greedy(hidden))
         elif sample_rows:
-            index = torch.as_tensor(sample_rows, device=self.device, dtype=torch.long)
+            k_sr = len(sample_rows)
+            self._sample_rows_pin[:k_sr].copy_(torch.tensor(sample_rows, dtype=torch.long))
+            index = self._sample_rows_pin[:k_sr].to(self.device, non_blocking=True)
             self.sampled.index_copy_(
                 0, index, self.model.greedy(hidden.index_select(0, index))
             )
@@ -208,7 +213,9 @@ class GPUModelRunner:
         ):
             raise ValueError("invalid active row count or runner capacity")
 
-        spans = self.block_tables.windows.prepare(batch.owners, batch.positions)
+        spans = self.block_tables.windows.prepare(
+            batch.owners, batch.positions, precomputed_spans=batch.owner_spans
+        )
         chosen = self.cudagraph.match_bucket(
             batch.global_rows, decode=batch.decode, allow_graph=allow_graph
         )

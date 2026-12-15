@@ -75,8 +75,9 @@ def determine_available_kv_blocks(
     # Reserve activation headroom (~0.6 GiB inside budget, matching vLLM peak activation
     # profiling) while guaranteeing at least 2.4 GiB total headroom below physical VRAM
     # for CUDA graph capture + NCCL/allocator slack.
+    act_headroom_gib = 0.6 + 0.25 * max(0.0, (prefill_token_budget - 2048) / 1024.0)
     unreserved_vram = max(0, total - budget)
-    capture_headroom = max(int(0.6 * GIB), int(2.4 * GIB) - unreserved_vram)
+    capture_headroom = max(int(act_headroom_gib * GIB), int((1.8 + act_headroom_gib) * GIB) - unreserved_vram)
     used_now = cur["device_used"] - baseline_other + capture_headroom
     available_for_kv = max(0, budget - used_now)
 

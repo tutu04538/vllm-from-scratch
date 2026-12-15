@@ -22,6 +22,8 @@ class ParallelConfig:
     enable_tbo: bool = False
     tbo_decode_token_threshold: int = 32
     enable_fp8_comm: bool = False
+    enable_prefill_a2a: bool = False
+    prefill_a2a_min_rows: int = 1536
 
     def __post_init__(self) -> None:
         if self.tensor_parallel_size < 1 or self.data_parallel_size < 1:

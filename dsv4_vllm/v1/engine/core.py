@@ -460,6 +460,10 @@ class EngineCore:
                     time_draft=self.time_draft,
                 )
             else:
+                owner_spans = {
+                    owners[off]: (start, start + count)
+                    for off, count, start in spans.values() if count > 0
+                }
                 batch = InputBatch(
                     ids=ids,
                     positions=positions,
@@ -467,6 +471,7 @@ class EngineCore:
                     global_rows=global_rows,
                     decode=decode_mode,
                     sample_rows=sample_rows if not decode_mode else None,
+                    owner_spans=owner_spans,
                 )
                 sampled_gpu, stats = self.runner.execute_step(
                     batch, allow_graph=allow_graph, sampling_metadata=None
@@ -500,6 +505,10 @@ class EngineCore:
 
         # ---- Branch B: Standard / AsyncScheduler execution ----
         sampling_meta = self._build_sampling_metadata(ends)
+        owner_spans = {
+            owners[off]: (start, start + count)
+            for off, count, start in spans.values() if count > 0
+        }
         batch = InputBatch(
             ids=ids,
             positions=positions,
@@ -508,6 +517,7 @@ class EngineCore:
             decode=decode_mode,
             sample_rows=sample_rows if not decode_mode else None,
             previous_rows=previous_rows,
+            owner_spans=owner_spans,
         )
         sampled_gpu, stats = self.runner.execute_step(
             batch, allow_graph=allow_graph, sampling_metadata=sampling_meta

@@ -140,17 +140,24 @@ class DeepSeekV4WindowTables:
             self.release_owner(owner)
 
     def prepare(
-        self, owners: list[int], positions: list[int]
+        self,
+        owners: list[int],
+        positions: list[int],
+        *,
+        precomputed_spans: dict[int, tuple[int, int]] | None = None,
     ) -> dict[int, tuple[int, int]]:
-        spans: dict[int, tuple[int, int]] = {}
-        for owner, pos in zip(owners, positions):
-            span = spans.get(owner)
-            if span is None:
-                spans[owner] = (pos, pos + 1)
-            else:
-                if span[1] != pos:
-                    raise ValueError("expected consecutive positions per request")
-                spans[owner] = (span[0], pos + 1)
+        if precomputed_spans is not None:
+            spans = precomputed_spans
+        else:
+            spans = {}
+            for owner, pos in zip(owners, positions):
+                span = spans.get(owner)
+                if span is None:
+                    spans[owner] = (pos, pos + 1)
+                else:
+                    if span[1] != pos:
+                        raise ValueError("expected consecutive positions per request")
+                    spans[owner] = (span[0], pos + 1)
         actions = [pool.plan(spans) for pool in self.pools]
         for pool, planned in zip(self.pools, actions):
             pool.apply(planned)
