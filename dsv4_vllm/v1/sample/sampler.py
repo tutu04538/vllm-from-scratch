@@ -115,29 +115,55 @@ def sample_from_logits(
             sampled.index_copy_(0, idx, logits.index_select(0, idx).argmax(dim=-1))
 
         if fast_fi_idx:
-            idx = torch.tensor(fast_fi_idx, dtype=torch.long, device=device)
-            sub_logits = logits.index_select(0, idx).float()
-            temps = torch.tensor(
-                [params_list[i].temperature for i in fast_fi_idx],
-                dtype=torch.float32,
-                device=device,
-            ).unsqueeze(-1)
-            probs = torch.softmax(sub_logits / temps, dim=-1)
             vocab = logits.size(-1)
-            top_k = torch.tensor(
-                [params_list[i].top_k if params_list[i].top_k > 0 else vocab for i in fast_fi_idx],
-                dtype=torch.int32,
-                device=device,
+            all_fast = len(fast_fi_idx) == batch
+            p0 = params_list[fast_fi_idx[0]]
+            same_hp = all(
+                params_list[i].temperature == p0.temperature
+                and params_list[i].top_k == p0.top_k
+                and params_list[i].top_p == p0.top_p
+                for i in fast_fi_idx
             )
-            top_p = torch.tensor(
-                [params_list[i].top_p for i in fast_fi_idx],
-                dtype=torch.float32,
-                device=device,
-            )
-            tok = _fi_sampling.top_k_top_p_sampling_from_probs(
-                probs, top_k=top_k, top_p=top_p, deterministic=False
-            ).to(torch.long)
-            sampled.index_copy_(0, idx, tok)
+            if all_fast and same_hp:
+                # 100% zero H2D copy path: keeps AsyncScheduler CPU-GPU pipeline completely non-blocking!
+                probs = torch.softmax(logits.float() / float(p0.temperature), dim=-1)
+                k0 = p0.top_k if p0.top_k > 0 else vocab
+                tok = _fi_sampling.top_k_top_p_sampling_from_probs(
+                    probs, top_k=k0, top_p=float(p0.top_p), deterministic=False
+                ).to(torch.long)
+                sampled.copy_(tok)
+            else:
+                idx = torch.tensor(fast_fi_idx, dtype=torch.long, pin_memory=True).to(
+                    device, non_blocking=True
+                )
+                sub_logits = logits.index_select(0, idx).float()
+                if same_hp:
+                    probs = torch.softmax(sub_logits / float(p0.temperature), dim=-1)
+                    k0 = p0.top_k if p0.top_k > 0 else vocab
+                    tok = _fi_sampling.top_k_top_p_sampling_from_probs(
+                        probs, top_k=k0, top_p=float(p0.top_p), deterministic=False
+                    ).to(torch.long)
+                else:
+                    temps = torch.tensor(
+                        [params_list[i].temperature for i in fast_fi_idx],
+                        dtype=torch.float32,
+                        pin_memory=True,
+                    ).to(device, non_blocking=True).unsqueeze(-1)
+                    probs = torch.softmax(sub_logits / temps, dim=-1)
+                    top_k = torch.tensor(
+                        [params_list[i].top_k if params_list[i].top_k > 0 else vocab for i in fast_fi_idx],
+                        dtype=torch.int32,
+                        pin_memory=True,
+                    ).to(device, non_blocking=True)
+                    top_p = torch.tensor(
+                        [params_list[i].top_p for i in fast_fi_idx],
+                        dtype=torch.float32,
+                        pin_memory=True,
+                    ).to(device, non_blocking=True)
+                    tok = _fi_sampling.top_k_top_p_sampling_from_probs(
+                        probs, top_k=top_k, top_p=top_p, deterministic=False
+                    ).to(torch.long)
+                sampled.index_copy_(0, idx, tok)
 
         for i in general_idx:
             p = params_list[i]

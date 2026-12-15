@@ -85,6 +85,9 @@ class GPUModelRunner:
             dtype=torch.bfloat16,
         )
         self._last_hidden: torch.Tensor | None = None
+        self._stoch_idx_pin = torch.empty(
+            self.max_tokens, dtype=torch.long, pin_memory=True
+        )
         self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
 
     def _build_attention_metadata(
@@ -240,13 +243,21 @@ class GPUModelRunner:
 
         if sampling_metadata is not None and sampling_metadata.has_stochastic:
             rows_idx = sorted(sampling_metadata.stochastic_rows)
-            index = torch.as_tensor(rows_idx, device=self.device, dtype=torch.long)
             h_src = self._last_hidden if self._last_hidden is not None else self.hidden
-            logits = self.model.compute_logits(h_src.index_select(0, index))
             params_list = [sampling_metadata.stochastic_rows[r][0] for r in rows_idx]
             gens = [sampling_metadata.stochastic_rows[r][1] for r in rows_idx]
-            tok = self.sampler(logits, params_list, gens, tp_group=get_tp_group())
-            self.sampled.index_copy_(0, index, tok)
+            # Fast path (zero H2D copy -> preserves 100% AsyncScheduler CUDA Graph overlap!):
+            if len(rows_idx) == active and rows_idx[0] == 0 and rows_idx[-1] == active - 1:
+                logits = self.model.compute_logits(h_src[:active])
+                tok = self.sampler(logits, params_list, gens, tp_group=get_tp_group())
+                self.sampled[:active].copy_(tok)
+            else:
+                pin_idx = self._stoch_idx_pin[: len(rows_idx)]
+                pin_idx.copy_(torch.tensor(rows_idx, dtype=torch.long))
+                index = pin_idx.to(self.device, non_blocking=True)
+                logits = self.model.compute_logits(h_src.index_select(0, index))
+                tok = self.sampler(logits, params_list, gens, tp_group=get_tp_group())
+                self.sampled.index_copy_(0, index, tok)
 
         if not self.defer_retirement:
             self.block_tables.windows.retire(spans)
