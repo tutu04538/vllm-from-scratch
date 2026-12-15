@@ -63,8 +63,13 @@ def wait_healthy(port: int, proc: subprocess.Popen, log_path: Path, timeout_s: i
 
 
 def server_command(target: str, port: int, master_port: int) -> list[str]:
-    if target in ("vllm-dp4-marlin", "vllm-dp4-deepgemm"):
-        # Exact tuned vLLM 0.28.0 baseline (TP4 x DP2 x EP8, identical 19 CUDA Graph buckets for fair Marlin vs DeepGEMM comparison)
+    if target in (
+        "vllm-dp4-marlin",
+        "vllm-dp4-deepgemm",
+        "vllm-dp4-marlin-dspark",
+        "vllm-dp4-deepgemm-dspark",
+    ):
+        # Exact tuned vLLM 0.28.0 baseline (TP4 x DP2 x EP8, identical 19 CUDA Graph buckets)
         vllm_cmd = [
             sys.executable, "-m", "vllm.entrypoints.openai.api_server",
             "--model", str(MODEL_DIR),
@@ -86,10 +91,15 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--disable-custom-all-reduce",
             "--api-server-count", "1",
         ]
-        if target == "vllm-dp4-marlin":
+        if "marlin" in target:
             vllm_cmd += ["--moe-backend", "marlin"]
         else:
             vllm_cmd += ["--moe-backend", "deepgemm"]
+        if target.endswith("-dspark"):
+            vllm_cmd += [
+                "--speculative-config",
+                '{"method": "dspark", "num_speculative_tokens": 3}',
+            ]
         return vllm_cmd
     base = [
         sys.executable, "-m", "dsv4_vllm.entrypoints.openai.launcher",
