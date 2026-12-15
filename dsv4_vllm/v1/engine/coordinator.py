@@ -218,6 +218,8 @@ def main(args: argparse.Namespace) -> None:
     bridge: ZmqEndpoint | None = None
     engine: EngineCore | None = None
     control_group = None
+    coord_gloo = None
+    peer_gloo = None
     try:
         vllm_cfg = build_vllm_config(args)
         if single:
@@ -242,12 +244,13 @@ def main(args: argparse.Namespace) -> None:
             dp_size = get_dp_group().world_size
             replica = get_dp_group().rank_in_group
             tp_shard = get_tp_group().rank_in_group
+            # Dedicated Gloo groups for coordinator control-plane & rank 0<->4 P2P events
+            # (strictly isolated from NCCL WORLD data-plane so P2P never collides with all_reduce!).
+            coord_gloo = dist.new_group(backend="gloo")
+            if dp_size > 1:
+                peer_gloo = dist.new_group(ranks=[0, 4], backend="gloo")
             # Use Gloo for pure decode (zero GPU sync overhead), NCCL when DSpark is enabled.
-            control_group = (
-                dist.group.WORLD
-                if args.dspark
-                else dist.new_group(backend="gloo")
-            )
+            control_group = dist.group.WORLD if args.dspark else coord_gloo
 
         worker = GPUWorker(vllm_cfg, local, distributed=not single)
         worker.initial_memory = initial_mem
@@ -335,8 +338,8 @@ def main(args: argparse.Namespace) -> None:
         while True:
             local_has_work = engine.has_work()
             if dp_size > 1:
-                work_t = torch.tensor([int(local_has_work)], dtype=torch.int64, device=device)
-                dist.all_reduce(work_t, op=dist.ReduceOp.MAX)
+                work_t = torch.tensor([int(local_has_work)], dtype=torch.int64)
+                dist.all_reduce(work_t, op=dist.ReduceOp.MAX, group=coord_gloo)
                 any_work = bool(work_t.item())
             else:
                 any_work = local_has_work
@@ -368,7 +371,7 @@ def main(args: argparse.Namespace) -> None:
 
             if dp_size > 1 or (not single):
                 box = [cmds]
-                dist.broadcast_object_list(box, src=0)
+                dist.broadcast_object_list(box, src=0, group=coord_gloo)
                 cmds = box[0]
 
             for cmd in cmds:
@@ -387,8 +390,8 @@ def main(args: argparse.Namespace) -> None:
 
             local_has_work = engine.has_work()
             if dp_size > 1:
-                work_t = torch.tensor([int(local_has_work)], dtype=torch.int64, device=device)
-                dist.all_reduce(work_t, op=dist.ReduceOp.MAX)
+                work_t = torch.tensor([int(local_has_work)], dtype=torch.int64)
+                dist.all_reduce(work_t, op=dist.ReduceOp.MAX, group=coord_gloo)
                 any_work = bool(work_t.item())
             else:
                 any_work = local_has_work
@@ -411,11 +414,11 @@ def main(args: argparse.Namespace) -> None:
                     bridge.publish_events(events)
             else:
                 if world_rank == peer_rank:
-                    dist.send_object_list([events], dst=0)
+                    dist.send_object_list([events], dst=0, group=peer_gloo)
                 elif world_rank == 0:
                     assert bridge is not None
                     peer = [None]
-                    dist.recv_object_list(peer, src=peer_rank)
+                    dist.recv_object_list(peer, src=peer_rank, group=peer_gloo)
                     merged = events + (peer[0] or [])
                     for req_id, _toks, reason in merged:
                         if reason is not None:
@@ -431,7 +434,11 @@ def main(args: argparse.Namespace) -> None:
             bridge.close()
         if engine is not None:
             engine.close()
-        if control_group is not None and control_group is not dist.group.WORLD:
+        if peer_gloo is not None:
+            dist.destroy_process_group(peer_gloo)
+        if coord_gloo is not None:
+            dist.destroy_process_group(coord_gloo)
+        if control_group is not None and control_group not in (dist.group.WORLD, coord_gloo):
             dist.destroy_process_group(control_group)
         destroy_model_parallel()
         if dist.is_initialized():
