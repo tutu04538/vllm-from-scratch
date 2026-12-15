@@ -2,7 +2,6 @@
 
 Usage (only when all 8 GPUs are idle):
     python3 benchmarks/run_vllm_compare.py --suite all \
-      --targets vllm-dp4-marlin dsv4-vllm-opt dsv4-vllm-sm120fp4 dsv4-vllm-sm120fp4-dspark \
       --output-dir benchmarks/results/full_8x5090
 """
 
@@ -21,6 +20,14 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
+ALL_TARGETS: tuple[str, ...] = (
+    "vllm-dp4-marlin",
+    "vllm-dp4-deepgemm",
+    "dsv4-vllm-sm120fp4",
+    "vllm-dp4-marlin-dspark",
+    "vllm-dp4-deepgemm-dspark",
+    "dsv4-vllm-sm120fp4-dspark",
+)
 SHAREGPT_PATH = Path("/data/syh/infra/stage1/tp8-vllm-speed-sweep/sharegpt.json")
 
 
@@ -113,33 +120,6 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
         "--ep-reduce-dtype", "bf16",
         "--tp-reduce-dtype", "bf16",
     ]
-    if target == "dsv4-vllm-base":
-        return base + [
-            "--moe-backend", "marlin",
-            "--no-marlin-5090-tuned",
-            "--no-fuse-mhc-fp8",
-            "--no-enable-fp8-comm",
-            "--no-enable-tbo",
-        ]
-    if target == "dsv4-vllm-opt":
-        return base + [
-            "--moe-backend", "marlin",
-            "--marlin-5090-tuned",
-            "--fuse-mhc-fp8",
-            "--enable-fp8-comm",
-            "--no-enable-tbo",
-        ]
-    if target == "dsv4-vllm-dspark":
-        return base + [
-            "--moe-backend", "marlin",
-            "--marlin-5090-tuned",
-            "--fuse-mhc-fp8",
-            "--enable-fp8-comm",
-            "--no-enable-tbo",
-            "--dspark",
-            "--adaptive-k",
-            "--dspark-max-batch", "16",
-        ]
     if target == "dsv4-vllm-sm120fp4":
         return base + [
             "--moe-backend", "sm120_fp4",
@@ -241,7 +221,8 @@ def main() -> None:
     p.add_argument(
         "--targets",
         nargs="+",
-        default=["vllm-dp4-marlin", "dsv4-vllm-opt", "dsv4-vllm-sm120fp4", "dsv4-vllm-sm120fp4-dspark"],
+        choices=ALL_TARGETS,
+        default=list(ALL_TARGETS),
     )
     p.add_argument(
         "--suite",
