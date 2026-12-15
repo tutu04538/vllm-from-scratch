@@ -249,7 +249,11 @@ def main(args: argparse.Namespace) -> None:
 
         worker = GPUWorker(vllm_cfg, local, distributed=not single)
         worker.initial_memory = initial_mem
+        if world_rank == 0:
+            print(f"[dsv4_vllm] loading weights (moe={args.moe_backend}, tbo={args.enable_tbo}, fp8_comm={args.enable_fp8_comm}, dspark={args.dspark})...", flush=True)
         worker.load_model()
+        if world_rank == 0:
+            print("[dsv4_vllm] weights loaded", flush=True)
 
         proposer: DSparkProposer | None = None
         if args.dspark:
@@ -268,11 +272,17 @@ def main(args: argparse.Namespace) -> None:
             blk_t = torch.tensor([num_blocks], dtype=torch.int64, device=device)
             dist.all_reduce(blk_t, op=dist.ReduceOp.MIN)
             num_blocks = int(blk_t.item())
+        if world_rank == 0:
+            print(f"[dsv4_vllm] KV cache blocks={num_blocks}", flush=True)
         worker.initialize_cache(num_blocks)
         if proposer is not None:
             worker.model_runner.defer_retirement = True
             worker.model_runner.draft_hook = proposer.draft.make_target_hook()
+        if world_rank == 0:
+            print("[dsv4_vllm] capturing CUDA graphs...", flush=True)
         worker.capture_model()
+        if world_rank == 0:
+            print("[dsv4_vllm] CUDA graphs ready!", flush=True)
         if proposer is not None and vllm_cfg.compilation_config.use_cudagraph:
             proposer.draft.capture_graphs(
                 pool=worker.model_runner.cudagraph.pool,

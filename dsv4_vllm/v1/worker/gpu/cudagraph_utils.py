@@ -65,6 +65,8 @@ class CUDAGraphManager:
             with torch.cuda.graph(graph, pool=self.pool):
                 execute_fn(n, True)
             self.graphs[n] = graph
+            if (not torch.distributed.is_initialized()) or torch.distributed.get_rank() == 0:
+                print(f"  [cudagraph] captured bucket n={n}", flush=True)
             torch.cuda.synchronize(self.device)
             self.capture_memory[n] = {
                 "allocated": torch.cuda.memory_allocated(self.device),
