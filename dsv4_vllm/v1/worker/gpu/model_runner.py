@@ -1,0 +1,220 @@
+"""MRV2 GPUModelRunner mirroring `vllm/v1/worker/gpu/model_runner.py`.
+
+Features:
+- Persistent `RequestState` decoupled from per-step `InputBatch`
+- Staged `BlockTables` + DeepSeek-V4 physical window pools (with deferred retirement for DSpark)
+- Decode CUDA Graph buckets (`CUDAGraphManager`) with zero-overhead greedy inside graph
+- Non-zero temperature sampling (`SamplingMetadata` + FlashInfer `Sampler`) post-graph using static `hidden`
+- Zero-barrier MRV2 async lookahead (`previous_rows` GPU-to-GPU token copy)
+"""
+
+from __future__ import annotations
+
+import torch
+
+from ....config.vllm import VllmConfig
+from ....distributed.parallel_state import get_tp_group
+from ....model_executor.models.deepseek_v4 import (
+    AttentionMetadata,
+    C4AuxStreams,
+    DeepseekV4ForCausalLM,
+)
+from ...sample import Sampler, SamplingMetadata
+from .block_table import BlockTables
+from .cudagraph_utils import CUDAGraphManager
+from .input_batch import InputBatch, InputBuffers
+from .states import RequestState
+
+
+class GPUModelRunner:
+    """MRV2 GPU execution runner for DeepSeek-V4."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        model: DeepseekV4ForCausalLM,
+        device: torch.device,
+    ) -> None:
+        assert model.layout is not None, "Call model.allocate_kv_caches() before GPUModelRunner"
+        self.vllm_config = vllm_config
+        self.model = model
+        self.device = device
+        self.comp_cfg = vllm_config.compilation_config
+        self.spec_cfg = vllm_config.speculative_config
+
+        layout = model.layout
+        self.max_requests = layout.max_requests
+        self.max_tokens = layout.max_batch_tokens
+        self.defer_retirement = False
+        self.draft_hook = None
+
+        self.shared_expert_stream = (
+            torch.cuda.Stream(device) if self.comp_cfg.parallel_shared_experts else None
+        )
+        self.c4_streams = C4AuxStreams(device) if self.comp_cfg.c4_aux_streams else None
+
+        self.block_tables = BlockTables(layout, device)
+        self.buffers = InputBuffers(self.max_tokens, device)
+        self.request_state = RequestState(
+            self.max_requests, device, is_tp_leader=get_tp_group().is_first_rank
+        )
+        self.sampler = Sampler()
+
+        dspark_k = (
+            self.spec_cfg.num_speculative_tokens if self.spec_cfg.method == "dspark" else 0
+        )
+        dspark_mb = (
+            self.spec_cfg.max_batch_per_replica if self.spec_cfg.method == "dspark" else 0
+        )
+        self.cudagraph = CUDAGraphManager(
+            self.comp_cfg.cudagraph_capture_sizes,
+            self.max_requests,
+            self.max_tokens,
+            device,
+            dspark_candidates=dspark_k,
+            dspark_max_batch=dspark_mb,
+        )
+
+        # Static buffers preserved across CUDA Graph replays
+        self.hidden = torch.empty(
+            (self.cudagraph.max_captured_size, vllm_config.model_config.hidden_size),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        self._last_hidden: torch.Tensor | None = None
+        self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
+
+    def _build_attention_metadata(
+        self, n: int, long_index: bool, *, decode: bool
+    ) -> AttentionMetadata:
+        b = self.buffers
+        c = self.comp_cfg
+        owners = b.owners[:n]
+        return AttentionMetadata(
+            positions=b.positions[:n],
+            logical_block_tables=self.block_tables.logical_gpu.index_select(0, owners),
+            cache_tables=self.block_tables.windows.rows(owners),
+            valid_mask=~b.is_padding[:n],
+            max_len=self.model.max_len,
+            long_index=long_index and self.model.max_len >= 2052,
+            compress_scratch=b.compress_scratch[:n],
+            c4_streams=self.c4_streams if n <= c.c4_aux_max_rows else None,
+            shared_expert_stream=(
+                self.shared_expert_stream if decode and n <= c.shared_max_rows else None
+            ),
+            fuse_c4_page_indices=decode and c.fuse_c4_page_indices and n <= c.c4_max_rows,
+            group_ep_all_gather=decode and c.group_ep_all_gather and n <= c.ep_gather_max_rows,
+        )
+
+    def _execute_graph_body(
+        self,
+        n: int,
+        long_index: bool,
+        sample_rows: list[int] | None = None,
+        *,
+        decode: bool = True,
+    ) -> None:
+        meta = self._build_attention_metadata(n, long_index, decode=decode)
+        hidden = self.model.forward(
+            self.buffers.input_ids[:n], meta, draft_hook=self.draft_hook
+        )
+        if decode and n <= self.hidden.size(0):
+            self.hidden[:n].copy_(hidden)
+            self._last_hidden = None
+        else:
+            self._last_hidden = hidden
+
+        if sample_rows is None:
+            self.sampled[:n].copy_(self.model.greedy(hidden))
+        elif sample_rows:
+            index = torch.as_tensor(sample_rows, device=self.device, dtype=torch.long)
+            self.sampled.index_copy_(
+                0, index, self.model.greedy(hidden.index_select(0, index))
+            )
+
+    @torch.inference_mode()
+    def capture_model(self, sizes: tuple[int, ...] | None = None) -> None:
+        if not self.comp_cfg.use_cudagraph:
+            return
+        self.buffers.input_ids.zero_()
+        self.buffers.positions.zero_()
+        self.buffers.owners.zero_()
+        self.buffers.is_padding.fill_(True)
+        self.cudagraph.capture_all(self._execute_graph_body, sizes=sizes)
+
+    def last_hidden(self, active: int) -> torch.Tensor:
+        if self._last_hidden is not None:
+            return self._last_hidden[:active]
+        return self.hidden[:active]
+
+    @torch.inference_mode()
+    def execute_step(
+        self,
+        batch: InputBatch,
+        *,
+        allow_graph: bool = True,
+        sampling_metadata: SamplingMetadata | None = None,
+    ) -> tuple[torch.Tensor, dict]:
+        active = len(batch.ids)
+        if (
+            not (active == len(batch.positions) == len(batch.owners) <= batch.global_rows <= self.max_tokens)
+            or batch.global_rows < 1
+        ):
+            raise ValueError("invalid active row count or runner capacity")
+
+        spans = self.block_tables.windows.prepare(batch.owners, batch.positions)
+        chosen = self.cudagraph.match_bucket(
+            batch.global_rows, decode=batch.decode, allow_graph=allow_graph
+        )
+        n = chosen if chosen is not None else batch.global_rows
+        self.buffers.prepare_step(
+            batch.ids,
+            batch.positions,
+            batch.owners,
+            n,
+            self.sampled,
+            previous_rows=batch.previous_rows,
+        )
+
+        if chosen is None:
+            reason = (
+                "prefill_or_mixed"
+                if not batch.decode
+                else ("disabled" if not allow_graph else "uncaptured")
+            )
+            self.cudagraph.eager[reason] += 1
+            self._execute_graph_body(
+                n,
+                max(batch.positions, default=0) >= 2051,
+                batch.sample_rows,
+                decode=batch.decode,
+            )
+        else:
+            self._last_hidden = None
+            self.cudagraph.graphs[chosen].replay()
+            self.cudagraph.replays[chosen] += 1
+            reason = None
+
+        if sampling_metadata is not None and sampling_metadata.has_stochastic:
+            rows_idx = sorted(sampling_metadata.stochastic_rows)
+            index = torch.as_tensor(rows_idx, device=self.device, dtype=torch.long)
+            h_src = self._last_hidden if self._last_hidden is not None else self.hidden
+            logits = self.model.compute_logits(h_src.index_select(0, index))
+            params_list = [sampling_metadata.stochastic_rows[r][0] for r in rows_idx]
+            gens = [sampling_metadata.stochastic_rows[r][1] for r in rows_idx]
+            tok = self.sampler(logits, params_list, gens, tp_group=get_tp_group())
+            self.sampled.index_copy_(0, index, tok)
+
+        if not self.defer_retirement:
+            self.block_tables.windows.retire(spans)
+
+        return self.sampled[:active], {
+            "active": active,
+            "global_rows": batch.global_rows,
+            "bucket": chosen,
+            "padding": n - active,
+            "fallback": reason,
+        }
+
+    def close(self) -> None:
+        self.cudagraph.close()
