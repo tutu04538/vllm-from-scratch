@@ -54,14 +54,29 @@ class FusedMoE(nn.Module):
             padded[:rows].copy_(t)
             return padded.narrow(0, tp.rank_in_group * chunk, chunk).contiguous()
 
-        # Phase 4 + SM120-FP4 synergy: EP8 Quant-Before-Comm (-49.6% PCIe all_gather!)
-        if enable_fp8_comm and has_apply_fp8 and use_sp:
+        # Phase 4 + SM120-FP4 synergy: EP Quant-Before-Comm (-49.6% PCIe all_gather!)
+        # Only engage when total EP rows >= 32 (bandwidth-bound) and pack into ONE coalesced NCCL group!
+        ep_total_rows = rows * ep.world_size
+        if enable_fp8_comm and has_apply_fp8 and use_sp and ep_total_rows >= 32:
             from ....kernels.fp8 import activate as fp8_activate
+            from ....kernels.mhc_fp8_quant import (
+                pack_fp8_comm_triton,
+                unpack_fp8_comm_triton,
+            )
 
             q_loc, sf_loc = fp8_activate(x) if fp8_input is None else fp8_input
-            all_q, all_sf = ep.gather_fp8_tokens(q_loc, sf_loc, rows * ep.world_size)
-            all_weights = ep.all_gather_single(topk_weights.contiguous())
-            all_ids = ep.all_gather_single(topk_ids.contiguous())
+            packed_loc = pack_fp8_comm_triton(q_loc, sf_loc)
+            if group_ep_all_gather:
+                gathered, all_weights, all_ids = ep.coalesced_all_gather(
+                    [packed_loc, topk_weights.contiguous(), topk_ids.contiguous()]
+                )
+            else:
+                gathered = ep.all_gather_single(packed_loc)
+                all_weights = ep.all_gather_single(topk_weights.contiguous())
+                all_ids = ep.all_gather_single(topk_ids.contiguous())
+            all_q, all_sf = unpack_fp8_comm_triton(
+                gathered, ep_total_rows, hidden_size=x.size(1)
+            )
             local_out = self.experts.apply_fp8(
                 all_q, all_sf, all_weights, all_ids, out_dtype=x.dtype
             )

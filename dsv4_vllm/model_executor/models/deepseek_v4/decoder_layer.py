@@ -275,7 +275,8 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         attn_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
         swa_only = self.self_attn.compress_ratio == 0
-        want_attn_fp8 = self.fuse_mhc_fp8 or (self.enable_fp8_comm and swa_only)
+        use_tp_fp8_comm = self.enable_fp8_comm and swa_only and total_rows >= 32
+        want_attn_fp8 = self.fuse_mhc_fp8 or use_tp_fp8_comm
 
         if want_attn_fp8:
             if prev_ffn is None:
@@ -286,7 +287,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     prev_ffn, residual, prev_post, prev_mix
                 )
             if use_sp:
-                if swa_only and self.enable_fp8_comm:
+                if use_tp_fp8_comm:
                     # Pure FP8 Quant-Before-Comm: ZERO BF16 all_gather over PCIe (-49.6% traffic)!
                     attn_fp8 = tp.gather_fp8_tokens(local_fp8[0], local_fp8[1], total_rows)
                     attn_in = None

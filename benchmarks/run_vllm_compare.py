@@ -113,8 +113,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--marlin-5090-tuned",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
-            "--enable-tbo",
-            "--tbo-threshold", "32",
+            "--no-enable-tbo",
         ]
     if target == "dsv4-vllm-dspark":
         return base + [
@@ -122,8 +121,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--marlin-5090-tuned",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
-            "--enable-tbo",
-            "--tbo-threshold", "32",
+            "--no-enable-tbo",
             "--dspark",
             "--adaptive-k",
             "--dspark-max-batch", "16",
@@ -133,16 +131,14 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
-            "--enable-tbo",
-            "--tbo-threshold", "32",
+            "--no-enable-tbo",
         ]
     if target == "dsv4-vllm-sm120fp4-dspark":
         return base + [
             "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
-            "--enable-tbo",
-            "--tbo-threshold", "32",
+            "--no-enable-tbo",
             "--dspark",
             "--adaptive-k",
             "--dspark-max-batch", "16",
