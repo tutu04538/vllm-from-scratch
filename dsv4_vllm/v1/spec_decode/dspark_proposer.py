@@ -22,7 +22,8 @@ from ...config.speculative import SpeculativeConfig
 from ...distributed.parallel_state import get_tp_group
 from ...sampling_params import SamplingParams
 from ..core.sched.output import SchedulerOutput
-from ..sample.rejection_sampler import RejectionSampler, greedy_prefix
+from ..sample.rejection_sampler import RejectionSampler, greedy_prefix, rejection_sample_prefix
+from ..sample.sampler import prepare_probs, sample_from_logits
 from ..worker.gpu.input_batch import InputBatch
 from ..worker.gpu.model_runner import GPUModelRunner
 from .dspark_model import DSparkDraftModel
@@ -150,6 +151,102 @@ class DSparkProposer:
                 dist.all_reduce(limit_t, op=dist.ReduceOp.MIN, group=control_group)
                 shared_limit = int(limit_t.item())
 
+        # Pre-batch all stochastic verifications into ONE lm_head + ONE TP all_gather + ONE TP broadcast!
+        stoch_results: dict[str, list[int]] = {}
+        stoch_items: list[tuple[str, int, int, list[int], torch.Tensor | None, SamplingParams, torch.Generator | None]] = []
+        for key in spans:
+            if key not in ends:
+                continue
+            candidates = plan.scheduled_spec_decode_tokens.get(key, [])
+            first = ends[key] - len(candidates)
+            req = scheduler.requests.get(key)
+            params = req.sampling_params if req is not None else _GREEDY_PARAMS
+            examined_count = len(candidates) if examined is None else examined.get(key, 0)
+            if not params.is_greedy:
+                if hidden_states is None:
+                    raise RuntimeError("hidden_states required for stochastic DSpark verification")
+                stoch_items.append((
+                    key,
+                    first,
+                    examined_count,
+                    candidates[:examined_count],
+                    self.draft_probs.pop(key, None),
+                    params,
+                    generators.get(key),
+                ))
+
+        if stoch_items:
+            tp = get_tp_group()
+            device = runner.device
+            slices = [hidden_states[f : f + ec + 1] for _, f, ec, _, _, _, _ in stoch_items]
+            lengths = [ec + 1 for _, _, ec, _, _, _, _ in stoch_items]
+            cat_hidden = slices[0] if len(slices) == 1 else torch.cat(slices, dim=0)
+            all_logits = runner.model.compute_logits(cat_hidden)
+            max_out = max_k + 1
+            buf = torch.zeros((len(stoch_items), max_out + 1), dtype=torch.long, device=device)
+            if tp.is_first_rank:
+                # Fast path: single batched prepare_probs when all requests share SamplingParams
+                p0 = stoch_items[0][5]
+                same_params = all(
+                    (it[5].temperature, it[5].top_k, it[5].top_p, it[5].min_p)
+                    == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
+                    for it in stoch_items
+                )
+                all_probs = prepare_probs(all_logits, p0) if same_params else None
+                row_off = 0
+                for idx_s, (key, _f, _ec, cands, q_probs, params, gen) in enumerate(stoch_items):
+                    ln = lengths[idx_s]
+                    if not cands or q_probs is None:
+                        if all_probs is not None:
+                            tok = torch.multinomial(
+                                all_probs[row_off + ln - 1 : row_off + ln], 1, generator=gen
+                            )
+                            res = [int(tok.item())]
+                        else:
+                            tok = sample_from_logits(
+                                all_logits[row_off + ln - 1 : row_off + ln], [params], [gen], tp_group=None
+                            )
+                            res = [int(tok[0].item())]
+                    else:
+                        k_c = len(cands)
+                        p_slice = (
+                            all_probs[row_off : row_off + ln]
+                            if all_probs is not None
+                            else prepare_probs(all_logits[row_off : row_off + ln], params)
+                        )
+                        u = torch.rand(k_c, device=device, dtype=torch.float32, generator=gen)
+                        q_slice = q_probs[:k_c].float()
+                        cand_t = torch.tensor(cands, device=device, dtype=torch.long)
+                        p_tok = p_slice[:k_c].gather(1, cand_t.unsqueeze(1)).squeeze(1)
+                        q_tok = q_slice.gather(1, cand_t.unsqueeze(1)).squeeze(1)
+                        accept_mask = (u < (p_tok / q_tok.clamp_min(1e-12)).clamp_max(1.0)).tolist()
+                        res = []
+                        rejected_at = -1
+                        for ci, ok in enumerate(accept_mask):
+                            if ok:
+                                res.append(int(cands[ci]))
+                            else:
+                                rejected_at = ci
+                                break
+                        if rejected_at >= 0:
+                            residual = (p_slice[rejected_at] - q_slice[rejected_at]).clamp_min(0.0)
+                            r_sum = residual.sum()
+                            dist_vec = (residual / r_sum) if float(r_sum.item()) > 1e-12 else p_slice[rejected_at]
+                            corr = torch.multinomial(dist_vec.unsqueeze(0), 1, generator=gen)
+                            res.append(int(corr.item()))
+                        else:
+                            bonus = torch.multinomial(p_slice[k_c : k_c + 1], 1, generator=gen)
+                            res.append(int(bonus.item()))
+                    buf[idx_s, 0] = len(res)
+                    buf[idx_s, 1 : 1 + len(res)] = torch.tensor(res, dtype=torch.long, device=device)
+                    row_off += ln
+            if tp.world_size > 1:
+                tp.broadcast(buf, src=0)
+            buf_host = buf.tolist()
+            for idx_s, item in enumerate(stoch_items):
+                n_out = buf_host[idx_s][0]
+                stoch_results[item[0]] = buf_host[idx_s][1 : 1 + n_out]
+
         for key, (offset, count, start) in spans.items():
             candidates = plan.scheduled_spec_decode_tokens.get(key, [])
             if key in ends:
@@ -160,21 +257,7 @@ class DSparkProposer:
                     len(candidates) if examined is None else examined.get(key, 0)
                 )
                 if not params.is_greedy:
-                    if hidden_states is None:
-                        raise RuntimeError(
-                            "hidden_states required for stochastic DSpark verification"
-                        )
-                    gen = generators.get(key)
-                    q_probs = self.draft_probs.pop(key, None)
-                    result = self._verify_stochastic_request(
-                        runner,
-                        hidden_states[first : first + examined_count + 1],
-                        candidates[:examined_count],
-                        q_probs,
-                        params,
-                        gen,
-                        max_k + 1,
-                    )
+                    result = stoch_results[key]
                 else:
                     self.draft_probs.pop(key, None)
                     result = greedy_prefix(

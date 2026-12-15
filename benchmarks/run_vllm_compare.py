@@ -135,7 +135,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--no-enable-tbo",
             "--dspark",
             "--adaptive-k",
-            "--dspark-max-batch", "16",
+            "--dspark-max-batch", "32",
         ]
     raise ValueError(f"Unknown target: {target!r}")
 

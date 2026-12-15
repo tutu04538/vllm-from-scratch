@@ -506,7 +506,7 @@ class DSparkDraftModel:
         device = self.device
         max_obs = min(self.window, (self.width + 1) * self.max_batch)
         self.observe_sizes = _draft_buckets(
-            max_obs, (self.candidates + 1, 8, 16, 32, 64)
+            max_obs, (self.candidates + 1, 8, 16, 32, 64, 128)
         )
         self._observe_cpu = torch.zeros(
             (3, self.observe_sizes[-1]), dtype=torch.long, pin_memory=True
@@ -524,7 +524,7 @@ class DSparkDraftModel:
             self.observe_inputs_map[bucket] = buf
             self.observe_graphs[bucket] = g
 
-        self.graph_sizes = _draft_buckets(self.max_batch, (1, 2, 4, 8, 16))
+        self.graph_sizes = _draft_buckets(self.max_batch, (1, 2, 4, 8, 16, 32))
         self._propose_cpu = torch.zeros(
             (3, self.graph_sizes[-1]), dtype=torch.long, pin_memory=True
         )
@@ -683,19 +683,31 @@ class DSparkDraftModel:
                     full_logits = shard_logits
                 if tp.rank_in_group == 0:
                     next_tok = full_logits.argmax(dim=-1)
-                    for orig_i in active_stoch:
-                        row_p = prepare_probs(
-                            full_logits[orig_i : orig_i + 1], params_list[orig_i]
-                        )[0]
-                        probs_per_row[orig_i].append(row_p)
-                        gen = generators[orig_i]
-                        if gen is not None:
+                    p0 = params_list[active_stoch[0]]
+                    same_p = all(
+                        (params_list[i].temperature, params_list[i].top_k, params_list[i].top_p, params_list[i].min_p)
+                        == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
+                        and generators[i] is None
+                        for i in active_stoch
+                    )
+                    if same_p:
+                        s_idx = torch.tensor(active_stoch, device=device, dtype=torch.long)
+                        q_batch = prepare_probs(full_logits.index_select(0, s_idx), p0)
+                        picked_batch = torch.multinomial(q_batch, 1).squeeze(-1)
+                        next_tok.index_copy_(0, s_idx, picked_batch)
+                        for local_i, orig_i in enumerate(active_stoch):
+                            probs_per_row[orig_i].append(q_batch[local_i])
+                    else:
+                        for orig_i in active_stoch:
+                            row_p = prepare_probs(
+                                full_logits[orig_i : orig_i + 1], params_list[orig_i]
+                            )[0]
+                            probs_per_row[orig_i].append(row_p)
+                            gen = generators[orig_i]
                             picked = torch.multinomial(
                                 row_p.unsqueeze(0), 1, generator=gen
                             ).squeeze()
-                        else:
-                            picked = torch.multinomial(row_p.unsqueeze(0), 1).squeeze()
-                        next_tok[orig_i] = picked
+                            next_tok[orig_i] = picked
                     token = next_tok
                 else:
                     token = torch.empty(n, dtype=torch.long, device=device)
