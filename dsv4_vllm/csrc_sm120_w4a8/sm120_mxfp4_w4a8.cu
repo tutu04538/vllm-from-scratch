@@ -7,10 +7,28 @@
 
 namespace {
 
+// SM120 hardware ldmatrix.m8n8.x4.shared.b16: loads a [16, 32] FP8 A-tile in 1 instruction
+// (replaces 4x LDS.32 + 4x XOR address calculations per MMA K-atom).
+__device__ __forceinline__ void ldmatrix_a_x4(
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3, const void* smem_ptr
+) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+        : "r"(addr)
+    );
+}
+
+// 4-instruction PRMT + SHF + LOP3 unpack of 4 packed e2m1 nibbles into SM120 bits [5:2]
+// (replaces 11 scalar bit-ops while preserving 128B cp.async.cg.16 streaming on TILE_K=256).
 __device__ __forceinline__ uint32_t unpack4_fp4_to_sm120(uint32_t raw16) {
-    uint32_t lo = (raw16 & 0x000Fu) | ((raw16 & 0x00F0u) << 4);
-    uint32_t hi = ((raw16 & 0x0F00u) << 8) | ((raw16 & 0xF000u) << 12);
-    return (lo | hi) << 2;
+    uint32_t t = __byte_perm(raw16, 0u, 0x1100u);
+    uint32_t lo = t << 2;
+    uint32_t hi = (t >> 2) & 0x3C003C00u;
+    uint32_t out;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(out) : "r"(lo), "r"(0x003C003Cu), "r"(hi));
+    return out;
 }
 
 __device__ __forceinline__ void cp_async_cg_16_z(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
@@ -111,7 +129,7 @@ __global__ void sm120_fast_align_local_kernel(
     }
     __syncthreads();
 
-    // Pass 2: prefix sum of aligned tile counts (single warp / thread 0; <=256 iters in SMEM < 0.3 us)
+    // Pass 2: prefix sum of aligned tile counts (<=256 iters in SMEM < 0.3 us)
     if (tid == 0) {
         int acc_tiles = 0;
         for (int e = 0; e < num_local_experts; ++e) {
@@ -154,11 +172,13 @@ __global__ void sm120_fast_align_local_kernel(
 }
 
 // ============================================================================
-// 2. SM120 Native FP8 x MXFP4 W4A8 Grouped GEMM (TILE_K=256, 100% async cp.async)
+// 2. SM120 Native FP8 x MXFP4 W4A8 Grouped GEMM V2 (TILE_K=256, True Double-Buffered)
+//    - Hardware ldmatrix.m8n8.x4 for A (replaces 4x LDS.32 + 4x XOR address calc)
+//    - 4-instruction PRMT + SHF + LOP3 unpack for B (preserves 128B cp.async.cg.16)
+//    - True overlapped STAGES=2 pipeline: issues next K-tile cp.async immediately
+//      after __syncthreads() before the 8-sub MMA loop (1 barrier/tile, 24.5 KB SMEM
+//      for 16x64 -> 4 CTAs/SM, 40.5 KB for 16x128 -> 2 CTAs/SM, 48.5 KB for 32x128)
 //    - Reads RAW [E_local, N, K/2] uint8 FP4 weights (100% shared zero-copy with DeepGEMM)
-//    - Reads RAW [E_local, N, K/32] uint8 UE8M0 weight scales
-//    - Reads TMA col-major [M_in, K/512] int32 activation scales directly
-//    - 128-byte full GDDR7/L2 cache line per row of B
 // ============================================================================
 template <int TILE_M, int TILE_N, int THREADS, int STAGES, int OUT_MODE, bool MUL_WEIGHT>
 __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
@@ -271,6 +291,8 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
     const int m_off = wm * 16;
     const int n_off = wn * WN;
     const int sfa_row = m_off + group_id + ((lane & 1) << 3);
+    const int a_ldm_row = m_off + (lane & 15);
+    const int a_ldm_half = lane >> 4;
 
     float acc[N_ATOMS][4];
     #pragma unroll
@@ -278,19 +300,27 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
         acc[ni][0] = 0.f; acc[ni][1] = 0.f; acc[ni][2] = 0.f; acc[ni][3] = 0.f;
     }
 
-    const int r0 = m_off + group_id;
-    const int r1 = m_off + group_id + 8;
-
     for (int step = 0; step < num_iters; ++step) {
         const int cur_stage = step % STAGES;
         const int kt256 = k_start + step;
         const int remaining_after = num_iters - 1 - step;
-        if (remaining_after >= STAGES - 1) {
-            cp_async_wait<STAGES - 2>();
-        } else {
+        if constexpr (STAGES == 2) {
             cp_async_wait<0>();
+        } else {
+            if (remaining_after >= STAGES - 2) {
+                cp_async_wait<STAGES - 2>();
+            } else {
+                cp_async_wait<0>();
+            }
         }
         __syncthreads();
+
+        // Overlap next K-tile GDDR7 prefetch 100% with the 8-sub MMA compute loop.
+        // Safe because all warps completed reading (step + preload) % STAGES prior to __syncthreads().
+        int next_kt = k_start + step + preload;
+        if (next_kt < k_end) {
+            issue_stage((step + preload) % STAGES, next_kt);
+        }
 
         uint32_t sfa_packed = static_cast<uint32_t>(sSFA[cur_stage][sfa_row]);
         int k128_base = (kt256 * 2) & 3;
@@ -307,12 +337,10 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
 
         #pragma unroll
         for (int sub = 0; sub < 8; ++sub) {
-            int c16_lo = sub * 2;
-            int c16_hi = sub * 2 + 1;
-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[cur_stage][r0][(c16_lo ^ (r0 & 7)) * 16 + tid_in_grp * 4]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[cur_stage][r1][(c16_lo ^ (r1 & 7)) * 16 + tid_in_grp * 4]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[cur_stage][r0][(c16_hi ^ (r0 & 7)) * 16 + tid_in_grp * 4]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[cur_stage][r1][(c16_hi ^ (r1 & 7)) * 16 + tid_in_grp * 4]);
+            int a_c16 = sub * 2 + a_ldm_half;
+            int a_swiz = a_c16 ^ (a_ldm_row & 7);
+            uint32_t a0, a1, a2, a3;
+            ldmatrix_a_x4(a0, a1, a2, a3, &sA[cur_stage][a_ldm_row][a_swiz * 16]);
             uint32_t sfa_cur = sfa_b[sub >> 2];
 
             #pragma unroll
@@ -332,13 +360,10 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
                 );
             }
         }
-
-        int next_kt = k_start + step + preload;
-        if (next_kt < k_end) {
-            issue_stage((step + preload) % STAGES, next_kt);
-        }
     }
 
+    const int r0 = m_off + group_id;
+    const int r1 = m_off + group_id + 8;
     const int s0 = sRowSorted[r0];
     const int s1 = sRowSorted[r1];
     const float w0 = (MUL_WEIGHT && s0 < num_valid_rows) ? topk_weights[s0] : 1.0f;
@@ -461,7 +486,6 @@ __global__ void sm120_fused_swiglu_clamp_fp8_quant_kernel(
 
 // ============================================================================
 // 4. Ultra-fast CUDA permute & unpermute for Prefill DeepGEMM contiguous path
-//    (Zero Python loop, ~10-15 us total -> beats Marlin by ~1.4x at M=2048!)
 // ============================================================================
 __global__ void sm120_dg_permute_fp8_kernel(
     const uint8_t* __restrict__ in_q,
@@ -478,7 +502,6 @@ __global__ void sm120_dg_permute_fp8_kernel(
     int top_k,
     int H
 ) {
-    // 1 block (256 threads) per padded row; each thread copies 16 bytes (256 * 16 = 4096 B!)
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int s_id = sorted_ids[row];
@@ -513,7 +536,6 @@ __global__ void sm120_dg_unpermute_bf16_kernel(
     int top_k,
     int H
 ) {
-    // 1 block (256 threads) per padded row; each thread processes 8 bf16 = 4 bf16x2 (256 * 8 = 2048; 2 iters for 4096)
     const int row = blockIdx.x;
     const int s_id = sorted_ids[row];
     if (s_id >= num_valid_rows) return;
@@ -527,6 +549,74 @@ __global__ void sm120_dg_unpermute_bf16_kernel(
         float2 vf = __bfloat1622float2(v);
         __nv_bfloat162 scaled = __floats2bfloat162_rn(vf.x * w, vf.y * w);
         red_global_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(&out_bf16[static_cast<int64_t>(tok) * H + col]), scaled);
+    }
+}
+
+// ============================================================================
+// 5. Single-Shot EP8 FP8+Routing Comm Pack / Unpack (~3.5 us CUDA vs 3 NCCL calls!)
+//    Packs [FP8 H bytes | TMA int32 SF (H/128) bytes | topk_weights (4*K) | topk_ids (4*K)]
+//    into ONE 16B-aligned row (4176 B for H=4096, K=6) -> 1 single all_gather (-49.3% bytes,
+//    -66.7% cross-NUMA SYS NCCL collective launches: 129 -> 43 per decode step!).
+// ============================================================================
+__global__ void sm120_pack_fp8_routing_comm_kernel(
+    const uint8_t* __restrict__ in_q,
+    const int32_t* __restrict__ in_sf,
+    int in_sf_stride,
+    const float* __restrict__ in_weights,
+    const int32_t* __restrict__ in_ids,
+    uint8_t* __restrict__ out_packed,
+    int H,
+    int K,
+    int row_bytes
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int sf_cols = H / 512;
+    uint8_t* dst_row = out_packed + static_cast<int64_t>(row) * row_bytes;
+
+    for (int off = tid * 16; off < H; off += blockDim.x * 16) {
+        *reinterpret_cast<uint4*>(dst_row + off) =
+            *reinterpret_cast<const uint4*>(in_q + static_cast<int64_t>(row) * H + off);
+    }
+    if (tid < sf_cols) {
+        reinterpret_cast<int32_t*>(dst_row + H)[tid] = in_sf[tid * in_sf_stride + row];
+    }
+    if (tid < K) {
+        const int w_off = H + sf_cols * 4;
+        const int i_off = w_off + K * 4;
+        reinterpret_cast<float*>(dst_row + w_off)[tid] = in_weights[static_cast<int64_t>(row) * K + tid];
+        reinterpret_cast<int32_t*>(dst_row + i_off)[tid] = in_ids[static_cast<int64_t>(row) * K + tid];
+    }
+}
+
+__global__ void sm120_unpack_fp8_routing_comm_kernel(
+    const uint8_t* __restrict__ in_packed,
+    uint8_t* __restrict__ out_q,
+    int32_t* __restrict__ out_sf,
+    int out_sf_stride,
+    float* __restrict__ out_weights,
+    int32_t* __restrict__ out_ids,
+    int H,
+    int K,
+    int row_bytes
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int sf_cols = H / 512;
+    const uint8_t* src_row = in_packed + static_cast<int64_t>(row) * row_bytes;
+
+    for (int off = tid * 16; off < H; off += blockDim.x * 16) {
+        *reinterpret_cast<uint4*>(out_q + static_cast<int64_t>(row) * H + off) =
+            *reinterpret_cast<const uint4*>(src_row + off);
+    }
+    if (tid < sf_cols) {
+        out_sf[tid * out_sf_stride + row] = reinterpret_cast<const int32_t*>(src_row + H)[tid];
+    }
+    if (tid < K) {
+        const int w_off = H + sf_cols * 4;
+        const int i_off = w_off + K * 4;
+        out_weights[static_cast<int64_t>(row) * K + tid] = reinterpret_cast<const float*>(src_row + w_off)[tid];
+        out_ids[static_cast<int64_t>(row) * K + tid] = reinterpret_cast<const int32_t*>(src_row + i_off)[tid];
     }
 }
 
@@ -586,17 +676,19 @@ void sm120_w4a8_moe_k256(
             );
     };
 
+    // V2 true-overlapped STAGES=2 pipeline: 24.5 KB (4 CTAs/SM) for 16x64,
+    // 40.5 KB (2 CTAs/SM) for 16x128, 48.5 KB (2 CTAs/SM) for 32x128.
     if (tile_m == 16 && tile_n == 64) {
-        if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,3>{}, std::integral_constant<int,0>{}, std::false_type{});
-        else if (out_mode == 1 && mul_weight)  dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,3>{}, std::integral_constant<int,1>{}, std::true_type{});
-        else                                   dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,3>{}, std::integral_constant<int,2>{}, std::false_type{});
+        if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{});
+        else if (out_mode == 1 && mul_weight)  dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{});
+        else                                   dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,2>{}, std::integral_constant<int,2>{}, std::false_type{});
     } else if (tile_m == 16 && tile_n == 128) {
-        if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,3>{}, std::integral_constant<int,0>{}, std::false_type{});
-        else if (out_mode == 1 && mul_weight)  dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,3>{}, std::integral_constant<int,1>{}, std::true_type{});
-        else                                   dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,3>{}, std::integral_constant<int,2>{}, std::false_type{});
+        if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{});
+        else if (out_mode == 1 && mul_weight)  dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{});
+        else                                   dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,2>{}, std::false_type{});
     } else if (tile_m == 32 && tile_n == 128) {
-        if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,32>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,3>{}, std::integral_constant<int,0>{}, std::false_type{});
-        else                                   dispatch(std::integral_constant<int,32>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,3>{}, std::integral_constant<int,1>{}, std::true_type{});
+        if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,32>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{});
+        else                                   dispatch(std::integral_constant<int,32>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{});
     } else {
         TORCH_CHECK(false, "Unsupported (tile_m, tile_n) = (", tile_m, ", ", tile_n, ")");
     }
@@ -664,10 +756,60 @@ void sm120_dg_unpermute_bf16(
     );
 }
 
+torch::Tensor sm120_pack_fp8_routing_comm(
+    torch::Tensor in_q, torch::Tensor in_sf,
+    torch::Tensor in_weights, torch::Tensor in_ids
+) {
+    int R = in_q.size(0);
+    int H = in_q.size(1);
+    int K = in_ids.size(1);
+    int sf_bytes = (H / 512) * 4;
+    int row_bytes = ((H + sf_bytes + 8 * K + 15) / 16) * 16;
+    auto out = torch::empty({R, row_bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(in_q.device()));
+    if (R == 0) return out;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    sm120_pack_fp8_routing_comm_kernel<<<R, 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(in_q.data_ptr()),
+        in_sf.data_ptr<int32_t>(), static_cast<int>(in_sf.stride(1)),
+        in_weights.data_ptr<float>(),
+        in_ids.data_ptr<int32_t>(),
+        out.data_ptr<uint8_t>(),
+        H, K, row_bytes
+    );
+    return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> sm120_unpack_fp8_routing_comm(
+    torch::Tensor in_packed, int H, int K
+) {
+    int R = in_packed.size(0);
+    int row_bytes = in_packed.size(1);
+    int sf_cols = H / 512;
+    int sf_stride = ((R + 3) / 4) * 4;
+    auto dev = in_packed.device();
+    auto out_q = torch::empty({R, H}, torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(dev));
+    auto out_sf = torch::empty_strided({R, sf_cols}, {1, sf_stride}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+    auto out_w = torch::empty({R, K}, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    auto out_ids = torch::empty({R, K}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+    if (R == 0) return {out_q, out_sf, out_w, out_ids};
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    sm120_unpack_fp8_routing_comm_kernel<<<R, 256, 0, stream>>>(
+        in_packed.data_ptr<uint8_t>(),
+        reinterpret_cast<uint8_t*>(out_q.data_ptr()),
+        out_sf.data_ptr<int32_t>(), sf_stride,
+        out_w.data_ptr<float>(),
+        out_ids.data_ptr<int32_t>(),
+        H, K, row_bytes
+    );
+    return {out_q, out_sf, out_w, out_ids};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fast_align_local", &sm120_fast_align_local);
     m.def("w4a8_moe_k256", &sm120_w4a8_moe_k256);
     m.def("fused_swiglu_clamp_fp8_quant", &sm120_fused_swiglu_clamp_fp8_quant);
     m.def("dg_permute_fp8", &sm120_dg_permute_fp8);
     m.def("dg_unpermute_bf16", &sm120_dg_unpermute_bf16);
+    m.def("pack_fp8_routing_comm", &sm120_pack_fp8_routing_comm);
+    m.def("unpack_fp8_routing_comm", &sm120_unpack_fp8_routing_comm);
 }

@@ -36,8 +36,8 @@ class CompilationConfig:
     c4_aux_streams: bool = True
     c4_aux_max_rows: int = 1024
     parallel_shared_experts: bool = True
-    shared_max_rows: int = 128
+    shared_max_rows: int = 256
     fuse_c4_page_indices: bool = True
     c4_max_rows: int = 128
     group_ep_all_gather: bool = True
-    ep_gather_max_rows: int = 32
+    ep_gather_max_rows: int = 256

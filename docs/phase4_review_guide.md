@@ -81,3 +81,24 @@ To eliminate the fundamental trade-off between **Marlin W4A16** (fast Decode, sl
 | `sm120fp4 + decode_tbo(>=32)` | 1.58 ms | 1.72 ms | 2.47 ms | 4.12 ms (0.81×) | 5.37 ms (0.78×) | 7.01 ms (0.79×) |
 
 **Key Ablation Takeaway**: Splitting Decode batches via TBO at `B=32..128` doubles MoE weight reads from GDDR7 (`~280 us` extra/layer > `~100 us` PCIe comm saved), hurting Decode by `-20%`. Accordingly, Decode TBO is kept opt-in (`--enable-tbo`) and disabled by default in serving presets, while `sm120_fp4 + fused mHC-FP8 + coalesced FP8 comm (>=32 rows)` wins across the entire `B=1..128` Decode and `M=2048` Prefill spectrum.
+
+---
+
+## 5. Phase 4++ Kernel & Topology Upgrades (SM120 V2, Single-Shot EP8 Comm & PCIe-NUMA Binding)
+
+1. **SM120 W4A8 V2 True-Overlapped Double-Buffered Pipeline (`sm120_mxfp4_w4a8.cu`)**:
+   - **Hardware `ldmatrix.sync.aligned.m8n8.x4.shared.b16` for `A`**: replaces 4x `LDS.32` + 4x XOR address calculations per MMA K-atom with a single bank-conflict-free warp instruction (`0` extra SMEM).
+   - **4-instruction `PRMT + SHF + LOP3` FP4 unpacker for `B`**: replaces 11 scalar bit-ops while preserving 128B full GDDR7 cache-line `cp.async.cg.16` streaming (`TILE_K = 256`).
+     - *Empirical Hardware Lesson (`b4x16_p64` vs `PRMT/LOP3`)*: We also implemented and verified SM120 hardware `ldmatrix.m8n16.x4.shared.b8x16.b4x16_p64` (`0.0` max error when 16B-aligned, `cudaErrorMisalignedAddress` on 8B offsets). Because `b4x16_p64` requires 8B padding per 16 FP4s, `cp.async` must fall back to 8B `cp.async.ca.8` + `TILE_K=128`, costing 15-20% in bandwidth-bound Decode; `b4x16_p64` shines in TMA compute-bound Prefill, whereas `cp.async.cg.16` (`TILE_K=256`) + `ldmatrix_a_x4` + `PRMT/LOP3` wins Decode.
+   - **True-Overlapped `STAGES=2` Occupancy**: Issuing `issue_stage((step + 1) % 2, next_kt)` *immediately after `__syncthreads()`* (before the 8-sub MMA loop) achieves 100% GDDR7-compute overlap with only 1 barrier/tile while dropping SMEM from `60.8 KB` (1 CTA/SM) to `24.5 KB` (`16x64`, **4 CTAs/SM**) and `40.5 KB` (`16x128`, **2 CTAs/SM**).
+   - **CUDA-Graph Verified V2 vs V1 Speedup** (`max_err = 0.000000` bit-exact): `M=1: 31.4 -> 18.5 us (1.70x)`, `M=4: 45.1 -> 28.7 us (1.57x)`, `M=16: 112.1 -> 96.5 us (1.16x)`, `M=64: 270.8 -> 228.3 us (1.19x)`, `M=256: 352.8 -> 270.3 us (1.30x)`, `M=1024: 347.6 -> 332.2 us (1.05x)`. Real Layer-3 EP8 roofline vs 5090-tuned Marlin: `M=1..16: 1.88x-3.38x`, `M=32: 1.30x`, `M=64..1024: 1.05x-1.10x`, `M=2048: 1.16x`. E2E 2-layer `[0, 3]` CUDA Graph `B=16`: `vs_eager = 16/16 (rms=0.002525)`, `vs_DeepGEMM = 16/16 (rms=0.004429)` with zero `vllm` imports.
+2. **Buffer-Aliased Prefill DeepGEMM Scratch Pool (`sm120_fp4.py`)**:
+   - Eliminates all 10 per-layer `torch.empty` allocations in `_apply_prefill_deepgemm` while aliasing non-overlapping lifetimes (`mm2` reuses `mm1`; `act_q` reuses `dg_q`) -- only **`96 MB` total across all 43 layers**.
+3. **Single-Shot EP8 `FP8 + Routing` Collective (`sm120_mxfp4_w4a8.cu`, `fused_moe/layer.py`)**:
+   - Vectorized CUDA `pack_fp8_routing_comm` / `unpack_fp8_routing_comm` (~18 us total even at `R=2048`, 100% bit-exact) packs `[FP8 (4096 B) | TMA SF (32 B) | topk_weights (24 B) | topk_ids (24 B)] = 4176 B/row` into **ONE single `ep.all_gather_single`** instead of 3 separate NCCL collectives (`8240 B/row`), cutting cross-NUMA `SYS` bytes by **-49.3%** and collective launches by **-66.7%** (**129 -> 43 `all_gather`s per decode step**).
+4. **PCIe-Topology-Aware NUMA CPU Affinity Binding (`dsv4_vllm/distributed/numa.py`, `coordinator.py`, `launcher.py`, `benchmarks/bench_nccl_topo.py`)**:
+   - Reads each GPU's live PCIe BDF via `torch.cuda.get_device_properties` + `/sys/bus/pci/devices/<bdf>/local_cpulist` and pins each worker rank BEFORE `ncclCommInitRank` (`GPU 0-3 -> NUMA 0: 0-35,72-107`; `GPU 4-7 -> NUMA 1: 36-71,108-143`) and pins the FastAPI frontend to NUMA 0 (co-located with Rank 0's ZMQ IPC).
+   - **Empirical Cross-NUMA (`SYS` UPI, GPUs `0,1` NUMA0 + `4,7` NUMA1) Measurement**:
+     - NUMA affinity ON vs OFF (`NCCL_PROTO=auto`): cross-NUMA `AllGather` `42.2 vs 102.5 us` (`ep_rows=4`, **2.43x**), `34.8 vs 196.9 us` (`ep_rows=16`, **5.66x**), `186.6 vs 216.4 us` (`ep_rows=512`, **+16%**); `BF16 ReduceScatter` `35.3-92.6 us` vs `151.1-273.0 us` (**2.4x-4.3x**).
+     - Single-Shot `FP8+Routing AllGather` vs Legacy 3-shot `BF16 AllGather` (`numa=1, auto`): `ep_rows=4: 196.5 -> 42.2 us (4.66x, +6.63 ms/43L)`, `ep_rows=16: 64.9 -> 34.8 us (1.87x)`, `ep_rows=64: 73.7 -> 42.9 us (1.72x)`, `ep_rows=256: 203.2 -> 57.2 us (3.55x, +6.28 ms/43L)`.
+     - Forcing `NCCL_PROTO=LL` or `LL128` regressed 3-5x on PCIe-only `SYS`, confirming `NCCL_PROTO=auto` + `NCCL_IB_DISABLE=1` + NUMA binding as the optimal server default.

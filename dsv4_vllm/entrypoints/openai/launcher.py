@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tp-reduce-dtype", choices=("fp32", "bf16"), default="fp32")
     p.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--default-temperature", type=float, default=1.0)
+    p.add_argument("--numa-affinity", action=argparse.BooleanOptionalAction, default=True)
     return p
 
 
@@ -71,7 +72,8 @@ def main(args: argparse.Namespace) -> None:
 
     env = os.environ.copy()
     env["PYTHONPATH"] = f"{root}:{env.get('PYTHONPATH', '')}".rstrip(":")
-    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("OMP_NUM_THREADS", "2")
+    env.setdefault("NCCL_IB_DISABLE", "1")
 
     coord_args = [
         str(args.model),
@@ -107,6 +109,7 @@ def main(args: argparse.Namespace) -> None:
     coord_args.append("--enable-fp8-comm" if args.enable_fp8_comm else "--no-enable-fp8-comm")
     coord_args.append("--sequence-parallel" if args.sequence_parallel else "--no-sequence-parallel")
     coord_args.append("--async-scheduling" if args.async_scheduling else "--no-async-scheduling")
+    coord_args.append("--numa-affinity" if args.numa_affinity else "--no-numa-affinity")
 
     coord_file = root / "dsv4_vllm" / "v1" / "engine" / "coordinator.py"
     if args.single_gpu:
@@ -149,7 +152,18 @@ def main(args: argparse.Namespace) -> None:
     backend_proc = subprocess.Popen(backend_cmd, env=env)
     frontend_env = env.copy()
     frontend_env["CUDA_VISIBLE_DEVICES"] = ""
-    frontend_proc = subprocess.Popen(frontend_cmd, env=frontend_env)
+    frontend_preexec = None
+    if args.numa_affinity and hasattr(os, "sched_setaffinity"):
+        from dsv4_vllm.distributed.numa import numa_node_cpulist
+        numa0_cpus = numa_node_cpulist(0)
+        if numa0_cpus:
+            def _pin_numa0(cpus=set(numa0_cpus)):
+                try:
+                    os.sched_setaffinity(0, cpus)
+                except OSError:
+                    pass
+            frontend_preexec = _pin_numa0
+    frontend_proc = subprocess.Popen(frontend_cmd, env=frontend_env, preexec_fn=frontend_preexec)
 
     stopping = False
 

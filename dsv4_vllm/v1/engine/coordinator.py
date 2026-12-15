@@ -35,6 +35,7 @@ from dsv4_vllm.config.parallel import ParallelConfig
 from dsv4_vllm.config.scheduler import SchedulerConfig
 from dsv4_vllm.config.speculative import SpeculativeConfig
 from dsv4_vllm.config.vllm import VllmConfig
+from dsv4_vllm.distributed.numa import bind_rank_to_gpu_numa
 from dsv4_vllm.distributed.parallel_state import (
     destroy_model_parallel,
     get_dp_group,
@@ -202,6 +203,7 @@ def main(args: argparse.Namespace) -> None:
     local = 0 if single else int(os.environ.get("LOCAL_RANK", "0"))
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)
+    numa_info = bind_rank_to_gpu_numa(local) if args.numa_affinity else {"bound": False, "numa_node": -1}
     initial_mem = memory_snapshot(device)
 
     if not single:
@@ -250,7 +252,7 @@ def main(args: argparse.Namespace) -> None:
         worker = GPUWorker(vllm_cfg, local, distributed=not single)
         worker.initial_memory = initial_mem
         if world_rank == 0:
-            print(f"[dsv4_vllm] loading weights (moe={args.moe_backend}, tbo={args.enable_tbo}, fp8_comm={args.enable_fp8_comm}, dspark={args.dspark})...", flush=True)
+            print(f"[dsv4_vllm] loading weights (moe={args.moe_backend}, tbo={args.enable_tbo}, fp8_comm={args.enable_fp8_comm}, dspark={args.dspark}, numa={numa_info.get('numa_node')})...", flush=True)
         worker.load_model()
         if world_rank == 0:
             print("[dsv4_vllm] weights loaded", flush=True)
@@ -469,6 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reserve-full-isl", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--c4-aux-streams", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--freeze-gc", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--numa-affinity", action=argparse.BooleanOptionalAction, default=True)
     return p
 
 

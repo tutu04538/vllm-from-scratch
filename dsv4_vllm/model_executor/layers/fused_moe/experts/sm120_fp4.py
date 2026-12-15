@@ -1,13 +1,16 @@
 """SM120 Native FP8 x MXFP4 W4A8 + Shared-Weight DeepGEMM Hybrid MoE Expert Backend.
 
 Single-weight-copy SM120 (RTX 5090) MoE backend:
-- Decode (M <= 1024): Custom SM120 PTX 8.7 `m16n8k32` `e4m3 x e2m1` W4A8 Grouped GEMM
-  (`TILE_K=256` full 128B cache-line loads, 100% async `cp.async`, single-CTA `fast_align_local`,
-  fused SwiGLU+clamp+FP8 quant, and native `red.relaxed.gpu.global.add.noftz.bf16x2` scatter).
+- Decode (M <= 1024): Custom SM120 PTX 8.7 `m16n8k32` `e4m3 x e2m1` W4A8 Grouped GEMM V2
+  (`TILE_K=256` full 128B cache-line loads, true overlapped double-buffered `STAGES=2`
+  pipeline for 2-4 CTAs/SM occupancy, hardware `ldmatrix.m8n8.x4` for A, 4-instruction
+  `PRMT+SHF+LOP3` FP4 unpack for B, single-CTA `fast_align_local`, fused SwiGLU+clamp+FP8
+  quant, and native `red.relaxed.gpu.global.add.noftz.bf16x2` scatter).
 - Prefill (M > 1024): Shares the EXACT SAME raw `[E_local, N, K/2]` MXFP4 weight tensors with
-  `deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous` via fused CUDA permute/unpermute kernels.
+  `deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous` via fused CUDA permute/unpermute kernels
+  and a shared device-level pre-allocated Prefill scratch pool (zero per-layer allocs!).
 - Also exposes `apply_fp8(a_q, a_sf, ...)` to accept pre-quantized FP8 activations directly
-  from Phase 4A fused `mHC+FP8` and EP8 Quant-Before-Comm (`-49.6%` EP8 PCIe all-gather!).
+  from Phase 4A fused `mHC+FP8` and single-shot EP8 FP8+Routing `all_gather`.
 """
 
 from __future__ import annotations
@@ -30,10 +33,11 @@ def _dg_scale_layout(scales: torch.Tensor, n: int, k: int) -> torch.Tensor:
 
 
 _SHARED_SCRATCH: dict[torch.device, dict] = {}
+_PREFILL_SCRATCH: dict[torch.device, dict] = {}
 
 
 class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
-    """Single-copy SM120 W4A8 (`m16n8k32` Decode + DeepGEMM Prefill) MoE backend."""
+    """Single-copy SM120 W4A8 (`m16n8k32` V2 Decode + pre-allocated DeepGEMM Prefill) MoE backend."""
 
     def __init__(self, moe_config: FusedMoEConfig, device: torch.device) -> None:
         super().__init__(moe_config, device)
@@ -44,7 +48,6 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         self.s13_dg: torch.Tensor | None = None
         self.s2_dg: torch.Tensor | None = None
 
-        # Pre-allocated CUDA-Graph-safe scratch buffers (allocated lazily on first call)
         self._cap_m = 0
         self._sorted_ids: torch.Tensor | None = None
         self._expert_ids: torch.Tensor | None = None
@@ -52,7 +55,6 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         self._mm1_bf16: torch.Tensor | None = None
         self._act_q: torch.Tensor | None = None
         self._act_sf_buf: torch.Tensor | None = None
-        self._out_buf: torch.Tensor | None = None
 
     def load_local_experts(
         self,
@@ -119,6 +121,34 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         self._act_sf_buf = buf["act_sf_buf"]
         self._cap_m = buf["cap_m"]
 
+    def _ensure_prefill_scratch(self, max_padded: int, h: int) -> dict:
+        cfg = self.moe_config
+        buf = _PREFILL_SCRATCH.get(self.device)
+        if buf is None or max_padded > buf["cap_padded"] or h != buf["h"]:
+            # Buffer-aliased Prefill scratch pool (~96 MB total across all 43 layers):
+            # - mm2 reuses mm1 (dead after fused SwiGLU+FP8 quant)
+            # - act_q reuses dg_q (dead after w13 GEMM)
+            cap = max(max_padded, 8192)
+            max_bf16_cols = max(2 * cfg.intermediate_size, h)
+            max_fp8_cols = max(h, cfg.intermediate_size)
+            buf = {
+                "cap_padded": cap,
+                "h": h,
+                "sorted_ids": torch.empty(cap, dtype=torch.int32, device=self.device),
+                "expert_ids": torch.empty((cap + 127) // 128, dtype=torch.int32, device=self.device),
+                "num_padded": torch.empty(1, dtype=torch.int32, device=self.device),
+                "fp8_buf": torch.empty(cap * max_fp8_cols, dtype=torch.float8_e4m3fn, device=self.device),
+                "sf_buf": torch.empty(
+                    cap * (max_fp8_cols // 512), dtype=torch.int32, device=self.device
+                ),
+                "m_indices": torch.empty(cap, dtype=torch.int32, device=self.device),
+                "bf16_buf": torch.empty(
+                    cap * max_bf16_cols, dtype=torch.bfloat16, device=self.device
+                ),
+            }
+            _PREFILL_SCRATCH[self.device] = buf
+        return buf
+
     def _apply_decode_sm120(
         self,
         a_q: torch.Tensor,
@@ -140,13 +170,19 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         assert self._num_padded is not None and self._mm1_bf16 is not None
         assert self._act_q is not None and self._act_sf_buf is not None
 
-        # Empirically optimal RTX 5090 (170-SM) tile schedule:
+        # Empirically swept RTX 5090 (170-SM) V2 true-overlapped STAGES=2 tile schedule:
+        # - M <= 16:      (16, 64)  -> 64 N-blocks, 24.5 KB SMEM, 4 CTAs/SM (~18.5 us at M=1!)
+        # - 16 < M <= 64: (16, 128) -> 40.5 KB SMEM, 2 CTAs/SM (+19% at M=64!)
+        # - 64 < M <= 256:(16, 64)  -> 4 CTAs/SM (+30% at M=256!)
+        # - M > 256:      (16, 128) -> 2 CTAs/SM (+5-14% at M=512..1024!)
         if m <= 16:
+            tile_m, tile_n = 16, 64
+        elif m <= 64:
             tile_m, tile_n = 16, 128
-        elif m <= 512:
+        elif m <= 256:
             tile_m, tile_n = 16, 64
         else:
-            tile_m, tile_n = 32, 128
+            tile_m, tile_n = 16, 128
 
         max_padded = min(r * tile_m, r + cfg.num_local_experts * (tile_m - 1))
         max_tiles = (max_padded + tile_m - 1) // tile_m
@@ -196,7 +232,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         topk_ids: torch.Tensor,
         out: torch.Tensor,
     ) -> torch.Tensor:
-        """Prefill (M > 1024, Eager mode): DeepGEMM FP8xFP4 sharing the exact same raw MXFP4 weights."""
+        """Prefill (M > 1024, Eager mode): DeepGEMM FP8xFP4 sharing raw MXFP4 weights + pre-allocated scratch."""
         assert self.w13 is not None and self.w2 is not None
         assert self.s13_dg is not None and self.s2_dg is not None
         ops = sm120_fp4_ops()
@@ -208,9 +244,10 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
 
         max_padded = r + cfg.num_local_experts * align
         max_tiles = (max_padded + align - 1) // align
-        sorted_ids = torch.empty(max_padded, dtype=torch.int32, device=self.device)
-        expert_ids = torch.empty(max_tiles, dtype=torch.int32, device=self.device)
-        num_padded_t = torch.empty(1, dtype=torch.int32, device=self.device)
+        pbuf = self._ensure_prefill_scratch(max_padded, h)
+        sorted_ids = pbuf["sorted_ids"][:max_padded]
+        expert_ids = pbuf["expert_ids"][:max_tiles]
+        num_padded_t = pbuf["num_padded"]
 
         ops.fast_align_local(
             topk_ids,
@@ -226,34 +263,33 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         if total_padded == 0:
             return out
 
-        dg_q = torch.empty((total_padded, h), dtype=torch.float8_e4m3fn, device=self.device)
-        dg_sf = torch.empty_strided(
-            (total_padded, h // 512), (1, total_padded), dtype=torch.int32, device=self.device
+        h_sf_cols = h // 512
+        i_sf_cols = cfg.intermediate_size // 512
+        dg_q = pbuf["fp8_buf"][: total_padded * h].view(total_padded, h)
+        dg_sf = pbuf["sf_buf"][: total_padded * h_sf_cols].as_strided(
+            (total_padded, h_sf_cols), (1, total_padded)
         )
-        m_indices = torch.empty(total_padded, dtype=torch.int32, device=self.device)
+        m_indices = pbuf["m_indices"][:total_padded]
         ops.dg_permute_fp8(
             a_q, a_sf, sorted_ids, expert_ids, dg_q, dg_sf, m_indices, total_padded, r, k
         )
 
-        mm1 = torch.empty(
-            (total_padded, 2 * cfg.intermediate_size), dtype=torch.bfloat16, device=self.device
+        mm1 = pbuf["bf16_buf"][: total_padded * (2 * cfg.intermediate_size)].view(
+            total_padded, 2 * cfg.intermediate_size
         )
         deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
             (dg_q, dg_sf), (self.w13, self.s13_dg), mm1, m_indices, recipe_a=(1, 128), recipe_b=(1, 32)
         )
 
-        act_q = torch.empty(
-            (total_padded, cfg.intermediate_size), dtype=torch.float8_e4m3fn, device=self.device
+        act_q = pbuf["fp8_buf"][: total_padded * cfg.intermediate_size].view(
+            total_padded, cfg.intermediate_size
         )
-        act_sf = torch.empty_strided(
-            (total_padded, cfg.intermediate_size // 512),
-            (1, total_padded),
-            dtype=torch.int32,
-            device=self.device,
+        act_sf = pbuf["sf_buf"][: total_padded * i_sf_cols].as_strided(
+            (total_padded, i_sf_cols), (1, total_padded)
         )
         ops.fused_swiglu_clamp_fp8_quant(mm1, act_q, act_sf, cfg.swiglu_limit)
 
-        mm2 = torch.empty((total_padded, h), dtype=torch.bfloat16, device=self.device)
+        mm2 = pbuf["bf16_buf"][: total_padded * h].view(total_padded, h)
         deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
             (act_q, act_sf), (self.w2, self.s2_dg), mm2, m_indices, recipe_a=(1, 128), recipe_b=(1, 32)
         )
