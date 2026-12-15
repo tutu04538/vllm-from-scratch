@@ -63,9 +63,9 @@ def wait_healthy(port: int, proc: subprocess.Popen, log_path: Path, timeout_s: i
 
 
 def server_command(target: str, port: int, master_port: int) -> list[str]:
-    if target == "vllm-dp4-marlin":
-        # Exact tuned vLLM 0.28.0 baseline from /data/syh/infra/stage1/tp8-vllm-speed-sweep/dp4-marlin-tuned/command.json
-        return [
+    if target in ("vllm-dp4-marlin", "vllm-dp4-deepgemm"):
+        # Exact tuned vLLM 0.28.0 baseline (TP4 x DP2 x EP8, identical 19 CUDA Graph buckets for fair Marlin vs DeepGEMM comparison)
+        vllm_cmd = [
             sys.executable, "-m", "vllm.entrypoints.openai.api_server",
             "--model", str(MODEL_DIR),
             "--served-model-name", "dsv4",
@@ -85,8 +85,12 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--no-enable-prefix-caching",
             "--disable-custom-all-reduce",
             "--api-server-count", "1",
-            "--moe-backend", "marlin",
         ]
+        if target == "vllm-dp4-marlin":
+            vllm_cmd += ["--moe-backend", "marlin"]
+        else:
+            vllm_cmd += ["--moe-backend", "deepgemm"]
+        return vllm_cmd
     base = [
         sys.executable, "-m", "dsv4_vllm.entrypoints.openai.launcher",
         str(MODEL_DIR),
