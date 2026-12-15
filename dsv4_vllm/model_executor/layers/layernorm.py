@@ -20,6 +20,9 @@ class RMSNorm(nn.Module):
             torch.empty(hidden_size, dtype=torch.bfloat16, device=device), requires_grad=False
         )
 
+    def load_weight(self, weight: torch.Tensor) -> None:
+        self.weight = nn.Parameter(weight, requires_grad=False)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return rms_norm(x, self.weight, self.variance_epsilon)
 
