@@ -30,7 +30,7 @@ from dsv4_vllm.model_executor.models.deepseek_v4 import (
     AttentionMetadata,
     DeepseekV4ForCausalLM,
 )
-from dsv4_vllm.model_executor.models.deepseek_v4.layout import HISTORY_PAGE, PAGE, STATE_PAGE
+from dsv4_vllm.v1.kv_cache_interface import C4_STATE_BLOCK_SIZE, C128_STATE_BLOCK_SIZE, FULL_HISTORY_BLOCK_SIZE, SWA_BLOCK_SIZE
 from dsv4_vllm.model_executor.models.deepseek_v4.weight_loader import (
     load_layer_weights,
     load_weight_map,
@@ -43,21 +43,21 @@ def _make_single_seq_meta(
     positions: torch.Tensor, max_len: int, device: torch.device
 ) -> AttentionMetadata:
     n = len(positions)
-    num_pages = (max_len + PAGE - 1) // PAGE
-    num_state = (max_len + STATE_PAGE - 1) // STATE_PAGE
-    num_hist = (max_len + HISTORY_PAGE - 1) // HISTORY_PAGE
-    # Simple 1:1 logical->physical page tables (page 0 reserved -> offset by +1)
-    logical = torch.arange(1, num_pages + 1, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1)
-    swa = logical
-    c4_state = torch.arange(1, num_state + 1, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1)
-    c128_state = c4_state
-    hist = torch.arange(1, num_hist + 1, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1)
+    num_swa = max(1, (max_len + SWA_BLOCK_SIZE - 1) // SWA_BLOCK_SIZE)
+    num_hist = max(1, (max_len + FULL_HISTORY_BLOCK_SIZE - 1) // FULL_HISTORY_BLOCK_SIZE)
+    num_c4 = max(1, (max_len + C4_STATE_BLOCK_SIZE - 1) // C4_STATE_BLOCK_SIZE)
+    num_c128 = max(1, (max_len + C128_STATE_BLOCK_SIZE - 1) // C128_STATE_BLOCK_SIZE)
+    b = 1
+    swa_lo = torch.arange(b, b + num_swa, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1); b += num_swa
+    swa_hi = torch.arange(b, b + num_swa, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1); b += num_swa
+    hist = torch.arange(b, b + num_hist, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1); b += num_hist
+    c4_state = torch.arange(b, b + num_c4, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1); b += num_c4
+    c128_state = torch.arange(b, b + num_c128, device=device, dtype=torch.int32).unsqueeze(0).expand(n, -1)
     valid = torch.ones(n, device=device, dtype=torch.bool)
     scratch = torch.empty((n, 512), device=device, dtype=torch.float32)
     return AttentionMetadata(
         positions=positions,
-        logical_block_tables=logical,
-        cache_tables=(swa, c4_state, c128_state, hist),
+        group_tables=(swa_lo, swa_hi, hist, c4_state, c128_state),
         valid_mask=valid,
         max_len=max_len,
         long_index=False,
@@ -92,7 +92,7 @@ def test_three_layer_forward_and_backend_parity() -> None:
         )
         m_triton = DeepseekV4ForCausalLM(cfg_triton, device, layer_indices=[0, 2, 3])
         m_triton.load_weights()
-        m_triton.allocate_kv_caches(num_blocks=32, max_batch_tokens=64)
+        m_triton.allocate_kv_caches(num_blocks=600, max_batch_tokens=64)
 
         prefill_ids = torch.tensor(
             [0, 1280, 4210, 991, 33310, 1024, 55, 777, 888, 999, 12, 34, 56, 78, 90, 111],
@@ -136,7 +136,7 @@ def test_three_layer_forward_and_backend_parity() -> None:
         )
         m_cute = DeepseekV4ForCausalLM(cfg_cute, device, layer_indices=[0, 2, 3])
         m_cute.load_weights()
-        m_cute.allocate_kv_caches(num_blocks=32, max_batch_tokens=64)
+        m_cute.allocate_kv_caches(num_blocks=600, max_batch_tokens=64)
         h_cute_p = m_cute.forward(prefill_ids, meta_p)
         tok0_cute = m_cute.greedy(h_cute_p[-1:])
         h_cute_d1 = m_cute.forward(tok0_cute, meta_d1)

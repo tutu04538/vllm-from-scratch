@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--isolated", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--max-model-len", type=int, default=9216)
     p.add_argument("--max-requests", type=int, default=128)
-    p.add_argument("--prefill-token-budget", type=int, default=4096)
+    p.add_argument("--prefill-token-budget", type=int, default=2048)
     p.add_argument("--blocks", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.94)
     p.add_argument("--enforce-eager", action="store_true")

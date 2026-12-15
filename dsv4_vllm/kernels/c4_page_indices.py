@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-PAGE = 64
+DEFAULT_HISTORY_PAGE = 256
 
 
 @triton.jit
@@ -23,11 +23,11 @@ def _translate(logical, pages, available, ids, lengths,
     tl.store(lengths + row, length)
 
 
-def c4_page_indices(logical, pages, available, max_len):
+def c4_page_indices(logical, pages, available, max_len, page_size: int = DEFAULT_HISTORY_PAGE):
     ids = torch.empty(logical.shape, dtype=torch.int32, device=logical.device)
     lengths = torch.empty_like(available)
     _translate[(len(logical),)](
         logical, pages, available, ids, lengths, *logical.stride(), *pages.stride(),
-        max_len, PAGE, 512,
+        max_len, page_size, 512,
     )
     return ids, lengths

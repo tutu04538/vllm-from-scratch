@@ -53,7 +53,7 @@ class Scheduler:
         self.waiting: deque[Request] = deque()
         self.finished_req_ids: set[str] = set()
         self.num_preemptions = 0
-        self._last_block_ids: dict[str, tuple[int, ...]] = {}
+        self._last_block_ids: dict[str, tuple[tuple[int, ...], ...]] = {}
 
     def has_unfinished_requests(self) -> bool:
         return bool(self.requests)
@@ -94,7 +94,7 @@ class Scheduler:
         token_budget = self.max_num_batched_tokens
         scheduled_new: list[NewRequestData] = []
         cached_ids: list[str] = []
-        cached_new_blocks: dict[str, tuple[int, ...]] = {}
+        cached_new_blocks: dict[str, tuple[tuple[int, ...], ...]] = {}
         cached_computed: dict[str, int] = {}
         resumed: set[str] = set()
         num_scheduled_tokens: dict[str, int] = {}
@@ -114,7 +114,7 @@ class Scheduler:
             if (
                 self.num_spec_tokens > 0
                 and req.spec_token_ids
-                and not self.async_scheduling
+                and req.num_output_placeholders == 0
                 and req.num_computed_tokens == req.num_tokens - 1
             ):
                 room = min(
@@ -205,7 +205,11 @@ class Scheduler:
                 + len(spec_decode_tokens.get(req_id, ()))
             )
             req.is_prefill_chunk = req.num_computed_tokens < target
-            if self.async_scheduling and not req.is_prefill_chunk:
+            if (
+                self.async_scheduling
+                and self.num_spec_tokens == 0
+                and not req.is_prefill_chunk
+            ):
                 req.num_output_placeholders += 1
 
         finished = self.finished_req_ids
@@ -268,10 +272,28 @@ class Scheduler:
                 if rejected:
                     req.num_computed_tokens -= rejected
 
+            # Immediately recycle out-of-window sliding blocks back to the unified BlockPool
+            # once committed_pos is finalized (safe for both AsyncScheduler and DSpark rollback).
+            if finish_status is None:
+                safe_pos = max(0, req.num_computed_tokens - (1 if self.async_scheduling else 0))
+                if self.kv_cache_manager.remove_skipped_blocks(req_id, safe_pos):
+                    self._last_block_ids.pop(req_id, None)
+
             reason = None if finish_status is None else finish_status.value
             deltas.append(RequestOutputDelta(req_id, committed, reason))
             if finish_status is not None:
                 to_finish.append((req_id, finish_status))
+
+        # Also recycle sliding-window blocks right after non-final chunked prefill chunks
+        # so multi-chunk long prompts (e.g. 4K+) only hold O(window) SWA/state blocks.
+        for req_id in scheduler_output.num_scheduled_tokens:
+            if req_id in model_runner_output.req_id_to_index:
+                continue
+            req = self.requests.get(req_id)
+            if req is not None and self.kv_cache_manager.remove_skipped_blocks(
+                req_id, req.num_computed_tokens
+            ):
+                self._last_block_ids.pop(req_id, None)
 
         for req_id, status in to_finish:
             self.finish_requests([req_id], status)

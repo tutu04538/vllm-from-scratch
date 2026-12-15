@@ -18,7 +18,7 @@ from dsv4_vllm.config import (
     VllmConfig,
 )
 from dsv4_vllm.distributed.parallel_state import GroupCoordinator
-from dsv4_vllm.model_executor.models.deepseek_v4.layout import CacheLayout
+from dsv4_vllm.v1.kv_cache_interface import build_deepseek_v4_kv_cache_groups
 
 MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
 
@@ -67,10 +67,10 @@ def test_group_coordinator_single_rank_helpers():
     assert ep8.local_expert_range(256) == range(96, 128)
 
 
-def test_cache_layout_bounds():
-    layout = CacheLayout(blocks=8192, max_requests=128, max_len=9216, max_batch_tokens=2048)
-    assert layout.swa_pages == 1 + 3 * 128 + 32
-    assert layout.c4_state_pages == 1 + 2 * 128 + 256
-    assert layout.c128_state_pages == 1 + 16 * 128 + 256
-    sizes = layout.sizes([0, 0, 4, 128])
-    assert all(v > 0 for v in sizes.values())
+def test_hybrid_kv_cache_groups():
+    ratios = [0, 0] + [4] * 21 + [128] * 20
+    groups, bytes_per_block, n_main, n_aux, n_c128_kv, split_idx = build_deepseek_v4_kv_cache_groups(ratios)
+    assert len(groups) == 5
+    assert [g.name for g in groups] == ["swa_lo", "swa_hi", "full_history", "c4_state", "c128_state"]
+    assert n_main == 22 and n_aux == 21 and n_c128_kv == 20 and split_idx == 22
+    assert bytes_per_block > 0

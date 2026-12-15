@@ -1,62 +1,100 @@
-"""Hybrid KV cache coordinator and manager mirroring `vllm/v1/core/kv_cache_coordinator.py`
+"""Hybrid KV cache coordinator & manager mirroring `vllm/v1/core/kv_cache_coordinator.py`
 and `vllm/v1/core/kv_cache_manager.py`.
 
-DeepSeek-V4 uses 3 hybrid attention cache groups (SWA-128, C4 compressed, C128 compressed)
-driven from a unified logical 64-token block pool; `HybridKVCacheCoordinator` tracks
-logical block allocation while exposing the exact `CacheLayout` physical page capacities
-for the SWA/C4/C128/History pools owned by MRV2 `BlockTables`.
+All 5 DeepSeek-V4 hybrid cache groups (`swa_lo`, `swa_hi`, `full_history`, `c4_state`,
+`c128_state`) share ONE unified physical `BlockPool`. Sliding-window managers immediately
+return out-of-window blocks to the shared `BlockPool` upon step commit (`update_from_output`),
+eliminating all legacy static `CacheLayout` reservation formulas and worker-side allocators.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil
 
-from ...model_executor.models.deepseek_v4.layout import PAGE, CacheLayout
+from ..kv_cache_interface import (
+    FULL_HISTORY_BLOCK_SIZE,
+    SWA_WINDOW,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    build_deepseek_v4_kv_cache_groups,
+)
 from ..request import Request
 from .block_pool import BlockPool, KVCacheBlock
+from .single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
+
+
+def _swa_retain_from(pos: int) -> int:
+    return max(0, pos + 1 - SWA_WINDOW)
+
+
+def _c4_retain_from(pos: int) -> int:
+    return max(0, (pos // 4 - 1) * 4)
+
+
+def _c128_retain_from(pos: int) -> int:
+    return (pos // 128) * 128
 
 
 @dataclass(frozen=True)
 class KVCacheBlocks:
-    """Allocated logical blocks for one request (matches vLLM `KVCacheBlocks` interface)."""
+    """Per-group allocated physical blocks for one request (matches vLLM V1 `KVCacheBlocks`)."""
 
-    blocks: tuple[KVCacheBlock, ...]
+    blocks: tuple[tuple[KVCacheBlock, ...], ...]
 
-    def get_block_ids(self) -> tuple[list[int], ...]:
-        return ([b.block_id for b in self.blocks],)
+    def get_block_ids(self) -> tuple[tuple[int, ...], ...]:
+        return tuple(tuple(b.block_id for b in grp) for grp in self.blocks)
 
 
 class HybridKVCacheCoordinator:
-    """Coordinates logical KV block allocation across DeepSeek-V4's hybrid attention groups."""
+    """Coordinates 5 `SingleTypeKVCacheManager`s sharing ONE unified `BlockPool`."""
 
     def __init__(
         self,
         block_pool: BlockPool,
-        block_size: int,
+        kv_cache_groups: tuple[KVCacheGroupSpec, ...],
         max_model_len: int,
-        max_num_seqs: int,
-        max_num_batched_tokens: int,
     ) -> None:
         self.block_pool = block_pool
-        self.block_size = block_size
+        self.kv_cache_groups = kv_cache_groups
         self.max_model_len = max_model_len
-        self.layout = CacheLayout(
-            blocks=block_pool.num_gpu_blocks,
-            max_requests=max_num_seqs,
-            max_len=max_model_len,
-            max_batch_tokens=max_num_batched_tokens,
-        )
-        self.req_to_blocks: dict[str, list[KVCacheBlock]] = {}
+
+        retain_fns = {
+            "swa_lo": _swa_retain_from,
+            "swa_hi": _swa_retain_from,
+            "c4_state": _c4_retain_from,
+            "c128_state": _c128_retain_from,
+        }
+        managers: list[SingleTypeKVCacheManager] = []
+        for grp in kv_cache_groups:
+            spec = grp.kv_cache_spec
+            active = len(grp.layer_names) > 0
+            if isinstance(spec, SlidingWindowSpec):
+                managers.append(
+                    SlidingWindowManager(
+                        spec,
+                        block_pool,
+                        retain_fns[grp.name],
+                        active=active,
+                    )
+                )
+            else:
+                managers.append(FullAttentionManager(spec, block_pool, active=active))
+        self.single_type_managers: tuple[SingleTypeKVCacheManager, ...] = tuple(managers)
 
     def get_num_free_blocks(self) -> int:
         return self.block_pool.get_num_free_blocks()
 
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        return KVCacheBlocks(tuple(self.req_to_blocks.get(request_id, ())))
+        return KVCacheBlocks(
+            tuple(tuple(m.get_blocks(request_id)) for m in self.single_type_managers)
+        )
 
-    def get_block_ids(self, request_id: str) -> tuple[int, ...]:
-        return tuple(b.block_id for b in self.req_to_blocks.get(request_id, ()))
+    def get_block_ids(self, request_id: str) -> tuple[tuple[int, ...], ...]:
+        return tuple(m.get_block_ids(request_id) for m in self.single_type_managers)
 
     def allocate_slots(
         self,
@@ -65,45 +103,70 @@ class HybridKVCacheCoordinator:
         *,
         reserve_full_history: bool = False,
     ) -> KVCacheBlocks | None:
-        existing = self.req_to_blocks.get(request.request_id, [])
+        req_id = request.request_id
         end_pos = request.num_computed_tokens + num_new_tokens
-        fit_pos = max(end_pos, request.num_tokens) if reserve_full_history else end_pos
-        needed_total_for_fit = ceil(fit_pos / self.block_size)
-        if needed_total_for_fit > len(existing) + self.block_pool.get_num_free_blocks():
+        fit_pos = max(end_pos, request.num_tokens) if reserve_full_history else None
+
+        total_needed = sum(
+            m.get_num_blocks_needed(req_id, end_pos, fit_pos=fit_pos)
+            for m in self.single_type_managers
+        )
+        if total_needed > self.block_pool.get_num_free_blocks():
             return None
-        needed_now = ceil(end_pos / self.block_size)
-        missing = needed_now - len(existing)
-        if missing > 0:
-            new_blocks = self.block_pool.get_new_blocks(missing)
-            self.req_to_blocks.setdefault(request.request_id, []).extend(new_blocks)
-        return self.get_blocks(request.request_id)
+
+        for m in self.single_type_managers:
+            m.allocate_new_blocks(req_id, end_pos)
+        return self.get_blocks(req_id)
+
+    def remove_skipped_blocks(self, request_id: str, committed_pos: int) -> bool:
+        """Immediately recycle out-of-window blocks back to the unified `BlockPool`."""
+        changed = False
+        for m in self.single_type_managers:
+            if m.remove_skipped_blocks(request_id, committed_pos):
+                changed = True
+        return changed
 
     def free(self, request_id: str) -> None:
-        blocks = self.req_to_blocks.pop(request_id, None)
-        if blocks:
-            self.block_pool.free_blocks(blocks)
+        for m in self.single_type_managers:
+            m.free(request_id)
+
+    def statistics(self) -> dict[str, int]:
+        usable = self.block_pool.num_gpu_blocks - 1
+        free = self.block_pool.get_num_free_blocks()
+        return {
+            "num_gpu_blocks": usable,
+            "num_free_blocks": free,
+            "num_used_blocks": usable - free,
+        }
 
 
 class KVCacheManager:
-    """High-level KV cache manager mirroring `vllm/v1/core/kv_cache_manager.py`."""
+    """High-level vLLM V1 KV cache manager backed by one unified `BlockPool`."""
 
     def __init__(
         self,
         num_gpu_blocks: int,
         max_model_len: int,
-        max_num_seqs: int,
-        max_num_batched_tokens: int,
-        block_size: int = PAGE,
+        max_num_seqs: int = 128,
+        max_num_batched_tokens: int = 2048,
+        *,
+        kv_cache_groups: tuple[KVCacheGroupSpec, ...] | None = None,
+        compress_ratios: list[int] | None = None,
+        block_size: int = FULL_HISTORY_BLOCK_SIZE,
     ) -> None:
+        if kv_cache_groups is None:
+            ratios = compress_ratios if compress_ratios is not None else ([0, 0] + [4] * 21 + [128] * 20)
+            kv_cache_groups, *_ = build_deepseek_v4_kv_cache_groups(ratios)
         self.block_pool = BlockPool(num_gpu_blocks, reserve_null_block=True)
+        self.kv_cache_groups = kv_cache_groups
         self.coordinator = HybridKVCacheCoordinator(
             self.block_pool,
-            block_size=block_size,
+            kv_cache_groups=kv_cache_groups,
             max_model_len=max_model_len,
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
         )
         self.block_size = block_size
+        self.max_num_seqs = max_num_seqs
+        self.max_num_batched_tokens = max_num_batched_tokens
 
     def num_free_blocks(self) -> int:
         return self.coordinator.get_num_free_blocks()
@@ -119,10 +182,13 @@ class KVCacheManager:
             request, num_new_tokens, reserve_full_history=reserve_full_history
         )
 
+    def remove_skipped_blocks(self, request_id: str, committed_pos: int) -> bool:
+        return self.coordinator.remove_skipped_blocks(request_id, committed_pos)
+
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
         return self.coordinator.get_blocks(request_id)
 
-    def get_block_ids(self, request_id: str) -> tuple[int, ...]:
+    def get_block_ids(self, request_id: str) -> tuple[tuple[int, ...], ...]:
         return self.coordinator.get_block_ids(request_id)
 
     def free(self, request: Request | str) -> None:

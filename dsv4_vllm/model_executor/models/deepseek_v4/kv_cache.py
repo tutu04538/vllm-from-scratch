@@ -1,7 +1,12 @@
-"""Paged KV tensors and per-step AttentionMetadata for DeepSeek-V4 SM120 sparse MLA.
+"""Unified physical KV cache pool & per-step AttentionMetadata for DeepSeek-V4 SM120 MLA.
 
-Mirrors vLLM V1's `AttentionMetadata` + per-layer KV cache tensors in
-`vllm/v1/attention/backends/` and `vllm/models/deepseek_v4/nvidia/`.
+Mirrors vLLM V1's shared-tensor hybrid KV pool (`vllm/v1/core/kv_cache_utils.py` +
+`vllm/models/deepseek_v4/compressor.py`):
+- Allocates ONE unified physical pool indexed by `block_id in [0, num_blocks)`
+- All 5 hybrid groups (`swa_lo`, `swa_hi`, `full_history`, `c4_state`, `c128_state`)
+  alias the same physical storage via zero-copy views (100% contiguous for FlashInfer/DeepGEMM
+  KV/Indexer tensors; strided float32 views for Triton/CuTe compressor states)
+- Zero cross-`block_id` aliasing: each `block_id` is owned by at most ONE group at any instant.
 """
 
 from __future__ import annotations
@@ -15,105 +20,196 @@ import torch.nn.functional as F
 from ....kernels.c4_page_indices import c4_page_indices
 from ....kernels.fused_indexer_q import fused_indexer_q_rope_quant
 from ....kernels.stable_c4_topk import stable_c4_topk
-from .layout import HISTORY_PAGE, PAGE, STATE_PAGE, SWA_WINDOW, CacheLayout
+from ....v1.kv_cache_interface import (
+    AUX_PAGE_BYTES,
+    C4_STATE_BLOCK_SIZE,
+    C128_KV_PAGE_BYTES,
+    C128_STATE_BLOCK_SIZE,
+    FULL_HISTORY_BLOCK_SIZE,
+    MAIN_PAGE_BYTES,
+    SWA_BLOCK_SIZE,
+    SWA_WINDOW,
+    KVCacheConfig,
+    build_deepseek_v4_kv_cache_groups,
+)
+
+STATE_BLOCK_SIZES = {4: C4_STATE_BLOCK_SIZE, 128: C128_STATE_BLOCK_SIZE}
 
 
 class PagedKVTensor:
-    """Physical FP8 sparse-MLA KV pages including the SM120 8-byte scale footer (584 B/slot)."""
+    """Zero-copy view over contiguous FP8 sparse-MLA physical KV pages (584 B/slot)."""
 
-    def __init__(self, capacity_slots: int, page_size: int, device: torch.device) -> None:
+    def __init__(self, data: torch.Tensor, page_size: int) -> None:
         self.page_size = page_size
-        self.data = torch.zeros(
-            max(1, math.ceil(capacity_slots / page_size)),
-            page_size,
-            584,
-            dtype=torch.uint8,
-            device=device,
-        )
+        self.data = data
 
 
 class LayerKVCache:
-    """All physical cache tensors owned by one DeepSeek-V4 decoder layer."""
+    """Zero-copy per-layer views into the shared `UnifiedKVCachePool`."""
 
-    def __init__(self, layout: CacheLayout, compress_ratio: int, device: torch.device) -> None:
+    def __init__(
+        self,
+        *,
+        swa_group: int,
+        swa_data: torch.Tensor,
+        compress_ratio: int,
+        compressed: PagedKVTensor | None = None,
+        pool_states: dict[str, torch.Tensor] | None = None,
+        index_pages: torch.Tensor | None = None,
+    ) -> None:
+        self.swa_group = swa_group
         self.compress_ratio = compress_ratio
-        self.swa = PagedKVTensor(layout.swa_pages * PAGE, PAGE, device)
-        self.compressed: PagedKVTensor | None = None
-        self.pool_states: dict[str, torch.Tensor] = {}
-        self.index_pages: torch.Tensor | None = None
-        if compress_ratio == 4:
-            self.compressed = PagedKVTensor(layout.blocks * 16, 64, device)
-            self.pool_states["attn.compressor"] = torch.zeros(
-                layout.c4_state_pages,
-                STATE_PAGE,
-                2048,
-                device=device,
-                dtype=torch.float32,
+        self.swa = PagedKVTensor(swa_data, SWA_BLOCK_SIZE)
+        self.compressed = compressed
+        self.pool_states: dict[str, torch.Tensor] = pool_states or {}
+        self.index_pages = index_pages
+
+
+class UnifiedKVCachePool:
+    """Single physical GPU pool backing all 5 hybrid KV cache groups via zero-copy views."""
+
+    def __init__(
+        self,
+        num_blocks: int,
+        compress_ratios: list[int],
+        device: torch.device,
+    ) -> None:
+        (
+            groups,
+            bytes_per_block,
+            n_main,
+            n_aux,
+            n_c128_kv,
+            split_idx,
+        ) = build_deepseek_v4_kv_cache_groups(compress_ratios)
+        self.config = KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_groups=groups,
+            bytes_per_block=bytes_per_block,
+            n_main_planes=n_main,
+            n_aux_planes=n_aux,
+            n_c128_kv_planes=n_c128_kv,
+            swa_split_idx=split_idx,
+        )
+        self.device = device
+        self.main_pool = torch.zeros(
+            (n_main, num_blocks, MAIN_PAGE_BYTES), dtype=torch.uint8, device=device
+        )
+        self.aux_pool = (
+            torch.zeros((n_aux, num_blocks, AUX_PAGE_BYTES), dtype=torch.uint8, device=device)
+            if n_aux > 0
+            else None
+        )
+        self.c128_kv_pool = (
+            torch.zeros(
+                (n_c128_kv, num_blocks, C128_KV_PAGE_BYTES), dtype=torch.uint8, device=device
             )
-            self.pool_states["attn.indexer.compressor"] = torch.zeros(
-                layout.c4_state_pages,
-                STATE_PAGE,
-                512,
-                device=device,
-                dtype=torch.float32,
+            if n_c128_kv > 0
+            else None
+        )
+
+        # Build zero-copy per-layer views
+        main_f32_stride0 = MAIN_PAGE_BYTES // 4  # 9,344 float32 elems
+        aux_f32_stride0 = AUX_PAGE_BYTES // 4    # 2,112 float32 elems
+        layer_caches: list[LayerKVCache] = []
+        c4_idx = 0
+        c128_idx = 0
+        for i, ratio in enumerate(compress_ratios):
+            if i < split_idx:
+                swa_group = 0
+                swa_data = self.main_pool[i].view(num_blocks, SWA_BLOCK_SIZE, 584)
+            else:
+                swa_group = 1
+                swa_data = self.main_pool[i - split_idx].view(num_blocks, SWA_BLOCK_SIZE, 584)
+
+            compressed: PagedKVTensor | None = None
+            pool_states: dict[str, torch.Tensor] = {}
+            index_pages: torch.Tensor | None = None
+
+            if ratio == 4:
+                assert self.aux_pool is not None
+                # 64 compressed slots per 256-token history block -> [num_blocks, 64, 584] contiguous!
+                compressed = PagedKVTensor(
+                    self.main_pool[c4_idx].view(num_blocks, 64, 584), 64
+                )
+                index_pages = self.aux_pool[c4_idx].view(num_blocks, 64, 132)
+                pool_states["attn.compressor"] = (
+                    self.main_pool[c4_idx]
+                    .view(torch.float32)
+                    .as_strided((num_blocks, C4_STATE_BLOCK_SIZE, 2048), (main_f32_stride0, 2048, 1))
+                )
+                pool_states["attn.indexer.compressor"] = (
+                    self.aux_pool[c4_idx]
+                    .view(torch.float32)
+                    .as_strided((num_blocks, C4_STATE_BLOCK_SIZE, 512), (aux_f32_stride0, 512, 1))
+                )
+                c4_idx += 1
+            elif ratio == 128:
+                assert self.c128_kv_pool is not None
+                compressed = PagedKVTensor(
+                    self.c128_kv_pool[c128_idx].view(num_blocks, 2, 584), 2
+                )
+                pool_states["attn.compressor"] = (
+                    self.main_pool[c128_idx]
+                    .view(torch.float32)
+                    .as_strided((num_blocks, C128_STATE_BLOCK_SIZE, 1024), (main_f32_stride0, 1024, 1))
+                )
+                c128_idx += 1
+
+            layer_caches.append(
+                LayerKVCache(
+                    swa_group=swa_group,
+                    swa_data=swa_data,
+                    compress_ratio=ratio,
+                    compressed=compressed,
+                    pool_states=pool_states,
+                    index_pages=index_pages,
+                )
             )
-            self.index_pages = torch.zeros(
-                layout.history_pages, 64, 132, dtype=torch.uint8, device=device
-            )
-        elif compress_ratio == 128:
-            self.compressed = PagedKVTensor(layout.history_pages * 2, 2, device)
-            self.pool_states["attn.compressor"] = torch.zeros(
-                layout.c128_state_pages,
-                STATE_PAGE,
-                1024,
-                device=device,
-                dtype=torch.float32,
-            )
+        self.layer_caches = layer_caches
+
+    def total_bytes(self) -> int:
+        total = self.main_pool.numel() * self.main_pool.element_size()
+        if self.aux_pool is not None:
+            total += self.aux_pool.numel() * self.aux_pool.element_size()
+        if self.c128_kv_pool is not None:
+            total += self.c128_kv_pool.numel() * self.c128_kv_pool.element_size()
+        return total
 
 
 class C4AuxStreams:
-    """Auxiliary CUDA streams overlapping C4 main/indexer compression with QKV projection."""
+    """Two auxiliary CUDA streams overlapping C4 indexer weights/compressor with QKV."""
 
     def __init__(self, device: torch.device) -> None:
-        self.compressor = torch.cuda.Stream(device)
-        self.index_compressor = torch.cuda.Stream(device)
         self.weights = torch.cuda.Stream(device)
+        self.index_compressor = torch.cuda.Stream(device)
 
-    def project_and_compress(self, attn, x, attn_meta, cache, *, fp8_input=None):
+    def project_and_compress(
+        self, attn, x: torch.Tensor, attn_meta: AttentionMetadata, cache: LayerKVCache, *, fp8_input=None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         main = torch.cuda.current_stream(x.device)
-        ready = main.record_event()
-        self.compressor.wait_event(ready)
-        with torch.cuda.stream(self.compressor):
-            attn.compress_pool("attn.compressor", x, attn_meta, cache, 512)
-        self.index_compressor.wait_event(ready)
+        self.weights.wait_stream(main)
+        with torch.cuda.stream(self.weights):
+            weights = F.linear(x, attn.indexer_weights_proj)
+        self.index_compressor.wait_stream(main)
         with torch.cuda.stream(self.index_compressor):
             attn.compress_pool("attn.indexer.compressor", x, attn_meta, cache, 128)
-
-        weights = None
-        if attn_meta.long_index:
-            self.weights.wait_event(ready)
-            with torch.cuda.stream(self.weights):
-                weights = F.linear(x, attn.indexer_weights_proj)
-
         q, qr = attn.project_qkv(x, attn_meta, cache, fp8_input=fp8_input)
+        attn.compress_pool("attn.compressor", x, attn_meta, cache, 512)
         ids, lens = attn_meta.extra_indices(attn, x, qr, cache, weights=weights)
-        if not attn_meta.long_index:
-            main.wait_stream(self.index_compressor)
-        main.wait_stream(self.compressor)
+        main.wait_stream(self.index_compressor)
+        main.wait_stream(self.weights)
+        weights.record_stream(main)
         return q, ids, lens
 
 
 class AttentionMetadata:
-    """Shared per-step address translation and sparse-MLA index metadata across all 43 layers.
-
-    Mirrors vLLM V1 `AttentionMetadata` built once per forward pass in `GPUModelRunner`.
-    """
+    """Per-step shared attention metadata built from the 5 MRV2 GPU block tables."""
 
     def __init__(
         self,
         positions: torch.Tensor,
-        logical_block_tables: torch.Tensor,
-        cache_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        group_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         valid_mask: torch.Tensor,
         max_len: int,
         long_index: bool,
@@ -125,7 +221,6 @@ class AttentionMetadata:
         group_ep_all_gather: bool = False,
     ) -> None:
         self.pos = positions
-        self.tables = logical_block_tables
         self.valid = valid_mask
         self.max_len = max_len
         self.long_index = long_index
@@ -135,42 +230,53 @@ class AttentionMetadata:
         self.fuse_c4_page_indices = fuse_c4_page_indices
         self.group_ep_all_gather = group_ep_all_gather
 
+        swa_lo, swa_hi, history_table, c4_state, c128_state = group_tables
+        self.history_table = history_table
+        self.tables = history_table
+        self.index_table = history_table
+
         dev = positions.device
         num_tokens = len(positions)
         self.rows = torch.arange(num_tokens, device=dev, dtype=torch.int32)
-        self.current_page = (
-            logical_block_tables.gather(1, (positions // PAGE)[:, None]).flatten().long()
-        )
-        swa, c4, c128, self.index_table = cache_tables
-        swa_page = swa.gather(1, (positions // PAGE)[:, None]).flatten().long()
-        self.slots = torch.where(valid_mask, swa_page * PAGE + positions % PAGE, -1)
-        self.index_stride = math.ceil(max_len / HISTORY_PAGE) * 64
-        self.state_tables = {4: c4, 128: c128}
-        self.state_slots = {
-            ratio: torch.where(
-                valid_mask,
-                table.gather(1, (positions // STATE_PAGE)[:, None]).flatten().long()
-                * STATE_PAGE
-                + positions % STATE_PAGE,
-                -1,
-            )
-            for ratio, table in self.state_tables.items()
-        }
+        self.index_stride = math.ceil(max_len / FULL_HISTORY_BLOCK_SIZE) * 64
 
         width = SWA_WINDOW
         self.swa_lengths = torch.where(
             valid_mask, (positions + 1).clamp_max(width), 0
         ).int()
         off = torch.arange(width, device=dev)
-        logical = (positions + 1 - width).clamp_min(0)[:, None] + off
-        p = swa.gather(1, (logical // PAGE).clamp_max(swa.size(1) - 1)).long()
-        self.swa = (
-            (p * PAGE + logical % PAGE)
-            .masked_fill(off >= self.swa_lengths[:, None], -1)
-            .int()
-        )
+        logical_swa = (positions + 1 - width).clamp_min(0)[:, None] + off
 
-        # Shared across all layers in this step (metadata reuse optimization).
+        swa_slots: list[torch.Tensor] = []
+        swa_indices: list[torch.Tensor] = []
+        for swa_tbl in (swa_lo, swa_hi):
+            cur_blk = (positions // SWA_BLOCK_SIZE).clamp_max(swa_tbl.size(1) - 1)
+            swa_page = swa_tbl.gather(1, cur_blk[:, None]).flatten().long()
+            swa_slots.append(
+                torch.where(valid_mask, swa_page * SWA_BLOCK_SIZE + positions % SWA_BLOCK_SIZE, -1)
+            )
+            p = swa_tbl.gather(
+                1, (logical_swa // SWA_BLOCK_SIZE).clamp_max(swa_tbl.size(1) - 1)
+            ).long()
+            swa_indices.append(
+                (p * SWA_BLOCK_SIZE + logical_swa % SWA_BLOCK_SIZE)
+                .masked_fill(off >= self.swa_lengths[:, None], -1)
+                .int()
+            )
+        self.swa_slots = (swa_slots[0], swa_slots[1])
+        self.swa_indices = (swa_indices[0], swa_indices[1])
+
+        self.state_tables = {4: c4_state, 128: c128_state}
+        self.state_slots = {}
+        for ratio, table in self.state_tables.items():
+            bs = STATE_BLOCK_SIZES[ratio]
+            blk_col = (positions // bs).clamp_max(table.size(1) - 1)
+            self.state_slots[ratio] = torch.where(
+                valid_mask,
+                table.gather(1, blk_col[:, None]).flatten().long() * bs + positions % bs,
+                -1,
+            )
+
         self._compressed_slots: dict[tuple[int, int], torch.Tensor] = {}
         self._static_extra: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.prepared: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -193,16 +299,10 @@ class AttentionMetadata:
         if cached is not None:
             return cached
         pos = self.pos
-        if ratio == 4 and dim == 512:
-            slots = self.current_page * 16 + (pos % PAGE) // 4
-        else:
-            page = (
-                self.index_table.gather(1, (pos // HISTORY_PAGE)[:, None])
-                .flatten()
-                .long()
-            )
-            page_size = HISTORY_PAGE // ratio
-            slots = page * page_size + (pos % HISTORY_PAGE) // ratio
+        blk_col = (pos // FULL_HISTORY_BLOCK_SIZE).clamp_max(self.history_table.size(1) - 1)
+        page = self.history_table.gather(1, blk_col[:, None]).flatten().long()
+        page_size = FULL_HISTORY_BLOCK_SIZE // ratio  # 64 for C4 (kv & idx), 2 for C128
+        slots = page * page_size + (pos % FULL_HISTORY_BLOCK_SIZE) // ratio
         slots = torch.where(self.valid, slots, -1).long()
         self._compressed_slots[key] = slots
         return slots
@@ -263,13 +363,13 @@ class AttentionMetadata:
                 top = ordered[:, :512].sort(1).values.int()
                 logical = torch.where(available[:, None] > 512, top, col)
             if self.fuse_c4_page_indices:
-                return c4_page_indices(logical, self.tables, available, self.max_len)
+                return c4_page_indices(
+                    logical, self.history_table, available, self.max_len, FULL_HISTORY_BLOCK_SIZE
+                )
         lens = available.clamp_max(col.shape[1])
         last = ((logical.long() + 1) * r - 1).clamp(0, self.max_len - 1)
-        if r == 4:
-            page = self.tables.gather(1, last // PAGE)
-            ids = page * 16 + (last % PAGE) // r
-        else:
-            page = self.index_table.gather(1, last // HISTORY_PAGE)
-            ids = page * 2 + (last % HISTORY_PAGE) // r
+        blk_col = (last // FULL_HISTORY_BLOCK_SIZE).clamp_max(self.history_table.size(1) - 1)
+        page = self.history_table.gather(1, blk_col)
+        slots_per_page = FULL_HISTORY_BLOCK_SIZE // r  # 64 for C4, 2 for C128
+        ids = page * slots_per_page + (last % FULL_HISTORY_BLOCK_SIZE) // r
         return ids.masked_fill(col >= lens[:, None], -1).int(), lens

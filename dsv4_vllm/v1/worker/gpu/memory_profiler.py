@@ -1,13 +1,17 @@
-"""GPU memory profiling & KV block auto-sizing mirroring `vllm/v1/worker/gpu_worker.py`."""
+"""GPU memory profiling & unified KV block sizing mirroring `vllm/v1/worker/gpu_worker.py`.
+
+Runs an actual `profile_run()` dummy forward at `max_num_batched_tokens` over a temporary
+2-block `UnifiedKVCachePool` to measure real peak activation + DeepGEMM scratch memory via
+`torch.cuda.max_memory_allocated()`, eliminating all hand-tuned activation heuristics.
+"""
 
 from __future__ import annotations
-
-from math import ceil
 
 import torch
 import torch.distributed as dist
 
-from ....model_executor.models.deepseek_v4.layout import PAGE, CacheLayout
+from ....model_executor.models.deepseek_v4.kv_cache import AttentionMetadata
+from ...kv_cache_interface import build_deepseek_v4_kv_cache_groups
 
 GIB = 1024**3
 
@@ -23,8 +27,46 @@ def memory_snapshot(device: torch.device) -> dict[str, int]:
     }
 
 
-def _profile_blocks(max_len: int, width: int) -> int:
-    return ceil(max(max_len, width) / PAGE) + 1
+@torch.inference_mode()
+def profile_run_peak_activation(
+    model,
+    prefill_token_budget: int,
+    device: torch.device,
+) -> int:
+    """Run a real dummy forward at `prefill_token_budget` on a 2-block dummy KV pool."""
+    # Allocate a minimal 2-block dummy pool (~2 MiB) so all attention/compressor writes land safely on block 0.
+    model.allocate_kv_caches(num_blocks=2)
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    before_alloc = torch.cuda.memory_allocated(device)
+    torch.cuda.reset_peak_memory_stats(device)
+
+    tp_size = max(1, model.vllm_config.parallel_config.tensor_parallel_size)
+    n = ((max(1, prefill_token_budget) + tp_size - 1) // tp_size) * tp_size
+    dummy_ids = torch.zeros(n, dtype=torch.int32, device=device)
+    dummy_pos = torch.zeros(n, dtype=torch.int64, device=device)
+    dummy_valid = torch.ones(n, dtype=torch.bool, device=device)
+    dummy_tbl = torch.zeros((n, 2), dtype=torch.int32, device=device)
+    dummy_scratch = torch.empty((n, 512), dtype=torch.float32, device=device)
+    meta = AttentionMetadata(
+        positions=dummy_pos,
+        group_tables=(dummy_tbl, dummy_tbl, dummy_tbl, dummy_tbl, dummy_tbl),
+        valid_mask=dummy_valid,
+        max_len=model.max_len,
+        long_index=False,
+        compress_scratch=dummy_scratch,
+        fuse_c4_page_indices=False,
+    )
+    hidden = model.forward(dummy_ids, meta)
+    _ = model.greedy(hidden[:1])
+    torch.cuda.synchronize(device)
+    peak_alloc = torch.cuda.max_memory_allocated(device)
+    peak_activation = max(0, peak_alloc - before_alloc)
+
+    del hidden, meta, dummy_ids, dummy_pos, dummy_valid, dummy_tbl, dummy_scratch
+    model.free_kv_caches()
+    torch.cuda.empty_cache()
+    return peak_activation
 
 
 def determine_available_kv_blocks(
@@ -36,79 +78,60 @@ def determine_available_kv_blocks(
     prefill_token_budget: int = 2048,
     fixed_blocks: int | None = None,
 ) -> tuple[int, dict]:
-    """Determine maximum KV block count fitting within `utilization` across all ranks."""
+    """Measure real peak activation via `profile_run()` and size unified `BlockPool`."""
     device = model.device
-    mc = model.vllm_config.model_config
-    ratios = [mc.compress_ratios[layer.layer_idx] for layer in model.model.layers]
-    max_requests = model.max_requests
-    width = max(prefill_token_budget, max_requests)
+    ratios = model.layer_compress_ratios()
+    _, bytes_per_block, *_ = build_deepseek_v4_kv_cache_groups(ratios)
 
     if fixed_blocks is not None:
         return fixed_blocks, {
             "blocks": fixed_blocks,
             "mode": "fixed",
+            "bytes_per_block": bytes_per_block,
             "initial": initial_snapshot,
         }
 
+    # Measure real peak activation memory via dummy forward (exact vLLM V1 profile_run!)
+    peak_activation = profile_run_peak_activation(model, prefill_token_budget, device)
+
     torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats(device)
+    cur = memory_snapshot(device)
     total = initial_snapshot["total"]
     budget = int(total * utilization) if budget_gib is None else int(budget_gib * GIB)
     baseline_other = initial_snapshot["device_used"] - initial_snapshot["reserved"]
-    probe_blocks = _profile_blocks(model.max_len, width)
+    non_kv_used = cur["device_used"] - baseline_other
 
-    # Exact CacheLayout byte accounting via binary search (CacheLayout size is concave
-    # in `blocks`, so linear slope interpolation over-allocates in the mid-range and
-    # under-allocates near the floor).
-    def _layout_bytes(n_blocks: int) -> int:
-        return sum(
-            CacheLayout(n_blocks, max_requests, model.max_len, width)
-            .sizes(ratios)
-            .values()
-        )
-
-    low_layout = CacheLayout(probe_blocks, max_requests, model.max_len, width)
-    low_bytes = _layout_bytes(probe_blocks)
-    max_blocks = low_layout.max_blocks
-
-    cur = memory_snapshot(device)
-    # Reserve activation headroom (~0.6 GiB inside budget, matching vLLM peak activation
-    # profiling) while guaranteeing at least 2.4 GiB total headroom below physical VRAM
-    # for CUDA graph capture + NCCL/allocator slack.
-    act_headroom_gib = 0.6 + 0.25 * max(0.0, (prefill_token_budget - 2048) / 1024.0)
+    # Reserve measured peak activation + modest CUDA-Graph pool cushion (1.2 GiB total below
+    # physical VRAM; any unreserved VRAM outside `utilization` already counts toward graphs!).
     unreserved_vram = max(0, total - budget)
-    capture_headroom = max(int(act_headroom_gib * GIB), int((1.8 + act_headroom_gib) * GIB) - unreserved_vram)
-    used_now = cur["device_used"] - baseline_other + capture_headroom
-    available_for_kv = max(0, budget - used_now)
-
-    selected = probe_blocks
-    if available_for_kv >= low_bytes:
-        lo, hi = probe_blocks, max_blocks
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if _layout_bytes(mid) <= available_for_kv:
-                lo = mid
-            else:
-                hi = mid - 1
-        selected = lo
-    selected_bytes = _layout_bytes(selected)
-    bytes_per_block = selected_bytes / max(1, selected)
+    graph_cushion_inside_budget = max(0, int(1.6 * GIB) - unreserved_vram)
+    available_for_kv = max(
+        0, budget - non_kv_used - peak_activation - graph_cushion_inside_budget
+    )
+    selected = available_for_kv // bytes_per_block
 
     if dist.is_initialized():
         t = torch.tensor([selected], dtype=torch.int64, device=device)
         dist.all_reduce(t, op=dist.ReduceOp.MIN)
         selected = int(t.item())
 
-    if selected < probe_blocks:
+    min_blocks = 64
+    if selected < min_blocks:
         raise RuntimeError(
-            f"GPU memory budget does not fit minimum {probe_blocks}-block profile "
-            f"(available_for_kv={available_for_kv / GIB:.2f}GiB, budget={budget / GIB:.2f}GiB)"
+            f"GPU memory budget fits only {selected} unified KV blocks (< {min_blocks}): "
+            f"available_for_kv={available_for_kv / GIB:.2f}GiB, "
+            f"non_kv_used={non_kv_used / GIB:.2f}GiB, "
+            f"peak_activation={peak_activation / GIB:.2f}GiB, "
+            f"budget={budget / GIB:.2f}GiB"
         )
+
     ledger = {
         "blocks": selected,
-        "mode": "auto",
+        "mode": "profile_run",
         "budget_gib": budget / GIB,
-        "used_before_kv_gib": (cur["device_used"] - baseline_other) / GIB,
+        "non_kv_used_gib": non_kv_used / GIB,
+        "peak_activation_gib": peak_activation / GIB,
+        "available_kv_gib": available_for_kv / GIB,
         "bytes_per_block": bytes_per_block,
     }
     return selected, ledger

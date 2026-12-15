@@ -43,7 +43,7 @@ class DSparkProposer:
         self.spec_config = spec_config
         self.rejection_sampler = RejectionSampler()
         self.draft_probs: dict[str, torch.Tensor] = {}
-        self.pending_proposal: tuple[list[Any], torch.Tensor, torch.cuda.Event, float | None] | None = None
+        self.pending_proposal: tuple[list[Any], torch.Tensor, torch.cuda.Event, float | None, dict[int, torch.Tensor] | None] | None = None
 
     @property
     def max_batch(self) -> int:
@@ -65,12 +65,12 @@ class DSparkProposer:
         """Finish any non-blocking host copy of greedy proposals from the last step."""
         if self.pending_proposal is None:
             return 0.0
-        eligible, host, ready, started = self.pending_proposal
+        eligible, host, ready, started, probs_map = self.pending_proposal
         self.pending_proposal = None
         ready.synchronize()
         proposal_ms = (time.perf_counter() - started) * 1000.0 if started is not None else 0.0
         guesses = host.tolist()
-        for req, tokens in zip(eligible, guesses):
+        for idx_req, (req, tokens) in enumerate(zip(eligible, guesses)):
             limit = max(
                 0,
                 min(
@@ -79,6 +79,11 @@ class DSparkProposer:
                 ),
             )
             req.spec_token_ids = tokens[:limit]
+            if probs_map is not None:
+                if idx_req in probs_map and limit > 0:
+                    self.draft_probs[req.request_id] = probs_map[idx_req][:limit]
+                else:
+                    self.draft_probs.pop(req.request_id, None)
         return proposal_ms
 
     def clear_request(self, req_id: str) -> None:
@@ -148,6 +153,8 @@ class DSparkProposer:
                 )
             if dp_size > 1 and control_group is not None:
                 limit_t = torch.tensor([shared_limit], dtype=torch.long)
+                if dist.get_backend(control_group) == "nccl":
+                    limit_t = limit_t.to(runner.device)
                 dist.all_reduce(limit_t, op=dist.ReduceOp.MIN, group=control_group)
                 shared_limit = int(limit_t.item())
 
@@ -375,7 +382,7 @@ class DSparkProposer:
             retire[owners[offset]] = (start, start + count)
 
         # Retire SWA/C4/C128 pages strictly through the accepted prefix.
-        runner.block_tables.windows.retire(retire)
+        # Sliding-window block recycling is now handled by Scheduler's HybridKVCacheCoordinator.
         if not observed:
             self.draft.observe(
                 indices, [owners[i] for i in indices], [positions[i] for i in indices]
@@ -391,8 +398,9 @@ class DSparkProposer:
             sync = torch.tensor(
                 [len(eligible), int(local_stoch)],
                 dtype=torch.int64,
-                device=runner.device,
             )
+            if dist.get_backend(control_group) == "nccl":
+                sync = sync.to(runner.device)
             dist.all_reduce(sync, op=dist.ReduceOp.MAX, group=control_group)
             width, any_stoch = int(sync[0].item()), bool(sync[1].item())
         else:
@@ -411,12 +419,28 @@ class DSparkProposer:
             pos_ids = [r.num_computed_tokens for r in eligible] + [0] * pad
             max_len = scheduler.max_model_len
 
+            probs_map: dict[int, torch.Tensor] | None = None
             if any_stoch:
                 specs = [r.sampling_params for r in eligible] + [_GREEDY_PARAMS] * pad
                 gens = [generators.get(k) for k in keys] + [None] * pad
                 out_gpu, probs_map = self.draft.propose_stochastic(
                     owner_ids, anchor_ids, pos_ids, specs, gens, num_candidates=k_now
                 )
+            else:
+                out_gpu = self.draft.propose(
+                    owner_ids, anchor_ids, pos_ids, num_candidates=k_now
+                )
+
+            if (
+                self.draft.propose_host is not None
+                and width <= len(self.draft.propose_host)
+            ):
+                host = self.draft.propose_host[:width, :k_now]
+                host.copy_(out_gpu, non_blocking=True)
+                ready = torch.cuda.Event()
+                ready.record()
+                self.pending_proposal = (eligible, host, ready, started, probs_map)
+            else:
                 guesses = out_gpu.tolist()
                 if started is not None:
                     proposal_ms = (time.perf_counter() - started) * 1000.0
@@ -429,36 +453,11 @@ class DSparkProposer:
                         ),
                     )
                     req.spec_token_ids = tokens[:limit]
-                    if idx_req in probs_map and limit > 0:
-                        self.draft_probs[req.request_id] = probs_map[idx_req][:limit]
-                    else:
-                        self.draft_probs.pop(req.request_id, None)
-            else:
-                out_gpu = self.draft.propose(
-                    owner_ids, anchor_ids, pos_ids, num_candidates=k_now
-                )
-                if (
-                    self.draft.propose_host is not None
-                    and width <= len(self.draft.propose_host)
-                ):
-                    host = self.draft.propose_host[:width, :k_now]
-                    host.copy_(out_gpu, non_blocking=True)
-                    ready = torch.cuda.Event()
-                    ready.record()
-                    self.pending_proposal = (eligible, host, ready, started)
-                else:
-                    guesses = out_gpu.tolist()
-                    if started is not None:
-                        proposal_ms = (time.perf_counter() - started) * 1000.0
-                    for req, tokens in zip(eligible, guesses):
-                        limit = max(
-                            0,
-                            min(
-                                req.max_tokens - req.num_output_tokens - 1,
-                                max_len - req.num_tokens - 1,
-                            ),
-                        )
-                        req.spec_token_ids = tokens[:limit]
+                    if probs_map is not None:
+                        if idx_req in probs_map and limit > 0:
+                            self.draft_probs[req.request_id] = probs_map[idx_req][:limit]
+                        else:
+                            self.draft_probs.pop(req.request_id, None)
 
         return events, {
             "draft_verified": proposed,
@@ -500,9 +499,9 @@ class DSparkProposer:
                 for k, g in groups.items()
             )
             if dp_size > 1 and control_group is not None:
-                shape = torch.tensor(
-                    [len(source), int(prefill)], dtype=torch.int64, device=runner.device
-                )
+                shape = torch.tensor([len(source), int(prefill)], dtype=torch.int64)
+                if dist.get_backend(control_group) == "nccl":
+                    shape = shape.to(runner.device)
                 dist.all_reduce(shape, op=dist.ReduceOp.MAX, group=control_group)
                 width, mixed = int(shape[0].item()), bool(shape[1].item())
             else:
@@ -543,11 +542,9 @@ class DSparkProposer:
                 ):
                     next_rows[key] = i + 1
             if dp_size > 1 and control_group is not None:
-                stop = torch.tensor(
-                    [int(len(next_rows) != len(groups))],
-                    dtype=torch.int64,
-                    device=runner.device,
-                )
+                stop = torch.tensor([int(len(next_rows) != len(groups))], dtype=torch.int64)
+                if dist.get_backend(control_group) == "nccl":
+                    stop = stop.to(runner.device)
                 dist.all_reduce(stop, op=dist.ReduceOp.MAX, group=control_group)
                 if int(stop.item()):
                     break

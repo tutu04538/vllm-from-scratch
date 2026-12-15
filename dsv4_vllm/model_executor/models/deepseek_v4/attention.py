@@ -137,7 +137,7 @@ class DeepseekV4Attention(nn.Module):
     ) -> None:
         r = self.compress_ratio
         width = dim * (2 if r == 4 else 1)
-        state_page = 8
+        state_page = 4 if r == 4 else 8
         state = cache.pool_states[name]
         state_slots = attn_meta.state_slots[r]
         kv, score = torch.mm(
@@ -208,7 +208,7 @@ class DeepseekV4Attention(nn.Module):
             q,
             kv,
             cache.swa.data.flatten(1),
-            attn_meta.slots,
+            attn_meta.swa_slots[cache.swa_group],
             attn_meta.pos,
             self.trig,
             self.heads,
@@ -272,7 +272,7 @@ class DeepseekV4Attention(nn.Module):
         self.runner.run(
             q,
             cache.swa.data,
-            attn_meta.swa,
+            attn_meta.swa_indices[cache.swa_group],
             out,
             512**-0.5,
             topk_length=attn_meta.swa_lengths,

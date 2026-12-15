@@ -1,15 +1,13 @@
-"""DeepSeek-V4 model family mirroring `vllm/models/deepseek_v4/nvidia/`."""
+"""DeepSeek-V4-Flash-0731 model package."""
 
 from .attention import DeepseekV4Attention
 from .decoder_layer import DeepseekV4DecoderLayer, DeepseekV4MLP, DeepseekV4MoE
-from .kv_cache import AttentionMetadata, C4AuxStreams, LayerKVCache, PagedKVTensor
-from .layout import CacheLayout
+from .kv_cache import AttentionMetadata, C4AuxStreams, LayerKVCache, UnifiedKVCachePool
 from .model import DeepseekV4ForCausalLM, DeepseekV4Model
 
 __all__ = [
     "AttentionMetadata",
     "C4AuxStreams",
-    "CacheLayout",
     "DeepseekV4Attention",
     "DeepseekV4DecoderLayer",
     "DeepseekV4ForCausalLM",
@@ -17,5 +15,5 @@ __all__ = [
     "DeepseekV4MoE",
     "DeepseekV4Model",
     "LayerKVCache",
-    "PagedKVTensor",
+    "UnifiedKVCachePool",
 ]

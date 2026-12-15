@@ -15,8 +15,7 @@ from ...layers.layernorm import RMSNorm
 from ...layers.mhc import apply_hc_head
 from ...layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from .decoder_layer import DeepseekV4DecoderLayer
-from .kv_cache import AttentionMetadata, LayerKVCache
-from .layout import DEFAULT_PREFILL_TOKEN_BUDGET, CacheLayout
+from .kv_cache import AttentionMetadata, LayerKVCache, UnifiedKVCachePool
 from .weight_loader import load_layer_weights, load_top_level_tensor, load_weight_map
 
 
@@ -314,7 +313,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             vllm_config, device, layer_indices=layer_indices
         )
         self.lm_head = ParallelLMHead(mc.vocab_size, mc.hidden_size, device=device)
-        self.layout: CacheLayout | None = None
+        self.kv_pool: UnifiedKVCachePool | None = None
         self.kv_caches: list[LayerKVCache] = []
         self.audit: dict[str, list[str]] = {}
 
@@ -358,27 +357,34 @@ class DeepseekV4ForCausalLM(nn.Module):
         torch.cuda.empty_cache()
         return self.audit
 
+    def layer_compress_ratios(self) -> list[int]:
+        mc = self.vllm_config.model_config
+        return [mc.compress_ratios[layer.layer_idx] for layer in self.model.layers]
+
     def allocate_kv_caches(
         self,
         num_blocks: int,
         *,
-        max_batch_tokens: int = DEFAULT_PREFILL_TOKEN_BUDGET,
+        max_batch_tokens: int = 2048,
     ) -> list[LayerKVCache]:
-        mc = self.vllm_config.model_config
-        self.layout = CacheLayout(
-            num_blocks, self.max_requests, self.max_len, max_batch_tokens
+        del max_batch_tokens  # Unified BlockPool no longer depends on max_batch_tokens!
+        self.kv_pool = UnifiedKVCachePool(
+            num_blocks, self.layer_compress_ratios(), self.device
         )
-        self.kv_caches = [
-            LayerKVCache(self.layout, mc.compress_ratios[layer.layer_idx], self.device)
-            for layer in self.model.layers
-        ]
+        self.kv_caches = self.kv_pool.layer_caches
         return self.kv_caches
 
+    def free_kv_caches(self) -> None:
+        self.kv_caches = []
+        self.kv_pool = None
+
     def cache_bytes(self) -> dict[str, int]:
-        assert self.layout is not None
-        mc = self.vllm_config.model_config
-        ratios = [mc.compress_ratios[layer.layer_idx] for layer in self.model.layers]
-        return self.layout.sizes(ratios)
+        assert self.kv_pool is not None
+        return {
+            "total": self.kv_pool.total_bytes(),
+            "bytes_per_block": self.kv_pool.config.bytes_per_block,
+            "num_blocks": self.kv_pool.config.num_blocks,
+        }
 
     @torch.inference_mode()
     def forward(

@@ -45,7 +45,7 @@ MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
 
 def test_scheduler_chunked_preemption_and_spec_rollback() -> None:
     kv = KVCacheManager(
-        num_gpu_blocks=5,  # 4 usable blocks (block 0 reserved) -> 256 tokens capacity
+        num_gpu_blocks=65,  # 64 usable unified blocks (fits r1=57, blocks r2)
         max_model_len=512,
         max_num_seqs=4,
         max_num_batched_tokens=64,
@@ -71,7 +71,7 @@ def test_scheduler_chunked_preemption_and_spec_rollback() -> None:
     # r2 needs 3 blocks (130 tokens), only 1 block free -> cannot be admitted yet
     assert "r2" not in p3.num_scheduled_tokens
     sched.finish_requests(["r1", "r2"], RequestStatus.FINISHED_ABORTED)
-    assert kv.num_free_blocks() == 4
+    assert kv.num_free_blocks() == 64
 
     # 2) Speculative decode scheduling + partial rejection rollback + EOS truncation
     sched.num_spec_tokens = 3
@@ -95,7 +95,7 @@ def test_scheduler_chunked_preemption_and_spec_rollback() -> None:
     deltas = sched.update_from_output(pe, ModelRunnerOutput(["r3"], {"r3": 0}, [[30, 1, 32, 33]]))
     assert deltas[0].new_token_ids == [30, 1] and deltas[0].finish_reason == "stop"
     assert "r3" not in sched.requests
-    assert kv.num_free_blocks() == 4
+    assert kv.num_free_blocks() == 64
     print("[PASS] Scheduler chunked prefill, admission guard, spec rollback, EOS truncation")
 
 
@@ -177,7 +177,7 @@ def test_mrv2_worker_cudagraph_async_and_sampling() -> None:
 
         def run_greedy(allow_graph: bool, use_async_lookahead: bool) -> list[int]:
             slot = runner.request_state.add_request("req", SamplingParams(temperature=0.0), blocks)
-            runner.block_tables.stage_logical(slot, blocks)
+            runner.block_tables.stage_groups(slot, ((1, 2), (3, 4), (5,), (6, 7, 8, 9), (10, 11)), overwrite_all=True)
             runner.block_tables.apply_staged()
             # Prefill
             toks, info = runner.execute_step(
@@ -234,7 +234,7 @@ def test_mrv2_worker_cudagraph_async_and_sampling() -> None:
             sp = SamplingParams(temperature=0.8, top_p=0.95, top_k=50, seed=seed)
             slot = runner.request_state.add_request("sreq", sp, blocks)
             gen = runner.request_state.generators["sreq"]
-            runner.block_tables.stage_logical(slot, blocks)
+            runner.block_tables.stage_groups(slot, ((1, 2), (3, 4), (5,), (6, 7, 8, 9), (10, 11)), overwrite_all=True)
             runner.block_tables.apply_staged()
             toks, _ = runner.execute_step(
                 InputBatch(
@@ -272,8 +272,7 @@ def test_mrv2_worker_cudagraph_async_and_sampling() -> None:
         assert s42_a == s42_b, (s42_a, s42_b)
         assert s42_a != s99, (s42_a, s99)
         # Verify zero window page leaks
-        stats = runner.block_tables.windows.statistics()
-        assert all(v["used"] == 0 for v in stats.values()), stats
+        assert runner.block_tables._committed_len[0][1] == 0
         print(f"[PASS] MRV2 CUDAGraph + Stochastic sampling: seed42={s42_a}, seed99={s99}, zero_leaks=True")
     finally:
         worker.close()

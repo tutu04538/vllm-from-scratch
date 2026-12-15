@@ -331,6 +331,7 @@ class DSparkDraftModel:
         for blk, kv in zip(self.blocks, self.cache):
             kv.flatten(0, 1).index_copy_(0, slots, blk.draft_kv(main, pos))
 
+    @torch.inference_mode()
     def observe(
         self,
         indices: list[int] | range,
@@ -572,6 +573,7 @@ class DSparkDraftModel:
         self.graph_sizes = ()
         self.observe_sizes = ()
 
+    @torch.inference_mode()
     def propose(
         self,
         owners: list[int] | torch.Tensor,
@@ -637,6 +639,7 @@ class DSparkDraftModel:
             torch.tensor(positions, device=self.device, dtype=torch.long),
         )
 
+    @torch.inference_mode()
     def propose_stochastic(
         self,
         owners: list[int],

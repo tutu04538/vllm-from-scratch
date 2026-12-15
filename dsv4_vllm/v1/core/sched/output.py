@@ -14,7 +14,7 @@ class NewRequestData:
     req_id: str
     prompt_token_ids: list[int]
     sampling_params: SamplingParams
-    block_ids: tuple[int, ...]
+    block_ids: tuple[tuple[int, ...], ...]
     num_computed_tokens: int = 0
 
 
@@ -23,7 +23,7 @@ class CachedRequestData:
     """Delta state for requests already resident in MRV2 `RequestState`."""
 
     req_ids: list[str]
-    new_block_ids: dict[str, tuple[int, ...]]
+    new_block_ids: dict[str, tuple[tuple[int, ...], ...]]
     num_computed_tokens: dict[str, int]
     resumed_from_preemption: set[str] = field(default_factory=set)
 

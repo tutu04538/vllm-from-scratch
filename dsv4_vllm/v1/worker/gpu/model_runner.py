@@ -35,16 +35,16 @@ class GPUModelRunner:
         model: DeepseekV4ForCausalLM,
         device: torch.device,
     ) -> None:
-        assert model.layout is not None, "Call model.allocate_kv_caches() before GPUModelRunner"
+        assert model.kv_pool is not None, "Call model.allocate_kv_caches() before GPUModelRunner"
         self.vllm_config = vllm_config
         self.model = model
         self.device = device
         self.comp_cfg = vllm_config.compilation_config
         self.spec_cfg = vllm_config.speculative_config
 
-        layout = model.layout
-        self.max_requests = layout.max_requests
-        self.max_tokens = layout.max_batch_tokens
+        sc = vllm_config.scheduler_config
+        self.max_requests = sc.max_num_seqs
+        self.max_tokens = max(sc.max_num_batched_tokens, self.max_requests)
         self.defer_retirement = False
         self.draft_hook = None
 
@@ -56,7 +56,7 @@ class GPUModelRunner:
         )
         self.c4_streams = C4AuxStreams(device) if self.comp_cfg.c4_aux_streams else None
 
-        self.block_tables = BlockTables(layout, device)
+        self.block_tables = BlockTables(model.kv_pool.config, self.max_requests, model.max_len, device)
         self.buffers = InputBuffers(self.max_tokens, device)
         self.request_state = RequestState(
             self.max_requests, device, is_tp_leader=get_tp_group().is_first_rank
@@ -108,8 +108,7 @@ class GPUModelRunner:
         owners = b.owners[start:end]
         return AttentionMetadata(
             positions=b.positions[start:end],
-            logical_block_tables=self.block_tables.logical_gpu.index_select(0, owners),
-            cache_tables=self.block_tables.windows.rows(owners),
+            group_tables=self.block_tables.rows(owners),
             valid_mask=~b.is_padding[start:end],
             max_len=self.model.max_len,
             long_index=long_index and self.model.max_len >= 2052,
@@ -213,9 +212,6 @@ class GPUModelRunner:
         ):
             raise ValueError("invalid active row count or runner capacity")
 
-        spans = self.block_tables.windows.prepare(
-            batch.owners, batch.positions, precomputed_spans=batch.owner_spans
-        )
         chosen = self.cudagraph.match_bucket(
             batch.global_rows, decode=batch.decode, allow_graph=allow_graph
         )
@@ -266,8 +262,6 @@ class GPUModelRunner:
                 tok = self.sampler(logits, params_list, gens, tp_group=get_tp_group())
                 self.sampled.index_copy_(0, index, tok)
 
-        if not self.defer_retirement:
-            self.block_tables.windows.retire(spans)
 
         return self.sampled[:active], {
             "active": active,

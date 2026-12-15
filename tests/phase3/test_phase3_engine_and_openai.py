@@ -120,7 +120,7 @@ def test_engine_core_and_openai_zmq_gpu() -> None:
         )
         worker = GPUWorker(cfg, local_rank=0, distributed=False, layer_indices=[0, 2, 3])
         worker.load_model()
-        worker.initialize_cache(32)
+        worker.initialize_cache(128)
         worker.capture_model()
 
         engine = EngineCore(cfg, worker, freeze_gc=False)
@@ -144,9 +144,9 @@ def test_engine_core_and_openai_zmq_gpu() -> None:
         assert len(collected["g1"]) == 6
         assert len(collected["s1"]) == 6
         assert engine.overlapped_steps >= 2, f"Expected async overlap, got {engine.overlapped_steps}"
-        assert engine.kv_manager.num_free_blocks() == 31  # block 0 reserved null block
-        win_stats = engine.runner.block_tables.windows.statistics()
-        assert all(s["used"] == 0 for s in win_stats.values()), win_stats
+        stats = engine.kv_manager.coordinator.statistics()
+        assert stats["num_used_blocks"] == 0, stats
+        assert stats["num_free_blocks"] == stats["num_gpu_blocks"]
         print(
             f"[PASS] EngineCore AsyncScheduler GPU run: overlapped={engine.overlapped_steps}, "
             f"g1={collected['g1']}, s1={collected['s1']}, zero_leaks=True"

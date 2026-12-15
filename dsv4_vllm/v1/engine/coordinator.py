@@ -247,8 +247,8 @@ def main(args: argparse.Namespace) -> None:
             # Dedicated Gloo groups for coordinator control-plane & rank 0<->4 P2P events
             # (strictly isolated from NCCL WORLD data-plane so P2P never collides with all_reduce!).
             coord_gloo = dist.new_group(backend="gloo")
-            # Use Gloo for pure decode (zero GPU sync overhead), NCCL when DSpark is enabled.
-            control_group = dist.group.WORLD if args.dspark else coord_gloo
+            # Always use CPU Gloo for scalar control-plane sync (zero GPU NCCL stalls for both decode & DSpark!).
+            control_group = coord_gloo
 
         worker = GPUWorker(vllm_cfg, local, distributed=not single)
         worker.initial_memory = initial_mem
@@ -276,7 +276,7 @@ def main(args: argparse.Namespace) -> None:
             dist.all_reduce(blk_t, op=dist.ReduceOp.MIN)
             num_blocks = int(blk_t.item())
         if world_rank == 0:
-            print(f"[dsv4_vllm] KV cache blocks={num_blocks}", flush=True)
+            l = worker.memory_ledger; print(f"[dsv4_vllm] Unified KV blocks={num_blocks} (mode={l.get('mode')}, peak_act={l.get('peak_activation_gib', 0):.2f}GiB, kv={l.get('available_kv_gib', 0):.2f}GiB)", flush=True)
         worker.initialize_cache(num_blocks)
         if proposer is not None:
             worker.model_runner.defer_retirement = True
@@ -453,7 +453,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--single-gpu", action="store_true")
     p.add_argument("--max-model-len", type=int, default=9216)
     p.add_argument("--max-requests", type=int, default=128)
-    p.add_argument("--prefill-token-budget", type=int, default=4096)
+    p.add_argument("--prefill-token-budget", type=int, default=2048)
     p.add_argument("--blocks", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.94)
     p.add_argument("--memory-budget-gib", type=float, default=None)

@@ -140,13 +140,13 @@ def test_e2e_3layer_cudagraph_parity() -> None:
         )
         worker = GPUWorker(cfg, local_rank=0, distributed=False, layer_indices=[0, 2, 3])
         worker.load_model()
-        worker.initialize_cache(64)
+        worker.initialize_cache(256)
         worker.capture_model(sizes=(16,))
         runner = worker.model_runner
         assert runner is not None
 
         for owner in range(1, B + 1):
-            runner.block_tables.stage_logical(owner, (owner,))
+            runner.block_tables.stage_groups(owner, ((owner,), (owner + 32,), (owner + 64,), (owner + 96, owner + 112), (owner + 128, owner + 144)), overwrite_all=True)
         runner.block_tables.apply_staged()
 
         p_ids, p_pos, p_own = [], [], []

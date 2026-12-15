@@ -102,7 +102,7 @@ class EngineCore:
             max_model_len=mc.max_model_len,
             max_num_seqs=sc.max_num_seqs,
             max_num_batched_tokens=sc.max_num_batched_tokens,
-            block_size=cc.block_size,
+            compress_ratios=worker.model.layer_compress_ratios(),
         )
         self.async_enabled = sc.async_scheduling
         self.scheduler = (
@@ -207,12 +207,16 @@ class EngineCore:
                 bt.release_owner(slot)
         for nr in plan.scheduled_new_reqs:
             slot = self._ensure_slot(nr.req_id)
-            bt.stage_logical(slot, tuple(nr.block_ids))
+            bt.stage_groups(slot, nr.block_ids, overwrite_all=True)
         cached = plan.scheduled_cached_reqs
         for rid in cached.req_ids:
             slot = self._ensure_slot(rid)
             if rid in cached.resumed_from_preemption or rid in cached.new_block_ids:
-                bt.stage_logical(slot, self.kv_manager.coordinator.get_block_ids(rid))
+                bt.stage_groups(
+                    slot,
+                    self.kv_manager.coordinator.get_block_ids(rid),
+                    overwrite_all=(rid in cached.resumed_from_preemption),
+                )
         bt.apply_staged()
 
     def _build_batch_inputs(
@@ -476,7 +480,14 @@ class EngineCore:
                 sampled_gpu, stats = self.runner.execute_step(
                     batch, allow_graph=allow_graph, sampling_metadata=None
                 )
-                target_list = sampled_gpu.tolist()
+                # Avoid synchronous GPU->CPU stall when all active requests are stochastic
+                # (stochastic verification reads hidden_states directly on GPU!).
+                need_greedy_ids = any(
+                    self.scheduler.requests[k].sampling_params.is_greedy
+                    for k in ends
+                    if k in self.scheduler.requests
+                )
+                target_list = sampled_gpu.tolist() if need_greedy_ids else []
                 hidden_states = self.runner.last_hidden(local_rows)
                 ev, dstats = self.proposer.finish_round(
                     runner=self.runner,

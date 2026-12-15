@@ -133,7 +133,7 @@ def server_command(
     ]
     if target == "dsv4-vllm-sm120fp4":
         return base + [
-            "--prefill-token-budget", "4096",
+            "--prefill-token-budget", "2048",
             "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
@@ -142,10 +142,12 @@ def server_command(
         ]
     if target == "dsv4-vllm-sm120fp4-dspark":
         return base + [
+            "--prefill-token-budget", "2048",
             "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
             "--no-enable-tbo",
+            "--enable-prefill-a2a" if dsv4_prefill_a2a else "--no-enable-prefill-a2a",
             "--dspark",
             "--adaptive-k",
             "--dspark-max-batch", "32",
