@@ -88,7 +88,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
             "--enable-expert-parallel",
             "--max-model-len", "9216",
             "--max-num-seqs", "128",
-            "--gpu-memory-utilization", "0.94",
+            "--gpu-memory-utilization", "0.90" if target.endswith("-dspark") else "0.94",
             "--kv-cache-dtype", "fp8",
             "--block-size", "256",
             "--tokenizer-mode", "deepseek_v4",
@@ -116,7 +116,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
         "--master-port", str(master_port),
         "--served-model-name", "dsv4",
         "--max-model-len", "9216",
-        "--gpu-memory-utilization", "0.94",
+        "--gpu-memory-utilization", "0.90" if target.endswith("-dspark") else "0.94",
         "--ep-reduce-dtype", "bf16",
         "--tp-reduce-dtype", "bf16",
     ]
