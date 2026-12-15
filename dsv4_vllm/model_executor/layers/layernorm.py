@@ -12,11 +12,13 @@ from ...kernels.rms_norm import rms_norm
 class RMSNorm(nn.Module):
     """FP32-accumulated Triton RMSNorm for arbitrary hidden dimensions."""
 
-    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+    def __init__(self, hidden_size: int, eps: float = 1e-6, device: torch.device | None = None) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.variance_epsilon = eps
-        self.weight = nn.Parameter(torch.empty(hidden_size, dtype=torch.bfloat16), requires_grad=False)
+        self.weight = nn.Parameter(
+            torch.empty(hidden_size, dtype=torch.bfloat16, device=device), requires_grad=False
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return rms_norm(x, self.weight, self.variance_epsilon)
