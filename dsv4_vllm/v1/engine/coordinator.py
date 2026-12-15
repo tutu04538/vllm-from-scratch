@@ -46,6 +46,7 @@ from dsv4_vllm.distributed.parallel_state import (
 from dsv4_vllm.sampling_params import SamplingParams
 from dsv4_vllm.v1.spec_decode.dspark_model import DSparkDraftModel
 from dsv4_vllm.v1.spec_decode.dspark_proposer import DSparkProposer
+from dsv4_vllm.v1.worker.gpu.memory_profiler import memory_snapshot
 from dsv4_vllm.v1.worker.gpu.worker import GPUWorker
 from dsv4_vllm.v1.engine.core import EngineCore
 
@@ -201,6 +202,7 @@ def main(args: argparse.Namespace) -> None:
     local = 0 if single else int(os.environ.get("LOCAL_RANK", "0"))
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)
+    initial_mem = memory_snapshot(device)
 
     if not single:
         init_distributed_environment(
@@ -208,7 +210,7 @@ def main(args: argparse.Namespace) -> None:
             rank=int(os.environ.get("RANK", str(local))),
             local_rank=local,
             backend="nccl",
-            timeout=timedelta(minutes=10),
+            timeout_minutes=10,
         )
 
     bridge: ZmqEndpoint | None = None
@@ -246,6 +248,7 @@ def main(args: argparse.Namespace) -> None:
             )
 
         worker = GPUWorker(vllm_cfg, local, distributed=not single)
+        worker.initial_memory = initial_mem
         worker.load_model()
 
         proposer: DSparkProposer | None = None
@@ -441,7 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dspark-tokens", type=int, default=3)
     p.add_argument("--dspark-max-batch", type=int, default=16)
     p.add_argument("--adaptive-k", action="store_true")
-    p.add_argument("--moe-backend", choices=("marlin", "deep_gemm", "deep_gemm_masked", "hybrid"), default="marlin")
+    p.add_argument("--moe-backend", choices=("marlin", "deep_gemm", "deep_gemm_masked", "hybrid", "sm120_fp4"), default="marlin")
     p.add_argument("--mhc-backend", choices=("triton", "tilelang"), default="triton")
     p.add_argument("--compress-backend", choices=("triton", "cute"), default="triton")
     p.add_argument("--marlin-5090-tuned", action=argparse.BooleanOptionalAction, default=True)

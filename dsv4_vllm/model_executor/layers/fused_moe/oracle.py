@@ -8,6 +8,7 @@ from .config import FusedMoEConfig
 from .experts.base import FusedMoEExperts
 from .experts.deep_gemm import DeepGemmMxfp4Experts
 from .experts.marlin import MarlinMxfp4Experts
+from .experts.sm120_fp4 import Sm120Mxfp4W4A8Experts
 
 
 def select_mxfp4_experts(
@@ -17,6 +18,8 @@ def select_mxfp4_experts(
     backend = moe_config.moe_backend
     if backend == "marlin":
         return MarlinMxfp4Experts(moe_config, device)
+    if backend == "sm120_fp4":
+        return Sm120Mxfp4W4A8Experts(moe_config, device)
     if backend == "deep_gemm":
         return DeepGemmMxfp4Experts(moe_config, device, dispatch_mode="contiguous")
     if backend == "deep_gemm_masked":

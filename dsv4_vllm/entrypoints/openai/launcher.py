@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dspark-tokens", type=int, default=3)
     p.add_argument("--dspark-max-batch", type=int, default=16)
     p.add_argument("--adaptive-k", action="store_true")
-    p.add_argument("--moe-backend", choices=("marlin", "deep_gemm", "deep_gemm_masked", "hybrid"), default="marlin")
+    p.add_argument("--moe-backend", choices=("marlin", "deep_gemm", "deep_gemm_masked", "hybrid", "sm120_fp4"), default="marlin")
     p.add_argument("--mhc-backend", choices=("triton", "tilelang"), default="triton")
     p.add_argument("--compress-backend", choices=("triton", "cute"), default="triton")
     p.add_argument("--marlin-5090-tuned", action=argparse.BooleanOptionalAction, default=True)
@@ -122,7 +122,7 @@ def main(args: argparse.Namespace) -> None:
             else ["-m", "dsv4_vllm.v1.engine.coordinator"]
         )
         backend_cmd = [
-            "torchrun",
+            sys.executable, "-m", "torch.distributed.run",
             "--standalone",
             "--nproc_per_node=8",
             f"--master_port={args.master_port}",

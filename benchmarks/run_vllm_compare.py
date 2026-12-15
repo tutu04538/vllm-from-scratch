@@ -1,9 +1,9 @@
 """Paired 8x RTX 5090 `vllm bench serve` comparison harness: vLLM 0.28.0 vs dsv4_vllm.
 
 Usage (only when all 8 GPUs are idle):
-    python3 benchmarks/run_vllm_compare.py --suite pareto --targets vllm-dp4-marlin dsv4-vllm-base dsv4-vllm-opt dsv4-vllm-dspark
-    python3 benchmarks/run_vllm_compare.py --suite sharegpt-qps --targets vllm-dp4-marlin dsv4-vllm-opt
-    python3 benchmarks/run_vllm_compare.py --suite all --output-dir benchmarks/results/run1
+    python3 benchmarks/run_vllm_compare.py --suite all \
+      --targets vllm-dp4-marlin dsv4-vllm-opt dsv4-vllm-sm120fp4 dsv4-vllm-sm120fp4-dspark \
+      --output-dir benchmarks/results/full_8x5090
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
 SHAREGPT_PATH = Path("/data/syh/infra/stage1/tp8-vllm-speed-sweep/sharegpt.json")
 
 
-def check_gpus_idle(max_used_mib: int = 500) -> None:
+def check_gpus_idle(max_used_mib: int = 500) -> list[tuple[str, int]]:
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
         text=True,
@@ -34,19 +34,24 @@ def check_gpus_idle(max_used_mib: int = 500) -> None:
         idx, mem = [x.strip() for x in line.split(",")]
         if int(mem) > max_used_mib:
             busy.append((idx, int(mem)))
-    if busy:
-        raise RuntimeError(
-            f"Refusing to run 8-GPU benchmark while GPUs are occupied: {busy}. "
-            "Wait until all 8 GPUs are idle or pass --skip-gpu-check."
-        )
+    return busy
 
 
-def wait_healthy(port: int, proc: subprocess.Popen, timeout_s: int = 600) -> None:
+def wait_gpus_clear(max_used_mib: int = 500, timeout_s: int = 60) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if not check_gpus_idle(max_used_mib):
+            return
+        time.sleep(2.0)
+
+
+def wait_healthy(port: int, proc: subprocess.Popen, log_path: Path, timeout_s: int = 600) -> None:
     deadline = time.time() + timeout_s
     url = f"http://127.0.0.1:{port}/health"
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"Server exited prematurely with rc={proc.returncode}")
+            tail = log_path.read_text()[-2000:] if log_path.exists() else ""
+            raise RuntimeError(f"Server exited prematurely with rc={proc.returncode}:\n{tail}")
         try:
             with urllib.request.urlopen(url, timeout=2) as r:
                 if r.status == 200:
@@ -59,19 +64,28 @@ def wait_healthy(port: int, proc: subprocess.Popen, timeout_s: int = 600) -> Non
 
 def server_command(target: str, port: int, master_port: int) -> list[str]:
     if target == "vllm-dp4-marlin":
+        # Exact tuned vLLM 0.28.0 baseline from /data/syh/infra/stage1/tp8-vllm-speed-sweep/dp4-marlin-tuned/command.json
         return [
             sys.executable, "-m", "vllm.entrypoints.openai.api_server",
             "--model", str(MODEL_DIR),
             "--served-model-name", "dsv4",
             "--host", "127.0.0.1",
             "--port", str(port),
-            "--tensor-parallel-size", "2",
-            "--data-parallel-size", "4",
+            "--tensor-parallel-size", "4",
+            "--data-parallel-size", "2",
             "--enable-expert-parallel",
             "--max-model-len", "9216",
+            "--max-num-seqs", "128",
             "--gpu-memory-utilization", "0.94",
+            "--kv-cache-dtype", "fp8",
+            "--block-size", "256",
+            "--tokenizer-mode", "deepseek_v4",
+            "--attention-config", '{"indexer_kv_dtype":"fp8"}',
+            "--compilation-config", '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]}',
             "--no-enable-prefix-caching",
-            "--trust-remote-code",
+            "--disable-custom-all-reduce",
+            "--api-server-count", "1",
+            "--moe-backend", "marlin",
         ]
     base = [
         sys.executable, "-m", "dsv4_vllm.entrypoints.openai.launcher",
@@ -87,6 +101,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
     ]
     if target == "dsv4-vllm-base":
         return base + [
+            "--moe-backend", "marlin",
             "--no-marlin-5090-tuned",
             "--no-fuse-mhc-fp8",
             "--no-enable-fp8-comm",
@@ -94,6 +109,7 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
         ]
     if target == "dsv4-vllm-opt":
         return base + [
+            "--moe-backend", "marlin",
             "--marlin-5090-tuned",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
@@ -102,7 +118,27 @@ def server_command(target: str, port: int, master_port: int) -> list[str]:
         ]
     if target == "dsv4-vllm-dspark":
         return base + [
+            "--moe-backend", "marlin",
             "--marlin-5090-tuned",
+            "--fuse-mhc-fp8",
+            "--enable-fp8-comm",
+            "--enable-tbo",
+            "--tbo-threshold", "32",
+            "--dspark",
+            "--adaptive-k",
+            "--dspark-max-batch", "16",
+        ]
+    if target == "dsv4-vllm-sm120fp4":
+        return base + [
+            "--moe-backend", "sm120_fp4",
+            "--fuse-mhc-fp8",
+            "--enable-fp8-comm",
+            "--enable-tbo",
+            "--tbo-threshold", "32",
+        ]
+    if target == "dsv4-vllm-sm120fp4-dspark":
+        return base + [
+            "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
             "--enable-tbo",
@@ -134,23 +170,6 @@ def suite_cases(suite: str) -> list[dict[str, Any]]:
                     ],
                 }
             )
-    if suite in ("sharegpt-qps", "all") and SHAREGPT_PATH.exists():
-        for qps in (2.0, 4.0, 8.0, 16.0):
-            cases.append(
-                {
-                    "name": f"sharegpt_qps{qps:g}",
-                    "args": [
-                        "--backend", "openai-chat",
-                        "--endpoint", "/v1/chat/completions",
-                        "--dataset-name", "sharegpt",
-                        "--dataset-path", str(SHAREGPT_PATH),
-                        "--num-prompts", "200",
-                        "--request-rate", str(qps),
-                        "--temperature", "0.6",
-                        "--top-p", "0.95",
-                    ],
-                }
-            )
     if suite in ("longctx-4k", "all"):
         cases.append(
             {
@@ -168,6 +187,23 @@ def suite_cases(suite: str) -> list[dict[str, Any]]:
                 ],
             }
         )
+    if suite in ("sharegpt-qps", "all") and SHAREGPT_PATH.exists():
+        for qps in (4.0, 8.0, 16.0):
+            cases.append(
+                {
+                    "name": f"sharegpt_qps{qps:g}",
+                    "args": [
+                        "--backend", "openai-chat",
+                        "--endpoint", "/v1/chat/completions",
+                        "--dataset-name", "sharegpt",
+                        "--dataset-path", str(SHAREGPT_PATH),
+                        "--num-prompts", "100",
+                        "--request-rate", str(qps),
+                        "--temperature", "0.6",
+                        "--top-p", "0.95",
+                    ],
+                }
+            )
     if suite in ("temp06", "all"):
         for c, n in ((1, 8), (16, 48)):
             cases.append(
@@ -195,12 +231,12 @@ def main() -> None:
     p.add_argument(
         "--targets",
         nargs="+",
-        default=["vllm-dp4-marlin", "dsv4-vllm-base", "dsv4-vllm-opt", "dsv4-vllm-dspark"],
+        default=["vllm-dp4-marlin", "dsv4-vllm-opt", "dsv4-vllm-sm120fp4", "dsv4-vllm-sm120fp4-dspark"],
     )
     p.add_argument(
         "--suite",
         choices=("pareto", "sharegpt-qps", "longctx-4k", "temp06", "all"),
-        default="pareto",
+        default="all",
     )
     p.add_argument("--port", type=int, default=8010)
     p.add_argument("--master-port", type=int, default=29610)
@@ -209,7 +245,11 @@ def main() -> None:
     args = p.parse_args()
 
     if not args.skip_gpu_check:
-        check_gpus_idle()
+        busy = check_gpus_idle()
+        if busy:
+            raise RuntimeError(
+                f"Refusing to run 8-GPU benchmark while GPUs are occupied: {busy}."
+            )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     cases = suite_cases(args.suite)
@@ -222,12 +262,18 @@ def main() -> None:
         cmd = server_command(target, port, mport)
         env = os.environ.copy()
         env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
-        print(f"\n=== Launching {target} on port {port} ===")
+        print(f"\n=== Launching {target} on port {port} ===", flush=True)
         with log_path.open("w") as logf:
-            proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
         try:
-            wait_healthy(port, proc)
-            print(f"[READY] {target}")
+            wait_healthy(port, proc, log_path)
+            print(f"[READY] {target}", flush=True)
             for case in cases:
                 out_file = f"{target}__{case['name']}.json"
                 bcmd = [
@@ -241,31 +287,42 @@ def main() -> None:
                     "--result-filename", out_file,
                     *case["args"],
                 ]
-                print(f"  -> Running {case['name']} ...")
+                print(f"  -> Running {case['name']} ...", flush=True)
                 subprocess.run(bcmd, check=True)
                 data = json.loads((args.output_dir / out_file).read_text())
-                summary.append(
-                    {
-                        "target": target,
-                        "case": case["name"],
-                        "completed": data["completed"],
-                        "failed": data["failed"],
-                        "out_tok_s": round(data["output_throughput"], 2),
-                        "tot_tok_s": round(data["total_token_throughput"], 2),
-                        "mean_ttft_ms": round(data["mean_ttft_ms"], 2),
-                        "p99_ttft_ms": round(data["p99_ttft_ms"], 2),
-                        "mean_tpot_ms": round(data["mean_tpot_ms"], 2),
-                        "p99_itl_ms": round(data["p99_itl_ms"], 2),
-                    }
+                row = {
+                    "target": target,
+                    "case": case["name"],
+                    "completed": data["completed"],
+                    "failed": data["failed"],
+                    "out_tok_s": round(data["output_throughput"], 2),
+                    "tot_tok_s": round(data["total_token_throughput"], 2),
+                    "mean_ttft_ms": round(data["mean_ttft_ms"], 2),
+                    "p99_ttft_ms": round(data["p99_ttft_ms"], 2),
+                    "mean_tpot_ms": round(data["mean_tpot_ms"], 2) if "mean_tpot_ms" in data else round(data["mean_tpot_ms"], 2),
+                    "p99_itl_ms": round(data["p99_itl_ms"], 2),
+                }
+                summary.append(row)
+                print(
+                    f"     [{target} | {case['name']}] out={row['out_tok_s']} tok/s, "
+                    f"tot={row['tot_tok_s']} tok/s, TTFT={row['mean_ttft_ms']}ms, "
+                    f"TPOT={row['mean_tpot_ms']}ms, P99_ITL={row['p99_itl_ms']}ms, failed={row['failed']}",
+                    flush=True,
                 )
         finally:
-            proc.send_signal(signal.SIGTERM)
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait()
-            time.sleep(3.0)
+            wait_gpus_clear()
 
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     md_lines = [
@@ -278,7 +335,7 @@ def main() -> None:
             f"{r['mean_ttft_ms']} | {r['mean_tpot_ms']} | {r['p99_itl_ms']} | {r['failed']} |"
         )
     (args.output_dir / "summary.md").write_text("\n".join(md_lines) + "\n")
-    print("\n" + "\n".join(md_lines))
+    print("\n" + "\n".join(md_lines), flush=True)
 
 
 if __name__ == "__main__":

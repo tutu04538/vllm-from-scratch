@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-MoEBackendName = Literal["marlin", "deep_gemm", "deep_gemm_masked", "hybrid"]
+MoEBackendName = Literal["marlin", "deep_gemm", "deep_gemm_masked", "hybrid", "sm120_fp4"]
 MHCBackendName = Literal["triton", "tilelang"]
 CompressBackendName = Literal["triton", "cute"]
 
@@ -24,7 +24,7 @@ class KernelConfig:
     fuse_mhc_fp8: bool = False
 
     def __post_init__(self) -> None:
-        if self.moe_backend not in ("marlin", "deep_gemm", "deep_gemm_masked", "hybrid"):
+        if self.moe_backend not in ("marlin", "deep_gemm", "deep_gemm_masked", "hybrid", "sm120_fp4"):
             raise ValueError(f"Unsupported moe_backend: {self.moe_backend!r}")
         if self.mhc_backend not in ("triton", "tilelang"):
             raise ValueError(f"Unsupported mhc_backend: {self.mhc_backend!r}")
