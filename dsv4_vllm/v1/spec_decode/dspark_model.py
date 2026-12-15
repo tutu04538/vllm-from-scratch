@@ -683,13 +683,10 @@ class DSparkDraftModel:
                     full_logits = shard_logits
                 if tp.rank_in_group == 0:
                     next_tok = full_logits.argmax(dim=-1)
-                    s_idx = torch.tensor(active_stoch, device=device, dtype=torch.long)
-                    s_params = [params_list[i] for i in active_stoch]
-                    q_probs = prepare_probs(
-                        full_logits.index_select(0, s_idx), s_params
-                    )
-                    for local_i, orig_i in enumerate(active_stoch):
-                        row_p = q_probs[local_i]
+                    for orig_i in active_stoch:
+                        row_p = prepare_probs(
+                            full_logits[orig_i : orig_i + 1], params_list[orig_i]
+                        )[0]
                         probs_per_row[orig_i].append(row_p)
                         gen = generators[orig_i]
                         if gen is not None:

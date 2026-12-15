@@ -93,26 +93,16 @@ class DSparkProposer:
         generator: torch.Generator | None,
         max_out: int,
     ) -> list[int]:
-        tp = get_tp_group()
-        device = runner.device
-        target_logits = runner.model.compute_logits(hidden_slice)
-        buf = torch.zeros(max_out + 1, dtype=torch.long, device=device)
-        if tp.rank_in_group == 0:
-            result = self.rejection_sampler.verify_request(
-                target_logits,
-                candidates,
-                draft_probs,
-                params,
-                generator=generator,
-            )
-            buf[0] = len(result)
-            buf[1 : 1 + len(result)] = torch.tensor(
-                result, dtype=torch.long, device=device
-            )
-        if tp.world_size > 1:
-            dist.broadcast(buf, src=tp.ranks[0], group=tp.device_group)
-        n_out = int(buf[0].item())
-        return buf[1 : 1 + n_out].tolist()
+        return self.rejection_sampler.verify_stochastic_request(
+            runner.model.compute_logits,
+            hidden_slice,
+            candidates,
+            draft_probs,
+            params,
+            generator,
+            max_out,
+            tp_group=get_tp_group(),
+        )
 
     def finish_round(
         self,
