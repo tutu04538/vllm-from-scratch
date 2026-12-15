@@ -51,6 +51,9 @@ class GPUModelRunner:
         self.shared_expert_stream = (
             torch.cuda.Stream(device) if self.comp_cfg.parallel_shared_experts else None
         )
+        self.tbo_stream = (
+            torch.cuda.Stream(device) if vllm_config.parallel_config.enable_tbo else None
+        )
         self.c4_streams = C4AuxStreams(device) if self.comp_cfg.c4_aux_streams else None
 
         self.block_tables = BlockTables(layout, device)
@@ -85,25 +88,48 @@ class GPUModelRunner:
         self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
 
     def _build_attention_metadata(
-        self, n: int, long_index: bool, *, decode: bool
+        self,
+        start: int,
+        end: int,
+        long_index: bool,
+        *,
+        decode: bool,
+        allow_aux_streams: bool = True,
     ) -> AttentionMetadata:
         b = self.buffers
         c = self.comp_cfg
-        owners = b.owners[:n]
+        n = end - start
+        owners = b.owners[start:end]
         return AttentionMetadata(
-            positions=b.positions[:n],
+            positions=b.positions[start:end],
             logical_block_tables=self.block_tables.logical_gpu.index_select(0, owners),
             cache_tables=self.block_tables.windows.rows(owners),
-            valid_mask=~b.is_padding[:n],
+            valid_mask=~b.is_padding[start:end],
             max_len=self.model.max_len,
             long_index=long_index and self.model.max_len >= 2052,
-            compress_scratch=b.compress_scratch[:n],
-            c4_streams=self.c4_streams if n <= c.c4_aux_max_rows else None,
+            compress_scratch=b.compress_scratch[start:end],
+            c4_streams=(
+                self.c4_streams
+                if (allow_aux_streams and n <= c.c4_aux_max_rows)
+                else None
+            ),
             shared_expert_stream=(
-                self.shared_expert_stream if decode and n <= c.shared_max_rows else None
+                self.shared_expert_stream
+                if (allow_aux_streams and decode and n <= c.shared_max_rows)
+                else None
             ),
             fuse_c4_page_indices=decode and c.fuse_c4_page_indices and n <= c.c4_max_rows,
             group_ep_all_gather=decode and c.group_ep_all_gather and n <= c.ep_gather_max_rows,
+        )
+
+    def _use_tbo(self, n: int, *, decode: bool) -> bool:
+        pc = self.vllm_config.parallel_config
+        return (
+            self.tbo_stream is not None
+            and decode
+            and self.draft_hook is None
+            and n >= pc.tbo_decode_token_threshold
+            and n % (2 * max(1, get_tp_group().world_size)) == 0
         )
 
     def _execute_graph_body(
@@ -114,10 +140,27 @@ class GPUModelRunner:
         *,
         decode: bool = True,
     ) -> None:
-        meta = self._build_attention_metadata(n, long_index, decode=decode)
-        hidden = self.model.forward(
-            self.buffers.input_ids[:n], meta, draft_hook=self.draft_hook
-        )
+        if self._use_tbo(n, decode=decode):
+            assert self.tbo_stream is not None
+            half = n // 2
+            meta_a = self._build_attention_metadata(
+                0, half, long_index, decode=True, allow_aux_streams=False
+            )
+            meta_b = self._build_attention_metadata(
+                half, n, long_index, decode=True, allow_aux_streams=False
+            )
+            hidden = self.model.forward_tbo(
+                self.buffers.input_ids[:half],
+                meta_a,
+                self.buffers.input_ids[half:n],
+                meta_b,
+                self.tbo_stream,
+            )
+        else:
+            meta = self._build_attention_metadata(0, n, long_index, decode=decode)
+            hidden = self.model.forward(
+                self.buffers.input_ids[:n], meta, draft_hook=self.draft_hook
+            )
         if decode and n <= self.hidden.size(0):
             self.hidden[:n].copy_(hidden)
             self._last_hidden = None

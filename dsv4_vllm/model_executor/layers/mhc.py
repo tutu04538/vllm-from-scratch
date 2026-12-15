@@ -112,6 +112,69 @@ class HyperConnectionLayer(nn.Module):
             norm_eps=self.rms_norm_eps,
         )
 
+    def pre_with_fp8(
+        self, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        assert self.hc_fn is not None and self.norm_weight is not None
+        if self.backend == "triton":
+            from ...kernels.mhc_fp8_quant import pre_with_fp8
+
+            return pre_with_fp8(
+                residual,
+                self.hc_fn,
+                self.hc_scale,
+                self.hc_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.sinkhorn_iters,
+                norm_weight=self.norm_weight,
+                norm_eps=self.rms_norm_eps,
+            )
+        from ...kernels.fp8 import activate
+
+        post, mix, x = self.pre(residual)
+        return post, mix, x, activate(x)
+
+    def bridge_with_fp8(
+        self,
+        branch_out: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        mix: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor],
+    ]:
+        assert self.hc_fn is not None and self.norm_weight is not None
+        if self.backend == "triton":
+            from ...kernels.mhc_fp8_quant import bridge_with_fp8
+
+            return bridge_with_fp8(
+                branch_out,
+                residual,
+                post,
+                mix,
+                self.hc_fn,
+                self.hc_scale,
+                self.hc_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.sinkhorn_iters,
+                norm_weight=self.norm_weight,
+                norm_eps=self.rms_norm_eps,
+            )
+        from ...kernels.fp8 import activate
+
+        res, p, m, x = self.bridge(branch_out, residual, post, mix)
+        return res, p, m, x, activate(x)
+
     def post(
         self,
         branch_out: torch.Tensor,

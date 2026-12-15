@@ -79,7 +79,7 @@ class C4AuxStreams:
         self.index_compressor = torch.cuda.Stream(device)
         self.weights = torch.cuda.Stream(device)
 
-    def project_and_compress(self, attn, x, attn_meta, cache):
+    def project_and_compress(self, attn, x, attn_meta, cache, *, fp8_input=None):
         main = torch.cuda.current_stream(x.device)
         ready = main.record_event()
         self.compressor.wait_event(ready)
@@ -95,7 +95,7 @@ class C4AuxStreams:
             with torch.cuda.stream(self.weights):
                 weights = F.linear(x, attn.indexer_weights_proj)
 
-        q, qr = attn.project_qkv(x, attn_meta, cache)
+        q, qr = attn.project_qkv(x, attn_meta, cache, fp8_input=fp8_input)
         ids, lens = attn_meta.extra_indices(attn, x, qr, cache, weights=weights)
         if not attn_meta.long_index:
             main.wait_stream(self.index_compressor)

@@ -75,8 +75,13 @@ class DeepseekV4MLP(nn.Module):
             tensors["ffn.shared_experts.w2.scale"],
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up = self.gate_up_proj(x)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        fp8_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        gate_up = self.gate_up_proj(x, fp8_input=fp8_input)
         inter = gate_up.size(-1) // 2
         act = x.new_empty((x.size(0), inter))
         native_ops().silu_and_mul_with_clamp(
@@ -127,6 +132,7 @@ class DeepseekV4MoE(nn.Module):
                 ep_reduce_dtype=pc.ep_reduce_dtype,
             ),
             hybrid_tokens_per_expert_threshold=kc.moe_hybrid_tokens_per_expert_threshold,
+            marlin_5090_tuned=kc.marlin_5090_tuned,
         )
         self.experts = FusedMoE(moe_cfg, device)
 
@@ -170,23 +176,25 @@ class DeepseekV4MoE(nn.Module):
         not_sp_padding: torch.Tensor | None = None,
         shared_expert_stream: torch.cuda.Stream | None = None,
         group_ep_all_gather: bool = False,
+        fp8_input: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         weights, selected = self.router(x, token_ids)
         if not_sp_padding is not None:
             weights = weights.masked_fill(~not_sp_padding[:, None], 0)
             selected = selected.masked_fill(~not_sp_padding[:, None], 0)
             x = x.masked_fill(~not_sp_padding[:, None], 0)
+            fp8_input = None
 
         if shared_expert_stream is not None:
             main = torch.cuda.current_stream(x.device)
             shared_expert_stream.wait_stream(main)
             with torch.cuda.stream(shared_expert_stream):
-                shared = self.shared_experts(x)
+                shared = self.shared_experts(x, fp8_input=fp8_input)
         routed = self.experts(
             x, weights, selected, group_ep_all_gather=group_ep_all_gather
         )
         if shared_expert_stream is None:
-            shared = self.shared_experts(x)
+            shared = self.shared_experts(x, fp8_input=fp8_input)
         else:
             main.wait_stream(shared_expert_stream)
             shared.record_stream(main)
@@ -206,6 +214,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         mc = vllm_config.model_config
         mhc_backend = vllm_config.kernel_config.mhc_backend
         self.layer_idx = layer_idx
+        self.enable_fp8_comm = vllm_config.parallel_config.enable_fp8_comm
+        self.fuse_mhc_fp8 = vllm_config.kernel_config.fuse_mhc_fp8
 
         self.attn_hc = HyperConnectionLayer(
             mc.hidden_size,
@@ -244,6 +254,87 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.self_attn.load_layer_tensors(tensors)
         self.mlp.load_layer_tensors(tensors, local_experts)
 
+    def forward_attn(
+        self,
+        residual: torch.Tensor,
+        prev_ffn: torch.Tensor | None,
+        prev_post: torch.Tensor | None,
+        prev_mix: torch.Tensor | None,
+        attn_meta: AttentionMetadata,
+        kv_cache: LayerKVCache,
+        total_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        tp = get_tp_group()
+        use_sp = is_sequence_parallel()
+
+        attn_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+        swa_only = self.self_attn.compress_ratio == 0
+        want_attn_fp8 = self.fuse_mhc_fp8 or (self.enable_fp8_comm and swa_only)
+
+        if want_attn_fp8:
+            if prev_ffn is None:
+                post, mix, x, local_fp8 = self.attn_hc.pre_with_fp8(residual)
+            else:
+                assert prev_post is not None and prev_mix is not None
+                residual, post, mix, x, local_fp8 = self.attn_hc.bridge_with_fp8(
+                    prev_ffn, residual, prev_post, prev_mix
+                )
+            if use_sp:
+                if swa_only and self.enable_fp8_comm:
+                    # Pure FP8 Quant-Before-Comm: ZERO BF16 all_gather over PCIe (-49.6% traffic)!
+                    attn_fp8 = tp.gather_fp8_tokens(local_fp8[0], local_fp8[1], total_rows)
+                    attn_in = None
+                else:
+                    attn_in = tp.gather_tokens(x, total_rows)
+                    attn_fp8 = None
+            else:
+                attn_in = None if swa_only else x
+                attn_fp8 = local_fp8
+        else:
+            if prev_ffn is None:
+                post, mix, x = self.attn_hc.pre(residual)
+            else:
+                assert prev_post is not None and prev_mix is not None
+                residual, post, mix, x = self.attn_hc.bridge(
+                    prev_ffn, residual, prev_post, prev_mix
+                )
+            attn_in = tp.gather_tokens(x, total_rows) if use_sp else x
+
+        attn_out = self.self_attn(
+            attn_in, attn_meta, kv_cache, partial_output=use_sp, fp8_input=attn_fp8
+        )
+        if use_sp:
+            attn_out = tp.reduce_scatter_tokens(attn_out)
+        return residual, post, mix, attn_out
+
+    def forward_mlp(
+        self,
+        attn_out: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        mix: torch.Tensor,
+        token_ids: torch.Tensor,
+        attn_meta: AttentionMetadata,
+        *,
+        not_sp_padding: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ffn_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self.fuse_mhc_fp8:
+            residual, post, mix, x, ffn_fp8 = self.ffn_hc.bridge_with_fp8(
+                attn_out, residual, post, mix
+            )
+        else:
+            residual, post, mix, x = self.ffn_hc.bridge(attn_out, residual, post, mix)
+        ffn_out = self.mlp(
+            x,
+            token_ids,
+            not_sp_padding=not_sp_padding,
+            shared_expert_stream=attn_meta.shared_expert_stream,
+            group_ep_all_gather=attn_meta.group_ep_all_gather,
+            fp8_input=ffn_fp8,
+        )
+        return residual, ffn_out, post, mix
+
     def forward(
         self,
         residual: torch.Tensor,
@@ -256,30 +347,15 @@ class DeepseekV4DecoderLayer(nn.Module):
         total_rows: int,
         not_sp_padding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        tp = get_tp_group()
-        use_sp = is_sequence_parallel()
-
-        if prev_ffn is None:
-            post, mix, x = self.attn_hc.pre(residual)
-        else:
-            assert prev_post is not None and prev_mix is not None
-            residual, post, mix, x = self.attn_hc.bridge(
-                prev_ffn, residual, prev_post, prev_mix
-            )
-
-        attn_in = tp.gather_tokens(x, total_rows) if use_sp else x
-        attn_out = self.self_attn(
-            attn_in, attn_meta, kv_cache, partial_output=use_sp
+        residual, post, mix, attn_out = self.forward_attn(
+            residual, prev_ffn, prev_post, prev_mix, attn_meta, kv_cache, total_rows
         )
-        if use_sp:
-            attn_out = tp.reduce_scatter_tokens(attn_out)
-
-        residual, post, mix, x = self.ffn_hc.bridge(attn_out, residual, post, mix)
-        ffn_out = self.mlp(
-            x,
+        return self.forward_mlp(
+            attn_out,
+            residual,
+            post,
+            mix,
             token_ids,
+            attn_meta,
             not_sp_padding=not_sp_padding,
-            shared_expert_stream=attn_meta.shared_expert_stream,
-            group_ep_all_gather=attn_meta.group_ep_all_gather,
         )
-        return residual, ffn_out, post, mix

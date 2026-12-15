@@ -56,7 +56,8 @@ class FP8BlockLinear(nn.Module):
             self._dg_weight = weight_layout(self.weight, self.weight_scale)
         w, sf = self._dg_weight
         act = activate(x) if fp8_input is None else fp8_input
-        out = x.new_empty((x.shape[0], w.shape[0]))
+        out_dtype = torch.bfloat16 if x.dtype == torch.float8_e4m3fn else x.dtype
+        out = torch.empty((x.shape[0], w.shape[0]), dtype=out_dtype, device=x.device)
         deep_gemm.fp8_gemm_nt(act, (w, sf), out, disable_ue8m0_cast=False)
         if self.reduce_results and not partial_output:
             out = get_tp_group().all_reduce(out)

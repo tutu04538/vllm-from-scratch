@@ -28,3 +28,4 @@ class FusedMoEConfig:
     moe_backend: str
     parallel_config: FusedMoEParallelConfig
     hybrid_tokens_per_expert_threshold: float = 24.0
+    marlin_5090_tuned: bool = True

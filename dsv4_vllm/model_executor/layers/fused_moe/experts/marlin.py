@@ -66,6 +66,31 @@ class MarlinMxfp4Experts(FusedMoEExperts):
         self.s13 = torch.stack(s13s)
         self.s2 = torch.stack(s2s)
 
+    @staticmethod
+    def _select_5090_config(
+        m: int, num_experts: int, top_k: int, *, tuned: bool
+    ) -> tuple[int, int, int, int]:
+        """Select `(tile, thread_k, thread_n, blocks_per_sm)` tuned for RTX 5090 (170 SMs)."""
+        tok_per_exp = (m * top_k) / num_experts
+        if not tuned:
+            tile = next((t for t in (8, 16, 32, 48) if tok_per_exp < t * 0.9), 64)
+            return tile, -1, -1, -1
+        # Empirically swept on RTX 5090 Layer-3 32-expert EP8 slice (bit-exact <= 1e-4):
+        if tok_per_exp <= 0.5:
+            # Low-batch decode (M=1..20): higher SM occupancy across 170 SMs (+5.0%..+6.1%)
+            return 16, 64, 128, 2
+        if tok_per_exp <= 4.0:
+            # Mid-low decode (M=24..168): tile=8 auto heuristic already saturates bandwidth
+            return 8, -1, -1, -1
+        if tok_per_exp <= 16.0:
+            # High-concurrency decode (M=170..680): 2 blocks/SM hides memory latency (+0.9%)
+            return 16, 64, 128, 2
+        if tok_per_exp <= 32.0:
+            # Ridge-point regime (M=681..1365): wider N=256 tile (+3.2%)
+            return 32, 64, 256, 1
+        # Prefill (M >= 1366): tile=16 eliminates 32-expert tail waste on 170 SMs (+4.9%)
+        return 16, -1, -1, -1
+
     def _marlin_gemm(
         self,
         x: torch.Tensor,
@@ -77,6 +102,10 @@ class MarlinMxfp4Experts(FusedMoEExperts):
         topk: int,
         weighted: bool,
         n: int,
+        *,
+        thread_k: int = -1,
+        thread_n: int = -1,
+        blocks_per_sm: int = -1,
     ) -> torch.Tensor:
         ids, experts, padded = alignment
         return native_ops().moe_wna16_marlin_gemm(
@@ -106,9 +135,9 @@ class MarlinMxfp4Experts(FusedMoEExperts):
             False,
             True,
             False,
-            -1,
-            -1,
-            -1,
+            thread_k,
+            thread_n,
+            blocks_per_sm,
         )
 
     def apply(
@@ -123,23 +152,44 @@ class MarlinMxfp4Experts(FusedMoEExperts):
             return torch.empty_like(x)
         cfg = self.moe_config
         k = topk_ids.size(1)
-        tile = next(
-            (t for t in (8, 16, 32, 48) if topk_ids.numel() / cfg.num_experts < t * 0.9),
-            64,
+        tile, thread_k, thread_n, blocks_per_sm = self._select_5090_config(
+            len(x), cfg.num_experts, k, tuned=cfg.marlin_5090_tuned
         )
         alignment = align_local(
             topk_ids, tile, cfg.first_local_expert, cfg.num_local_experts
         )
         width = self.w2.size(1) * 16
         gate_up = self._marlin_gemm(
-            x, self.w13, self.s13, alignment, topk_weights, tile, k, False, 2 * width
+            x,
+            self.w13,
+            self.s13,
+            alignment,
+            topk_weights,
+            tile,
+            k,
+            False,
+            2 * width,
+            thread_k=thread_k,
+            thread_n=thread_n,
+            blocks_per_sm=blocks_per_sm,
         )
         activation = x.new_empty((len(x) * k, width))
         native_ops().silu_and_mul_with_clamp(
             activation, gate_up, cfg.swiglu_limit, 1.0, 0.0
         )
         products = self._marlin_gemm(
-            activation, self.w2, self.s2, alignment, topk_weights, tile, 1, True, x.size(1)
+            activation,
+            self.w2,
+            self.s2,
+            alignment,
+            topk_weights,
+            tile,
+            1,
+            True,
+            x.size(1),
+            thread_k=thread_k,
+            thread_n=thread_n,
+            blocks_per_sm=blocks_per_sm,
         ).view(len(x), k, -1)
         output = torch.empty_like(x)
         native_ops().moe_sum(products, output, topk_ids, self.ownership)

@@ -187,10 +187,19 @@ class DeepseekV4Attention(nn.Module):
         )
 
     def project_qkv(
-        self, x: torch.Tensor, attn_meta: AttentionMetadata, cache: LayerKVCache
+        self,
+        x: torch.Tensor | None,
+        attn_meta: AttentionMetadata,
+        cache: LayerKVCache,
+        *,
+        fp8_input: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.q_norm_weight is not None and self.kv_norm_weight is not None
-        qa, kv = self.qkv_proj(x).split((self.q_lora_rank, self.head_dim), -1)
+        x_carrier = fp8_input[0] if (x is None and fp8_input is not None) else x
+        assert x_carrier is not None
+        qa, kv = self.qkv_proj(x_carrier, fp8_input=fp8_input).split(
+            (self.q_lora_rank, self.head_dim), -1
+        )
         qr, kv = fused_q_kv_rmsnorm(
             qa, kv, self.q_norm_weight, self.kv_norm_weight, self.rms_norm_eps
         )
@@ -210,7 +219,7 @@ class DeepseekV4Attention(nn.Module):
 
     def project_output(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         attn_out: torch.Tensor,
         positions: torch.Tensor,
         *,
@@ -226,25 +235,27 @@ class DeepseekV4Attention(nn.Module):
             rope_dim=64,
             tma_aligned_scales=True,
         )
-        z = x.new_empty((len(x), self.groups, self.o_lora_rank))
+        z = attn_out.new_empty((attn_out.size(0), self.groups, self.o_lora_rank))
         self.wo_a((fp8, scales), z)
         return self.wo_b(z.flatten(1), partial_output=partial_output)
 
     def forward(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         attn_meta: AttentionMetadata,
         cache: LayerKVCache,
         *,
         partial_output: bool = False,
+        fp8_input: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         opts = {}
         if self.compress_ratio == 4 and attn_meta.c4_streams is not None:
+            assert x is not None
             q, ids, lens = attn_meta.c4_streams.project_and_compress(
-                self, x, attn_meta, cache
+                self, x, attn_meta, cache, fp8_input=fp8_input
             )
         else:
-            q, qr = self.project_qkv(x, attn_meta, cache)
+            q, qr = self.project_qkv(x, attn_meta, cache, fp8_input=fp8_input)
             if self.compress_ratio:
                 self.compress_pool("attn.compressor", x, attn_meta, cache, 512)
                 if self.compress_ratio == 4:

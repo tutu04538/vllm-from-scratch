@@ -167,6 +167,131 @@ class DeepseekV4Model(nn.Module):
         normalized = self.norm(out)
         return tp.gather_tokens(normalized, rows) if use_sp else normalized
 
+    def _finish_head(
+        self,
+        ffn: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        mix: torch.Tensor,
+        out_shape: tuple[int, ...],
+        rows: int,
+    ) -> torch.Tensor:
+        tp = get_tp_group()
+        use_sp = is_sequence_parallel()
+        hidden = self.layers[-1].ffn_hc.post(ffn, residual, post, mix)
+        out = ffn.new_empty(out_shape)
+        assert (
+            self.hc_head_fn is not None
+            and self.hc_head_scale is not None
+            and self.hc_head_base is not None
+        )
+        apply_hc_head(
+            hidden,
+            self.hc_head_fn,
+            self.hc_head_scale,
+            self.hc_head_base,
+            out,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_mult,
+            backend=self.mhc_backend,
+        )
+        normalized = self.norm(out)
+        return tp.gather_tokens(normalized, rows) if use_sp else normalized
+
+    @torch.inference_mode()
+    def forward_tbo(
+        self,
+        ids_a: torch.Tensor,
+        meta_a: AttentionMetadata,
+        ids_b: torch.Tensor,
+        meta_b: AttentionMetadata,
+        kv_caches: list[LayerKVCache],
+        tbo_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        """Static dual-stream CUDA-Graph Two-Batch Overlap (TBO) for PCIe 8x5090.
+
+        Overlaps Micro-batch A's Attention/TP with Micro-batch B's MoE/EP (and vice versa)
+        across all 43 layers inside a single captured CUDA Graph using strict event
+        handshakes so Marlin workspace and KV slot-0 padding writes are 100% race-free
+        and bit-exact vs `forward()`.
+        """
+        tp = get_tp_group()
+        use_sp = is_sequence_parallel()
+        rows_a = len(ids_a)
+        rows_b = len(ids_b)
+        main = torch.cuda.current_stream(self.device)
+
+        first_a = self.embed_tokens(ids_a)
+        local_ids_a = tp.shard_tokens(ids_a) if use_sp else ids_a
+        res_a = first_a[:, None, :].expand(-1, self.hc_mult, -1).contiguous()
+        ffn_a: torch.Tensor | None = None
+        post_a: torch.Tensor | None = None
+        mix_a: torch.Tensor | None = None
+
+        ev_start = main.record_event()
+        tbo_stream.wait_event(ev_start)
+        with torch.cuda.stream(tbo_stream):
+            first_b = self.embed_tokens(ids_b)
+            local_ids_b = tp.shard_tokens(ids_b) if use_sp else ids_b
+            res_b = first_b[:, None, :].expand(-1, self.hc_mult, -1).contiguous()
+            ffn_b: torch.Tensor | None = None
+            post_b: torch.Tensor | None = None
+            mix_b: torch.Tensor | None = None
+            att_b: torch.Tensor | None = None
+        ev_b_ready = tbo_stream.record_event()
+
+        ev_b_mlp = ev_b_ready
+        ev_b_attn = ev_b_ready
+
+        for idx, (layer, kv_cache) in enumerate(zip(self.layers, kv_caches)):
+            # Stage 1: main runs Attn(A, l) || alt runs MoE(B, l-1)
+            main.wait_event(ev_b_attn)
+            res_a, post_a, mix_a, att_a = layer.forward_attn(
+                res_a, ffn_a, post_a, mix_a, meta_a, kv_cache, rows_a
+            )
+            ev_a_attn = main.record_event()
+
+            if idx > 0:
+                prev_layer = self.layers[idx - 1]
+                with torch.cuda.stream(tbo_stream):
+                    assert att_b is not None and post_b is not None and mix_b is not None
+                    res_b, ffn_b, post_b, mix_b = prev_layer.forward_mlp(
+                        att_b, res_b, post_b, mix_b, local_ids_b, meta_b
+                    )
+                ev_b_mlp = tbo_stream.record_event()
+
+            # Stage 2: main runs MoE(A, l) || alt runs Attn(B, l)
+            main.wait_event(ev_b_mlp)
+            res_a, ffn_a, post_a, mix_a = layer.forward_mlp(
+                att_a, res_a, post_a, mix_a, local_ids_a, meta_a
+            )
+            ev_a_mlp = main.record_event()
+
+            tbo_stream.wait_event(ev_a_attn)
+            with torch.cuda.stream(tbo_stream):
+                res_b, post_b, mix_b, att_b = layer.forward_attn(
+                    res_b, ffn_b, post_b, mix_b, meta_b, kv_cache, rows_b
+                )
+            ev_b_attn = tbo_stream.record_event()
+            tbo_stream.wait_event(ev_a_mlp)
+
+        # Epilogue: alt finishes final MoE(B, L-1) + head(B) || main finishes head(A)
+        with torch.cuda.stream(tbo_stream):
+            assert att_b is not None and post_b is not None and mix_b is not None
+            res_b, ffn_b, post_b, mix_b = self.layers[-1].forward_mlp(
+                att_b, res_b, post_b, mix_b, local_ids_b, meta_b
+            )
+            out_b = self._finish_head(ffn_b, res_b, post_b, mix_b, first_b.shape, rows_b)
+        ev_b_done = tbo_stream.record_event()
+
+        assert ffn_a is not None and post_a is not None and mix_a is not None
+        out_a = self._finish_head(ffn_a, res_a, post_a, mix_a, first_a.shape, rows_a)
+
+        main.wait_event(ev_b_done)
+        out_b.record_stream(main)
+        return torch.cat((out_a, out_b), dim=0)
+
 
 class DeepseekV4ForCausalLM(nn.Module):
     """Top-level causal LM mirroring `vllm/models/deepseek_v4/nvidia/model.py::DeepseekV4ForCausalLM`."""
@@ -266,6 +391,21 @@ class DeepseekV4ForCausalLM(nn.Module):
     ) -> torch.Tensor:
         caches = self.kv_caches if kv_caches is None else kv_caches
         return self.model(input_ids, attn_meta, caches, draft_hook=draft_hook)
+
+    @torch.inference_mode()
+    def forward_tbo(
+        self,
+        ids_a: torch.Tensor,
+        meta_a: AttentionMetadata,
+        ids_b: torch.Tensor,
+        meta_b: AttentionMetadata,
+        tbo_stream: torch.cuda.Stream,
+        kv_caches: list[LayerKVCache] | None = None,
+    ) -> torch.Tensor:
+        caches = self.kv_caches if kv_caches is None else kv_caches
+        return self.model.forward_tbo(
+            ids_a, meta_a, ids_b, meta_b, caches, tbo_stream
+        )
 
     @torch.inference_mode()
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

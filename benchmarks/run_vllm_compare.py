@@ -1,0 +1,285 @@
+"""Paired 8x RTX 5090 `vllm bench serve` comparison harness: vLLM 0.28.0 vs dsv4_vllm.
+
+Usage (only when all 8 GPUs are idle):
+    python3 benchmarks/run_vllm_compare.py --suite pareto --targets vllm-dp4-marlin dsv4-vllm-base dsv4-vllm-opt dsv4-vllm-dspark
+    python3 benchmarks/run_vllm_compare.py --suite sharegpt-qps --targets vllm-dp4-marlin dsv4-vllm-opt
+    python3 benchmarks/run_vllm_compare.py --suite all --output-dir benchmarks/results/run1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
+SHAREGPT_PATH = Path("/data/syh/infra/stage1/tp8-vllm-speed-sweep/sharegpt.json")
+
+
+def check_gpus_idle(max_used_mib: int = 500) -> None:
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+        text=True,
+    )
+    busy = []
+    for line in out.strip().splitlines():
+        idx, mem = [x.strip() for x in line.split(",")]
+        if int(mem) > max_used_mib:
+            busy.append((idx, int(mem)))
+    if busy:
+        raise RuntimeError(
+            f"Refusing to run 8-GPU benchmark while GPUs are occupied: {busy}. "
+            "Wait until all 8 GPUs are idle or pass --skip-gpu-check."
+        )
+
+
+def wait_healthy(port: int, proc: subprocess.Popen, timeout_s: int = 600) -> None:
+    deadline = time.time() + timeout_s
+    url = f"http://127.0.0.1:{port}/health"
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Server exited prematurely with rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                if r.status == 200:
+                    return
+        except Exception:
+            pass
+        time.sleep(2.0)
+    raise TimeoutError(f"Server on port {port} did not become healthy within {timeout_s}s")
+
+
+def server_command(target: str, port: int, master_port: int) -> list[str]:
+    if target == "vllm-dp4-marlin":
+        return [
+            sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+            "--model", str(MODEL_DIR),
+            "--served-model-name", "dsv4",
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--tensor-parallel-size", "2",
+            "--data-parallel-size", "4",
+            "--enable-expert-parallel",
+            "--max-model-len", "9216",
+            "--gpu-memory-utilization", "0.94",
+            "--no-enable-prefix-caching",
+            "--trust-remote-code",
+        ]
+    base = [
+        sys.executable, "-m", "dsv4_vllm.entrypoints.openai.launcher",
+        str(MODEL_DIR),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--master-port", str(master_port),
+        "--served-model-name", "dsv4",
+        "--max-model-len", "9216",
+        "--gpu-memory-utilization", "0.94",
+        "--ep-reduce-dtype", "bf16",
+        "--tp-reduce-dtype", "bf16",
+    ]
+    if target == "dsv4-vllm-base":
+        return base + [
+            "--no-marlin-5090-tuned",
+            "--no-fuse-mhc-fp8",
+            "--no-enable-fp8-comm",
+            "--no-enable-tbo",
+        ]
+    if target == "dsv4-vllm-opt":
+        return base + [
+            "--marlin-5090-tuned",
+            "--fuse-mhc-fp8",
+            "--enable-fp8-comm",
+            "--enable-tbo",
+            "--tbo-threshold", "32",
+        ]
+    if target == "dsv4-vllm-dspark":
+        return base + [
+            "--marlin-5090-tuned",
+            "--fuse-mhc-fp8",
+            "--enable-fp8-comm",
+            "--enable-tbo",
+            "--tbo-threshold", "32",
+            "--dspark",
+            "--adaptive-k",
+            "--dspark-max-batch", "16",
+        ]
+    raise ValueError(f"Unknown target: {target!r}")
+
+
+def suite_cases(suite: str) -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    if suite in ("pareto", "all"):
+        for c, n in ((1, 8), (4, 16), (16, 48), (64, 128), (128, 256)):
+            cases.append(
+                {
+                    "name": f"pareto_c{c}_in512_out256",
+                    "args": [
+                        "--backend", "openai",
+                        "--endpoint", "/v1/completions",
+                        "--dataset-name", "random",
+                        "--random-input-len", "512",
+                        "--random-output-len", "256",
+                        "--num-prompts", str(n),
+                        "--max-concurrency", str(c),
+                        "--ignore-eos",
+                        "--temperature", "0.0",
+                    ],
+                }
+            )
+    if suite in ("sharegpt-qps", "all") and SHAREGPT_PATH.exists():
+        for qps in (2.0, 4.0, 8.0, 16.0):
+            cases.append(
+                {
+                    "name": f"sharegpt_qps{qps:g}",
+                    "args": [
+                        "--backend", "openai-chat",
+                        "--endpoint", "/v1/chat/completions",
+                        "--dataset-name", "sharegpt",
+                        "--dataset-path", str(SHAREGPT_PATH),
+                        "--num-prompts", "200",
+                        "--request-rate", str(qps),
+                        "--temperature", "0.6",
+                        "--top-p", "0.95",
+                    ],
+                }
+            )
+    if suite in ("longctx-4k", "all"):
+        cases.append(
+            {
+                "name": "longctx_c32_in4096_out256",
+                "args": [
+                    "--backend", "openai",
+                    "--endpoint", "/v1/completions",
+                    "--dataset-name", "random",
+                    "--random-input-len", "4096",
+                    "--random-output-len", "256",
+                    "--num-prompts", "64",
+                    "--max-concurrency", "32",
+                    "--ignore-eos",
+                    "--temperature", "0.0",
+                ],
+            }
+        )
+    if suite in ("temp06", "all"):
+        for c, n in ((1, 8), (16, 48)):
+            cases.append(
+                {
+                    "name": f"stoch_t06_c{c}_in512_out256",
+                    "args": [
+                        "--backend", "openai",
+                        "--endpoint", "/v1/completions",
+                        "--dataset-name", "random",
+                        "--random-input-len", "512",
+                        "--random-output-len", "256",
+                        "--num-prompts", str(n),
+                        "--max-concurrency", str(c),
+                        "--ignore-eos",
+                        "--temperature", "0.6",
+                        "--top-p", "0.95",
+                    ],
+                }
+            )
+    return cases
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Paired 8x5090 vllm bench serve suite")
+    p.add_argument(
+        "--targets",
+        nargs="+",
+        default=["vllm-dp4-marlin", "dsv4-vllm-base", "dsv4-vllm-opt", "dsv4-vllm-dspark"],
+    )
+    p.add_argument(
+        "--suite",
+        choices=("pareto", "sharegpt-qps", "longctx-4k", "temp06", "all"),
+        default="pareto",
+    )
+    p.add_argument("--port", type=int, default=8010)
+    p.add_argument("--master-port", type=int, default=29610)
+    p.add_argument("--output-dir", type=Path, default=REPO_ROOT / "benchmarks/results/latest")
+    p.add_argument("--skip-gpu-check", action="store_true")
+    args = p.parse_args()
+
+    if not args.skip_gpu_check:
+        check_gpus_idle()
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    cases = suite_cases(args.suite)
+    summary: list[dict[str, Any]] = []
+
+    for t_idx, target in enumerate(args.targets):
+        port = args.port + t_idx
+        mport = args.master_port + t_idx
+        log_path = args.output_dir / f"{target}.server.log"
+        cmd = server_command(target, port, mport)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
+        print(f"\n=== Launching {target} on port {port} ===")
+        with log_path.open("w") as logf:
+            proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+        try:
+            wait_healthy(port, proc)
+            print(f"[READY] {target}")
+            for case in cases:
+                out_file = f"{target}__{case['name']}.json"
+                bcmd = [
+                    sys.executable, "-m", "vllm.entrypoints.cli.main", "bench", "serve",
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "--model", str(MODEL_DIR),
+                    "--served-model-name", "dsv4",
+                    "--save-result",
+                    "--result-dir", str(args.output_dir),
+                    "--result-filename", out_file,
+                    *case["args"],
+                ]
+                print(f"  -> Running {case['name']} ...")
+                subprocess.run(bcmd, check=True)
+                data = json.loads((args.output_dir / out_file).read_text())
+                summary.append(
+                    {
+                        "target": target,
+                        "case": case["name"],
+                        "completed": data["completed"],
+                        "failed": data["failed"],
+                        "out_tok_s": round(data["output_throughput"], 2),
+                        "tot_tok_s": round(data["total_token_throughput"], 2),
+                        "mean_ttft_ms": round(data["mean_ttft_ms"], 2),
+                        "p99_ttft_ms": round(data["p99_ttft_ms"], 2),
+                        "mean_tpot_ms": round(data["mean_tpot_ms"], 2),
+                        "p99_itl_ms": round(data["p99_itl_ms"], 2),
+                    }
+                )
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            time.sleep(3.0)
+
+    (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    md_lines = [
+        "| Target | Case | Out tok/s | Total tok/s | Mean TTFT (ms) | Mean TPOT (ms) | P99 ITL (ms) | Failed |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in summary:
+        md_lines.append(
+            f"| {r['target']} | {r['case']} | {r['out_tok_s']} | {r['tot_tok_s']} | "
+            f"{r['mean_ttft_ms']} | {r['mean_tpot_ms']} | {r['p99_itl_ms']} | {r['failed']} |"
+        )
+    (args.output_dir / "summary.md").write_text("\n".join(md_lines) + "\n")
+    print("\n" + "\n".join(md_lines))
+
+
+if __name__ == "__main__":
+    main()
