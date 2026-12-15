@@ -655,10 +655,33 @@ class DSparkDraftModel:
         local_logits = self._run_logits(owners, anchors, positions)
         last = self.blocks[-1]
         assert last.markov_w1 is not None and last.markov_w2 is not None
-        token = torch.tensor(anchors, device=device, dtype=torch.long)
+        # Zero-sync anchor read: reuse already-staged GPU buffer from _run_logits when captured.
+        at = bisect_left(self.graph_sizes, n) if self.graph_sizes else -1
+        if 0 <= at < len(self.graph_sizes):
+            token = self.logits_graph_inputs[self.graph_sizes[at]][1, :n].clone()
+        else:
+            token = torch.tensor(anchors, dtype=torch.long, pin_memory=True).to(
+                device, non_blocking=True
+            )
         proposed: list[torch.Tensor] = []
         active_stoch = [i for i, s in enumerate(params_list) if not s.is_greedy]
         probs_per_row: dict[int, list[torch.Tensor]] = {i: [] for i in active_stoch}
+        all_stoch = len(active_stoch) == n
+        same_p = False
+        p0 = params_list[active_stoch[0]] if active_stoch else None
+        s_idx: torch.Tensor | None = None
+        if active_stoch:
+            same_p = all(
+                (params_list[i].temperature, params_list[i].top_k, params_list[i].top_p, params_list[i].min_p)
+                == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
+                and generators[i] is None
+                for i in active_stoch
+            )
+            if same_p and not all_stoch and tp.rank_in_group == 0:
+                s_idx = torch.tensor(active_stoch, dtype=torch.long, pin_memory=True).to(
+                    device, non_blocking=True
+                )
+        from ..sample.sampler import _fi_sampling
 
         for j in range(k):
             embed = F.embedding(token, last.markov_w1)
@@ -682,22 +705,27 @@ class DSparkDraftModel:
                 else:
                     full_logits = shard_logits
                 if tp.rank_in_group == 0:
-                    next_tok = full_logits.argmax(dim=-1)
-                    p0 = params_list[active_stoch[0]]
-                    same_p = all(
-                        (params_list[i].temperature, params_list[i].top_k, params_list[i].top_p, params_list[i].min_p)
-                        == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
-                        and generators[i] is None
-                        for i in active_stoch
-                    )
-                    if same_p:
-                        s_idx = torch.tensor(active_stoch, device=device, dtype=torch.long)
+                    if same_p and all_stoch:
+                        q_batch = prepare_probs(full_logits, p0)
+                        if _fi_sampling is not None:
+                            token = _fi_sampling.sampling_from_probs(q_batch).to(torch.long)
+                        else:
+                            token = torch.multinomial(q_batch, 1).squeeze(-1)
+                        for orig_i in range(n):
+                            probs_per_row[orig_i].append(q_batch[orig_i])
+                    elif same_p and s_idx is not None:
+                        next_tok = full_logits.argmax(dim=-1)
                         q_batch = prepare_probs(full_logits.index_select(0, s_idx), p0)
-                        picked_batch = torch.multinomial(q_batch, 1).squeeze(-1)
+                        if _fi_sampling is not None:
+                            picked_batch = _fi_sampling.sampling_from_probs(q_batch).to(torch.long)
+                        else:
+                            picked_batch = torch.multinomial(q_batch, 1).squeeze(-1)
                         next_tok.index_copy_(0, s_idx, picked_batch)
                         for local_i, orig_i in enumerate(active_stoch):
                             probs_per_row[orig_i].append(q_batch[local_i])
+                        token = next_tok
                     else:
+                        next_tok = full_logits.argmax(dim=-1)
                         for orig_i in active_stoch:
                             row_p = prepare_probs(
                                 full_logits[orig_i : orig_i + 1], params_list[orig_i]
@@ -708,7 +736,7 @@ class DSparkDraftModel:
                                 row_p.unsqueeze(0), 1, generator=gen
                             ).squeeze()
                             next_tok[orig_i] = picked
-                    token = next_tok
+                        token = next_tok
                 else:
                     token = torch.empty(n, dtype=torch.long, device=device)
                 if tp.world_size > 1:

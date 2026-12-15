@@ -57,24 +57,41 @@ def determine_available_kv_blocks(
     baseline_other = initial_snapshot["device_used"] - initial_snapshot["reserved"]
     probe_blocks = _profile_blocks(model.max_len, width)
 
-    # Estimate bytes per block via two CacheLayout evaluations (exact accounting).
+    # Exact CacheLayout byte accounting via binary search (CacheLayout size is concave
+    # in `blocks`, so linear slope interpolation over-allocates in the mid-range and
+    # under-allocates near the floor).
+    def _layout_bytes(n_blocks: int) -> int:
+        return sum(
+            CacheLayout(n_blocks, max_requests, model.max_len, width)
+            .sizes(ratios)
+            .values()
+        )
+
     low_layout = CacheLayout(probe_blocks, max_requests, model.max_len, width)
-    hi_blocks = min(low_layout.max_blocks, probe_blocks + 1024)
-    hi_layout = CacheLayout(hi_blocks, max_requests, model.max_len, width)
-    low_bytes = sum(low_layout.sizes(ratios).values())
-    hi_bytes = sum(hi_layout.sizes(ratios).values())
-    bytes_per_block = (hi_bytes - low_bytes) / max(1, hi_blocks - probe_blocks)
+    low_bytes = _layout_bytes(probe_blocks)
+    max_blocks = low_layout.max_blocks
 
     cur = memory_snapshot(device)
-    # Reserve conservative activation + CUDA graph capture headroom (~1.6 GiB).
-    capture_headroom = int(1.6 * GIB)
+    # Reserve activation headroom (~0.6 GiB inside budget, matching vLLM peak activation
+    # profiling) while guaranteeing at least 2.4 GiB total headroom below physical VRAM
+    # for CUDA graph capture + NCCL/allocator slack.
+    unreserved_vram = max(0, total - budget)
+    capture_headroom = max(int(0.6 * GIB), int(2.4 * GIB) - unreserved_vram)
     used_now = cur["device_used"] - baseline_other + capture_headroom
     available_for_kv = max(0, budget - used_now)
 
     selected = probe_blocks
-    if available_for_kv > low_bytes:
-        extra = int((available_for_kv - low_bytes) // max(1.0, bytes_per_block))
-        selected = min(low_layout.max_blocks, probe_blocks + extra)
+    if available_for_kv >= low_bytes:
+        lo, hi = probe_blocks, max_blocks
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _layout_bytes(mid) <= available_for_kv:
+                lo = mid
+            else:
+                hi = mid - 1
+        selected = lo
+    selected_bytes = _layout_bytes(selected)
+    bytes_per_block = selected_bytes / max(1, selected)
 
     if dist.is_initialized():
         t = torch.tensor([selected], dtype=torch.int64, device=device)

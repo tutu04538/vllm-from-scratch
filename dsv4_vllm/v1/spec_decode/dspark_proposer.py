@@ -193,53 +193,151 @@ class DSparkProposer:
                     for it in stoch_items
                 )
                 all_probs = prepare_probs(all_logits, p0) if same_params else None
-                row_off = 0
-                for idx_s, (key, _f, _ec, cands, q_probs, params, gen) in enumerate(stoch_items):
-                    ln = lengths[idx_s]
-                    if not cands or q_probs is None:
-                        if all_probs is not None:
-                            tok = torch.multinomial(
-                                all_probs[row_off + ln - 1 : row_off + ln], 1, generator=gen
-                            )
-                            res = [int(tok.item())]
+                all_unseeded = all(it[6] is None for it in stoch_items)
+                if all_unseeded:
+                    from ..sample.sampler import _fi_sampling
+
+                    if all_probs is None:
+                        prob_chunks = []
+                        ro = 0
+                        for idx_s, item in enumerate(stoch_items):
+                            ln = lengths[idx_s]
+                            prob_chunks.append(prepare_probs(all_logits[ro : ro + ln], item[5]))
+                            ro += ln
+                        all_probs = torch.cat(prob_chunks, dim=0)
+
+                    B = len(stoch_items)
+                    offsets_list: list[int] = []
+                    k_lens_list: list[int] = []
+                    has_spec_list: list[bool] = []
+                    q_offsets_list: list[int] = []
+                    q_chunks: list[torch.Tensor] = []
+                    max_c = 0
+                    ro = 0
+                    qo = 0
+                    for idx_s, (_k, _f, _ec, cands, q_probs, _p, _g) in enumerate(stoch_items):
+                        offsets_list.append(ro)
+                        ro += lengths[idx_s]
+                        if cands and q_probs is not None:
+                            kc = len(cands)
+                            k_lens_list.append(kc)
+                            has_spec_list.append(True)
+                            q_offsets_list.append(qo)
+                            q_chunks.append(q_probs[:kc].float())
+                            qo += kc
+                            if kc > max_c:
+                                max_c = kc
                         else:
-                            tok = sample_from_logits(
-                                all_logits[row_off + ln - 1 : row_off + ln], [params], [gen], tp_group=None
-                            )
-                            res = [int(tok[0].item())]
+                            k_lens_list.append(0)
+                            has_spec_list.append(False)
+                            q_offsets_list.append(0)
+
+                    offsets_t = torch.tensor(offsets_list, dtype=torch.long, pin_memory=True).to(device, non_blocking=True)
+                    lengths_t = torch.tensor(lengths, dtype=torch.long, pin_memory=True).to(device, non_blocking=True)
+                    if max_c == 0:
+                        p_final = all_probs.index_select(0, offsets_t + lengths_t - 1)
+                        if _fi_sampling is not None:
+                            final_tok = _fi_sampling.sampling_from_probs(p_final).to(torch.long)
+                        else:
+                            final_tok = torch.multinomial(p_final, 1).squeeze(-1)
+                        buf[:, 0] = 1
+                        buf[:, 1] = final_tok
                     else:
-                        k_c = len(cands)
-                        p_slice = (
-                            all_probs[row_off : row_off + ln]
-                            if all_probs is not None
-                            else prepare_probs(all_logits[row_off : row_off + ln], params)
-                        )
-                        u = torch.rand(k_c, device=device, dtype=torch.float32, generator=gen)
-                        q_slice = q_probs[:k_c].float()
-                        cand_t = torch.tensor(cands, device=device, dtype=torch.long)
-                        p_tok = p_slice[:k_c].gather(1, cand_t.unsqueeze(1)).squeeze(1)
-                        q_tok = q_slice.gather(1, cand_t.unsqueeze(1)).squeeze(1)
-                        accept_mask = (u < (p_tok / q_tok.clamp_min(1e-12)).clamp_max(1.0)).tolist()
-                        res = []
-                        rejected_at = -1
-                        for ci, ok in enumerate(accept_mask):
-                            if ok:
-                                res.append(int(cands[ci]))
-                            else:
-                                rejected_at = ci
-                                break
-                        if rejected_at >= 0:
-                            residual = (p_slice[rejected_at] - q_slice[rejected_at]).clamp_min(0.0)
-                            r_sum = residual.sum()
-                            dist_vec = (residual / r_sum) if float(r_sum.item()) > 1e-12 else p_slice[rejected_at]
-                            corr = torch.multinomial(dist_vec.unsqueeze(0), 1, generator=gen)
-                            res.append(int(corr.item()))
+                        cands_pad_cpu = torch.zeros((B, max_c), dtype=torch.long, pin_memory=True)
+                        p_rows_cpu = torch.zeros((B, max_c), dtype=torch.long, pin_memory=True)
+                        q_rows_cpu = torch.zeros((B, max_c), dtype=torch.long, pin_memory=True)
+                        valid_cpu = torch.zeros((B, max_c), dtype=torch.bool, pin_memory=True)
+                        for idx_s, (_k, _f, _ec, cands, q_probs, _p, _g) in enumerate(stoch_items):
+                            kc = k_lens_list[idx_s]
+                            if kc > 0:
+                                cands_pad_cpu[idx_s, :kc] = torch.tensor(cands, dtype=torch.long)
+                                ro_i = offsets_list[idx_s]
+                                qo_i = q_offsets_list[idx_s]
+                                for j in range(kc):
+                                    p_rows_cpu[idx_s, j] = ro_i + j
+                                    q_rows_cpu[idx_s, j] = qo_i + j
+                                    valid_cpu[idx_s, j] = True
+                        cands_pad = cands_pad_cpu.to(device, non_blocking=True)
+                        p_rows = p_rows_cpu.to(device, non_blocking=True)
+                        q_rows = q_rows_cpu.to(device, non_blocking=True)
+                        valid_mask = valid_cpu.to(device, non_blocking=True)
+                        k_lens_t = torch.tensor(k_lens_list, dtype=torch.long, pin_memory=True).to(device, non_blocking=True)
+                        has_spec_t = torch.tensor(has_spec_list, dtype=torch.bool, pin_memory=True).to(device, non_blocking=True)
+                        q_offsets_t = torch.tensor(q_offsets_list, dtype=torch.long, pin_memory=True).to(device, non_blocking=True)
+
+                        q_cat = torch.cat(q_chunks, dim=0)
+                        p_tok = all_probs[p_rows, cands_pad]
+                        q_tok = q_cat[q_rows, cands_pad]
+                        u = torch.rand((B, max_c), device=device, dtype=torch.float32)
+                        accept = valid_mask & (u < (p_tok / q_tok.clamp_min(1e-12)).clamp_max(1.0))
+                        prefix_ok = accept.to(torch.int32).cumprod(dim=1).to(torch.bool)
+                        n_acc = prefix_ok.sum(dim=1)
+                        is_rejected = has_spec_t & (n_acc < k_lens_t)
+
+                        final_p_row = torch.where(has_spec_t, offsets_t + n_acc, offsets_t + lengths_t - 1)
+                        p_final = all_probs.index_select(0, final_p_row)
+                        q_rej_row = (q_offsets_t + n_acc.clamp_max(max_c - 1)).clamp_max(q_cat.size(0) - 1)
+                        q_rej = q_cat.index_select(0, q_rej_row)
+                        residual = (p_final - q_rej).clamp_min(0.0)
+                        r_sum = residual.sum(dim=-1, keepdim=True)
+                        use_res = is_rejected.unsqueeze(-1) & (r_sum > 1e-12)
+                        sample_probs = torch.where(use_res, residual / r_sum.clamp_min(1e-12), p_final)
+                        if _fi_sampling is not None:
+                            final_tok = _fi_sampling.sampling_from_probs(sample_probs).to(torch.long)
                         else:
-                            bonus = torch.multinomial(p_slice[k_c : k_c + 1], 1, generator=gen)
-                            res.append(int(bonus.item()))
-                    buf[idx_s, 0] = len(res)
-                    buf[idx_s, 1 : 1 + len(res)] = torch.tensor(res, dtype=torch.long, device=device)
-                    row_off += ln
+                            final_tok = torch.multinomial(sample_probs, 1).squeeze(-1)
+
+                        buf[:, 0] = n_acc + 1
+                        buf[:, 1 : 1 + max_c] = cands_pad
+                        buf.scatter_(1, (n_acc + 1).unsqueeze(1), final_tok.unsqueeze(1))
+                else:
+                    row_off = 0
+                    for idx_s, (key, _f, _ec, cands, q_probs, params, gen) in enumerate(stoch_items):
+                        ln = lengths[idx_s]
+                        if not cands or q_probs is None:
+                            if all_probs is not None:
+                                tok = torch.multinomial(
+                                    all_probs[row_off + ln - 1 : row_off + ln], 1, generator=gen
+                                )
+                                res = [int(tok.item())]
+                            else:
+                                tok = sample_from_logits(
+                                    all_logits[row_off + ln - 1 : row_off + ln], [params], [gen], tp_group=None
+                                )
+                                res = [int(tok[0].item())]
+                        else:
+                            k_c = len(cands)
+                            p_slice = (
+                                all_probs[row_off : row_off + ln]
+                                if all_probs is not None
+                                else prepare_probs(all_logits[row_off : row_off + ln], params)
+                            )
+                            u = torch.rand(k_c, device=device, dtype=torch.float32, generator=gen)
+                            q_slice = q_probs[:k_c].float()
+                            cand_t = torch.tensor(cands, device=device, dtype=torch.long)
+                            p_tok = p_slice[:k_c].gather(1, cand_t.unsqueeze(1)).squeeze(1)
+                            q_tok = q_slice.gather(1, cand_t.unsqueeze(1)).squeeze(1)
+                            accept_mask = (u < (p_tok / q_tok.clamp_min(1e-12)).clamp_max(1.0)).tolist()
+                            res = []
+                            rejected_at = -1
+                            for ci, ok in enumerate(accept_mask):
+                                if ok:
+                                    res.append(int(cands[ci]))
+                                else:
+                                    rejected_at = ci
+                                    break
+                            if rejected_at >= 0:
+                                residual = (p_slice[rejected_at] - q_slice[rejected_at]).clamp_min(0.0)
+                                r_sum = residual.sum()
+                                dist_vec = (residual / r_sum) if float(r_sum.item()) > 1e-12 else p_slice[rejected_at]
+                                corr = torch.multinomial(dist_vec.unsqueeze(0), 1, generator=gen)
+                                res.append(int(corr.item()))
+                            else:
+                                bonus = torch.multinomial(p_slice[k_c : k_c + 1], 1, generator=gen)
+                                res.append(int(bonus.item()))
+                        buf[idx_s, 0] = len(res)
+                        buf[idx_s, 1 : 1 + len(res)] = torch.tensor(res, dtype=torch.long, device=device)
+                        row_off += ln
             if tp.world_size > 1:
                 tp.broadcast(buf, src=0)
             buf_host = buf.tolist()
