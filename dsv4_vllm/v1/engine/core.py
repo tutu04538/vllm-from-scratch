@@ -378,18 +378,19 @@ class EngineCore:
                 for r in self.scheduler.running
             )
         )
-        if self.pending is not None:
-            local_can = int(can_overlap)
-            # All DP replicas must agree on draining vs overlapping.
-            if self.dp_size > 1 and self.control_group is not None:
-                agree = torch.tensor([local_can], dtype=torch.int64)
-                if dist.get_backend(self.control_group) == "nccl":
-                    agree = agree.to(self.runner.device)
-                dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=self.control_group)
-                can_overlap = bool(agree.item())
-            if not can_overlap:
-                ev, _ = self._drain_pending()
-                events.extend(ev)
+        # All DP replicas MUST enter the overlap agreement collective unconditionally
+        # (even when one replica is idle with self.pending is None at con=1), otherwise
+        # busy ranks call all_reduce(agree, size=1) while idle ranks jump to _sync_int_max(size=3)!
+        if self.dp_size > 1 and self.control_group is not None:
+            local_can = 1 if self.pending is None else int(can_overlap)
+            agree = torch.tensor([local_can], dtype=torch.int64)
+            if dist.get_backend(self.control_group) == "nccl":
+                agree = agree.to(self.runner.device)
+            dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=self.control_group)
+            can_overlap = bool(agree.item())
+        if self.pending is not None and not can_overlap:
+            ev, _ = self._drain_pending()
+            events.extend(ev)
 
         plan = self.scheduler.schedule()
         self._sync_block_tables(plan)
