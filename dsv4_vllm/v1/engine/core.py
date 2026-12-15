@@ -254,10 +254,14 @@ class EngineCore:
                 elif start < req.num_prompt_tokens:
                     is_prefill_or_mixed = True
 
+            spec_toks = plan.scheduled_spec_decode_tokens.get(req_id, ())
+            base_count = count - len(spec_toks)
             for j in range(count):
                 pos = start + j
                 row_idx = len(ids)
-                if pos < len(req.all_token_ids):
+                if j >= base_count and spec_toks:
+                    tok = spec_toks[j - base_count]
+                elif pos < len(req.all_token_ids):
                     tok = req.all_token_ids[pos]
                 else:
                     tok = 0

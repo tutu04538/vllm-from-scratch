@@ -440,12 +440,17 @@ class DSparkDraftModel:
             att = blk.wo_b(o.flatten(1))
             att = tp.reduce_scatter_tokens(att) if use_sp else tp.all_reduce(att)
 
-            h, post, mix, x = blk.ffn_hc.bridge(att, h, post, mix)
+            if self.vllm_config.kernel_config.fuse_mhc_fp8:
+                h, post, mix, x, ffn_fp8 = blk.ffn_hc.bridge_with_fp8(att, h, post, mix)
+            else:
+                h, post, mix, x = blk.ffn_hc.bridge(att, h, post, mix)
+                ffn_fp8 = None
             ffn = blk.mlp(
                 x,
                 local_ids,
                 shared_expert_stream=side,
                 group_ep_all_gather=group_ep,
+                fp8_input=ffn_fp8,
             )
             h = blk.ffn_hc.post(ffn, h, post, mix)
 
