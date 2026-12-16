@@ -631,6 +631,130 @@ __global__ void sm120_unpack_fp8_routing_comm_kernel(
     }
 }
 
+// ============================================================================
+// 6. Zero-torch.nonzero EP All-to-All Dedup Meta + Fused Gather-Pack (~4 us!)
+//    Computes deduplicated send_counts[ep_size], per-expert histogram[num_experts],
+//    and compact send_tok_idx[s_tot] in 1 single CTA with ZERO GPU->CPU sync!
+//    Packing send_counts + expert_hist into send_meta[ep_size, 1 + experts_per_rank]
+//    also lets the receiver compute exact 128-aligned total_padded on CPU inside
+//    the single NCCL split-exchange sync (eliminating num_padded_t.item() too!).
+// ============================================================================
+__global__ void sm120_ep_dedup_meta_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ send_meta,
+    int64_t* __restrict__ send_tok_idx,
+    int m_loc,
+    int K,
+    int ep_size,
+    int experts_per_rank
+) {
+    __shared__ int32_t s_counts[16];
+    __shared__ int32_t s_cursors[16];
+    __shared__ int32_t s_hist[256];
+
+    const int tid = threadIdx.x;
+    const int num_experts = ep_size * experts_per_rank;
+    if (tid < 16) {
+        s_counts[tid] = 0;
+        s_cursors[tid] = 0;
+    }
+    if (tid < num_experts) {
+        s_hist[tid] = 0;
+    }
+    __syncthreads();
+
+    // Pass 1: count unique destination EP ranks per token + per-expert histogram
+    for (int t = tid; t < m_loc; t += blockDim.x) {
+        uint32_t rmask = 0u;
+        const int base = t * K;
+        for (int j = 0; j < K; ++j) {
+            int e = topk_ids[base + j];
+            if (e >= 0 && e < num_experts) {
+                atomicAdd(&s_hist[e], 1);
+                rmask |= (1u << (e / experts_per_rank));
+            }
+        }
+        while (rmask) {
+            int r = __ffs(rmask) - 1;
+            rmask &= (rmask - 1u);
+            atomicAdd(&s_counts[r], 1);
+        }
+    }
+    __syncthreads();
+
+    // Exclusive prefix sum over ep_size ranks (<= 16)
+    if (tid == 0) {
+        int acc = 0;
+        for (int r = 0; r < ep_size; ++r) {
+            s_cursors[r] = acc;
+            acc += s_counts[r];
+        }
+    }
+    __syncthreads();
+
+    // Write send_meta[ep_size, 1 + experts_per_rank]
+    const int meta_cols = 1 + experts_per_rank;
+    if (tid < ep_size) {
+        send_meta[tid * meta_cols] = s_counts[tid];
+    }
+    if (tid < num_experts) {
+        int r = tid / experts_per_rank;
+        int le = tid % experts_per_rank;
+        send_meta[r * meta_cols + 1 + le] = s_hist[tid];
+    }
+
+    // Pass 2: scatter token indices into compact destination-rank segments
+    for (int t = tid; t < m_loc; t += blockDim.x) {
+        uint32_t rmask = 0u;
+        const int base = t * K;
+        for (int j = 0; j < K; ++j) {
+            int e = topk_ids[base + j];
+            if (e >= 0 && e < num_experts) {
+                rmask |= (1u << (e / experts_per_rank));
+            }
+        }
+        while (rmask) {
+            int r = __ffs(rmask) - 1;
+            rmask &= (rmask - 1u);
+            int pos = atomicAdd(&s_cursors[r], 1);
+            send_tok_idx[pos] = static_cast<int64_t>(t);
+        }
+    }
+}
+
+__global__ void sm120_pack_fp8_routing_gather_kernel(
+    const uint8_t* __restrict__ in_q,
+    const int32_t* __restrict__ in_sf,
+    int in_sf_stride,
+    const float* __restrict__ in_weights,
+    const int32_t* __restrict__ in_ids,
+    const int64_t* __restrict__ send_tok_idx,
+    uint8_t* __restrict__ out_packed,
+    int H,
+    int K,
+    int row_bytes
+) {
+    const int dst_row_idx = blockIdx.x;
+    const int src_row = static_cast<int>(send_tok_idx[dst_row_idx]);
+    const int tid = threadIdx.x;
+    const int sf_cols = H / 512;
+    uint8_t* dst_row = out_packed + static_cast<int64_t>(dst_row_idx) * row_bytes;
+
+    for (int off = tid * 16; off < H; off += blockDim.x * 16) {
+        *reinterpret_cast<uint4*>(dst_row + off) =
+            *reinterpret_cast<const uint4*>(in_q + static_cast<int64_t>(src_row) * H + off);
+    }
+    if (tid < sf_cols) {
+        reinterpret_cast<int32_t*>(dst_row + H)[tid] = in_sf[tid * in_sf_stride + src_row];
+    }
+    if (tid < K) {
+        const int w_off = H + sf_cols * 4;
+        const int i_off = w_off + K * 4;
+        reinterpret_cast<float*>(dst_row + w_off)[tid] = in_weights[static_cast<int64_t>(src_row) * K + tid];
+        reinterpret_cast<int32_t*>(dst_row + i_off)[tid] = in_ids[static_cast<int64_t>(src_row) * K + tid];
+    }
+}
+
 } // namespace
 
 void sm120_fast_align_local(
@@ -815,6 +939,49 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> sm120_unp
     return {out_q, out_sf, out_w, out_ids};
 }
 
+void sm120_ep_dedup_meta(
+    torch::Tensor topk_ids,
+    torch::Tensor send_meta,
+    torch::Tensor send_tok_idx,
+    int ep_size,
+    int experts_per_rank
+) {
+    int m_loc = topk_ids.size(0);
+    int K = topk_ids.size(1);
+    TORCH_CHECK(ep_size <= 16 && ep_size * experts_per_rank <= 256, "ep_size<=16 and num_experts<=256");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    sm120_ep_dedup_meta_kernel<<<1, 256, 0, stream>>>(
+        topk_ids.data_ptr<int32_t>(),
+        send_meta.data_ptr<int32_t>(),
+        send_tok_idx.data_ptr<int64_t>(),
+        m_loc, K, ep_size, experts_per_rank
+    );
+}
+
+torch::Tensor sm120_pack_fp8_routing_gather(
+    torch::Tensor in_q, torch::Tensor in_sf,
+    torch::Tensor in_weights, torch::Tensor in_ids,
+    torch::Tensor send_tok_idx, int s_tot
+) {
+    int H = in_q.size(1);
+    int K = in_ids.size(1);
+    int sf_bytes = (H / 512) * 4;
+    int row_bytes = ((H + sf_bytes + 8 * K + 15) / 16) * 16;
+    auto out = torch::empty({s_tot, row_bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(in_q.device()));
+    if (s_tot == 0) return out;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    sm120_pack_fp8_routing_gather_kernel<<<s_tot, 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(in_q.data_ptr()),
+        in_sf.data_ptr<int32_t>(), static_cast<int>(in_sf.stride(1)),
+        in_weights.data_ptr<float>(),
+        in_ids.data_ptr<int32_t>(),
+        send_tok_idx.data_ptr<int64_t>(),
+        out.data_ptr<uint8_t>(),
+        H, K, row_bytes
+    );
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fast_align_local", &sm120_fast_align_local);
     m.def("w4a8_moe_k256", &sm120_w4a8_moe_k256);
@@ -823,4 +990,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dg_unpermute_bf16", &sm120_dg_unpermute_bf16);
     m.def("pack_fp8_routing_comm", &sm120_pack_fp8_routing_comm);
     m.def("unpack_fp8_routing_comm", &sm120_unpack_fp8_routing_comm);
+    m.def("ep_dedup_meta", &sm120_ep_dedup_meta);
+    m.def("pack_fp8_routing_gather", &sm120_pack_fp8_routing_gather);
 }

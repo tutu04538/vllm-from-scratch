@@ -237,6 +237,8 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         out: torch.Tensor,
+        *,
+        precomputed_total_padded: int | None = None,
     ) -> torch.Tensor:
         """Prefill (M > 1024, Eager mode): DeepGEMM FP8xFP4 sharing raw MXFP4 weights + pre-allocated scratch."""
         assert self.w13 is not None and self.w2 is not None
@@ -264,7 +266,11 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             cfg.num_local_experts,
             align,
         )
-        total_padded = int(num_padded_t.item())
+        total_padded = (
+            precomputed_total_padded
+            if precomputed_total_padded is not None
+            else int(num_padded_t.item())
+        )
         out.zero_()
         if total_padded == 0:
             return out
@@ -311,6 +317,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         topk_ids: torch.Tensor,
         *,
         out_dtype: torch.dtype = torch.bfloat16,
+        precomputed_total_padded: int | None = None,
     ) -> torch.Tensor:
         m = a_q.size(0)
         if m == 0:
@@ -318,7 +325,14 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         out = torch.empty((m, a_q.size(1)), dtype=out_dtype, device=self.device)
         # Use DeepGEMM only in Prefill (M > 1024 and outside CUDA Graph capture)
         if m > 1024 and not torch.cuda.is_current_stream_capturing():
-            return self._apply_prefill_deepgemm(a_q, a_sf, topk_weights, topk_ids, out)
+            return self._apply_prefill_deepgemm(
+                a_q,
+                a_sf,
+                topk_weights,
+                topk_ids,
+                out,
+                precomputed_total_padded=precomputed_total_padded,
+            )
         return self._apply_decode_sm120(a_q, a_sf, topk_weights, topk_ids, out)
 
     def apply(

@@ -19,6 +19,7 @@ class PrepareResult:
     topk_ids: torch.Tensor
     out_dtype: torch.dtype
     combine_ctx: Any = None
+    precomputed_total_padded: int | None = None
 
 
 class FusedMoEPrepareAndFinalize(ABC):
