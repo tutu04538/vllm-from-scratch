@@ -104,7 +104,12 @@ def determine_available_kv_blocks(
     # Reserve measured peak activation + modest CUDA-Graph pool cushion (1.2 GiB total below
     # physical VRAM; any unreserved VRAM outside `utilization` already counts toward graphs!).
     unreserved_vram = max(0, total - budget)
-    graph_cushion_inside_budget = max(0, int(1.6 * GIB) - unreserved_vram)
+    has_dspark = bool(
+        getattr(getattr(model, "vllm_config", None), "speculative_config", None)
+        and model.vllm_config.speculative_config.method == "dspark"
+    )
+    target_cushion = int(3.15 * GIB) if has_dspark else int(2.0 * GIB)
+    graph_cushion_inside_budget = max(0, target_cushion - unreserved_vram)
     available_for_kv = max(
         0, budget - non_kv_used - peak_activation - graph_cushion_inside_budget
     )

@@ -517,6 +517,7 @@ class EngineCore:
                         owners_gpu=p_prev.owners_gpu,
                         sampled_gpu=sampled_gpu_n,
                         hidden_states=self.runner.last_hidden(local_rows_n),
+                        local_logits=self.runner.last_local_logits(local_rows_n),
                         k_cur=p_prev.k_next,
                         k_next=k_next_2,
                         width=width_n,
@@ -612,8 +613,19 @@ class EngineCore:
             and self.runner.supports_unequal_dp_eager
         )
         if unequal_dp_eager:
+            # Bucket to fixed pre-warmed Eager buckets so neither M nor SP (M // tp_sz)
+            # ever triggers a 1.8s DeepGEMM runtime JIT compile on odd remainder chunks!
             tp_sz = max(1, get_tp_group().world_size)
-            step_rows = max(tp_sz, ((local_rows + tp_sz - 1) // tp_sz) * tp_sz)
+            max_tok = self.runner.max_tokens
+            _eager_buckets = (16, 32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048)
+            if local_rows <= tp_sz:
+                step_rows = tp_sz
+            else:
+                step_rows = next(
+                    (b for b in _eager_buckets if b >= local_rows and b <= max_tok),
+                    min(max_tok, max(tp_sz, ((local_rows + 255) // 256) * 256)),
+                )
+                step_rows = max(tp_sz, ((step_rows + tp_sz - 1) // tp_sz) * tp_sz)
         else:
             step_rows = global_rows
 
@@ -741,6 +753,7 @@ class EngineCore:
                         owners_gpu=owners_gpu_a,
                         sampled_gpu=sampled_gpu,
                         hidden_states=self.runner.last_hidden(local_rows),
+                        local_logits=self.runner.last_local_logits(local_rows),
                         k_cur=async_k_cur,
                         k_next=k_next_a,
                         width=width_a,

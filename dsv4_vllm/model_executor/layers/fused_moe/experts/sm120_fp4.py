@@ -43,8 +43,6 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         super().__init__(moe_config, device)
         self.w13: torch.Tensor | None = None
         self.w2: torch.Tensor | None = None
-        self.s13_raw: torch.Tensor | None = None
-        self.s2_raw: torch.Tensor | None = None
         self.s13_dg: torch.Tensor | None = None
         self.s2_dg: torch.Tensor | None = None
 
@@ -77,8 +75,6 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         cfg = self.moe_config
         self.w13 = w13
         self.w2 = w2
-        self.s13_raw = s13
-        self.s2_raw = s2
         self.s13_dg = _dg_scale_layout(s13, 2 * cfg.intermediate_size, cfg.hidden_dim)
         self.s2_dg = _dg_scale_layout(s2, cfg.hidden_dim, cfg.intermediate_size)
         # Ensure CUDA extension is compiled before CUDA Graph capture
@@ -145,6 +141,8 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             cap = max(total_padded, 8192)
             max_bf16_cols = max(2 * cfg.intermediate_size, h)
             max_fp8_cols = max(h, cfg.intermediate_size)
+            for _k in ("fp8_buf", "sf_buf", "m_indices", "bf16_buf"):
+                buf.pop(_k, None)
             buf["cap_compute"] = cap
             buf["h"] = h
             buf["fp8_buf"] = torch.empty(cap * max_fp8_cols, dtype=torch.float8_e4m3fn, device=self.device)
@@ -166,7 +164,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         out: torch.Tensor,
     ) -> torch.Tensor:
         assert self.w13 is not None and self.w2 is not None
-        assert self.s13_raw is not None and self.s2_raw is not None
+        assert self.s13_dg is not None and self.s2_dg is not None
         ops = sm120_fp4_ops()
         cfg = self.moe_config
         m = a_q.size(0)
@@ -209,7 +207,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
 
         mm1 = self._mm1_bf16[:r]
         ops.w4a8_moe_k256(
-            a_q, a_sf, self.w13, self.s13_raw,
+            a_q, a_sf, self.w13, self.s13_dg,
             sorted_ids, expert_ids, self._num_padded,
             topk_weights, mm1,
             r, k, 1, tile_m, tile_n, 1, 0, False,
@@ -225,7 +223,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
 
         out.zero_()
         ops.w4a8_moe_k256(
-            act_q, act_sf, self.w2, self.s2_raw,
+            act_q, act_sf, self.w2, self.s2_dg,
             sorted_ids, expert_ids, self._num_padded,
             topk_weights, out,
             r, 1, k, tile_m, tile_n, 1, 1, True,

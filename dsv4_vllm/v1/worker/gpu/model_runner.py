@@ -19,6 +19,10 @@ from ....model_executor.models.deepseek_v4 import (
     C4AuxStreams,
     DeepseekV4ForCausalLM,
 )
+from ....kernels.fused_rejection_sample import (
+    tp_gumbel_onehot_rejection_from_local_logits,
+    tp_gumbel_sample_from_local_logits,
+)
 from ...sample import Sampler, SamplingMetadata
 from .block_table import BlockTables
 from .cudagraph_utils import CUDAGraphManager
@@ -85,6 +89,13 @@ class GPUModelRunner:
             dtype=torch.bfloat16,
         )
         self._last_hidden: torch.Tensor | None = None
+        self.local_logits = torch.empty(
+            (self.cudagraph.max_captured_size, model.lm_head.shard_size),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        self._last_local_logits: torch.Tensor | None = None
+        self._rng_step = 1
         self._stoch_idx_pin = torch.empty(
             self.max_tokens, dtype=torch.long, pin_memory=True
         )
@@ -187,14 +198,93 @@ class GPUModelRunner:
             self._last_hidden = hidden
 
         if sample_rows is None:
-            self.sampled[:n].copy_(self.model.greedy(hidden))
+            if decode and n <= self.local_logits.size(0):
+                torch.mm(hidden, self.model.lm_head.weight.T, out=self.local_logits[:n])
+                self._last_local_logits = None
+                self.sampled[:n].copy_(
+                    self.model.lm_head.greedy_from_shard(self.local_logits[:n])
+                )
+            else:
+                local_l = torch.mm(hidden, self.model.lm_head.weight.T)
+                self._last_local_logits = local_l
+                self.sampled[:n].copy_(self.model.lm_head.greedy_from_shard(local_l))
         elif sample_rows:
+            self._last_local_logits = None
             k_sr = len(sample_rows)
             self._sample_rows_pin[:k_sr].copy_(torch.tensor(sample_rows, dtype=torch.long))
             index = self._sample_rows_pin[:k_sr].to(self.device, non_blocking=True)
             self.sampled.index_copy_(
                 0, index, self.model.greedy(hidden.index_select(0, index))
             )
+
+    @torch.inference_mode()
+    def warmup_deepgemm_eager_buckets(self) -> None:
+        """Pre-warm DeepGEMM SM120 M heuristic buckets across (128, max_tokens] at startup.
+
+        Prevents 1.7-2.1s runtime DeepGEMM JIT compilation stalls when uneven chunked-prefill
+        remainder batches (e.g. M=281, 291, 700, 743) occur during mixed prefill+DSpark serving.
+        """
+        from ....model_executor.layers.linear import FP8BlockLinear, FP8GroupedEinsum
+
+        max_m = int(self.vllm_config.scheduler_config.max_num_batched_tokens)
+        if max_m <= 128:
+            return
+        tp_sz = max(1, get_tp_group().world_size)
+        eager_buckets = (4, 8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048)
+        m_full = {
+            ((min(m, max_m) + tp_sz - 1) // tp_sz) * tp_sz
+            for m in (*eager_buckets, max_m)
+            if m <= max_m
+        }
+        # Include Sequence-Parallel local token counts (M // tp_sz) used by qkv_proj / shared_experts!
+        m_sp = {max(1, m // tp_sz) for m in m_full} if tp_sz > 1 else set()
+        buckets = sorted(m_full | m_sp)
+        ein_buckets = sorted(m_full)
+        if not buckets:
+            return
+
+        seen_lin: dict[tuple[int, int], FP8BlockLinear] = {}
+        seen_ein: dict[tuple[int, int, int], FP8GroupedEinsum] = {}
+        for mod in self.model.modules():
+            if isinstance(mod, FP8BlockLinear):
+                key = (mod.out_features, mod.in_features)
+                if key not in seen_lin and mod._dg_weight is not None:
+                    seen_lin[key] = mod
+            elif isinstance(mod, FP8GroupedEinsum):
+                if mod._dg_weight is not None:
+                    w = mod._dg_weight[0]
+                    key_e = (int(w.shape[0]), int(w.shape[1]), int(w.shape[2]))
+                    if key_e not in seen_ein:
+                        seen_ein[key_e] = mod
+
+        for (_n_out, k_in), mod in seen_lin.items():
+            for m in buckets:
+                x = torch.zeros((m, k_in), dtype=torch.bfloat16, device=self.device)
+                _ = mod(x, partial_output=True)
+        for (g, d, r), mod in seen_ein.items():
+            import deep_gemm
+
+            for m in ein_buckets:
+                a_q = torch.zeros((m, g, r), dtype=torch.float8_e4m3fn, device=self.device)
+                a_sf = deep_gemm.transform_sf_into_required_layout(
+                    sf=torch.ones((g, m, r // 128), dtype=torch.float32, device=self.device),
+                    mn=m,
+                    k=r,
+                    recipe=(1, 1, 128),
+                    num_groups=g,
+                    is_sfa=True,
+                ).transpose(0, 1)
+                out = torch.empty((m, g, d), dtype=torch.bfloat16, device=self.device)
+                mod((a_q, a_sf), out)
+        # Also pre-warm DeepGEMM paged_mqa_logits_metadata scheduler templates for all Eager buckets!
+        import deep_gemm
+
+        num_sms = deep_gemm.get_num_sms()
+        for m in ein_buckets:
+            lens = torch.full((m, 1), 64, dtype=torch.int32, device=self.device)
+            _ = deep_gemm.get_paged_mqa_logits_metadata(lens, 64, num_sms)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
 
     @torch.inference_mode()
     def capture_model(self, sizes: tuple[int, ...] | None = None) -> None:
@@ -205,11 +295,50 @@ class GPUModelRunner:
         self.buffers.owners.zero_()
         self.buffers.is_padding.fill_(True)
         self.cudagraph.capture_all(self._execute_graph_body, sizes=sizes)
+        self.warmup_deepgemm_eager_buckets()
+        self._warmup_fused_rejection_kernels()
+
+    @torch.inference_mode()
+    def _warmup_fused_rejection_kernels(self) -> None:
+        """Pre-compile Triton TP-shard Gumbel-Max & one-hot rejection kernels at startup."""
+        tp = get_tp_group()
+        lm = self.model.lm_head
+        shard_start = lm.tp_rank * lm.shard_size
+        vocab_size = lm.num_embeddings
+        for r in (1, 16):
+            if r <= self.local_logits.size(0):
+                _ = tp_gumbel_sample_from_local_logits(
+                    self.local_logits[:r],
+                    temperature=0.6,
+                    shard_start=shard_start,
+                    vocab_size=vocab_size,
+                    seed=1,
+                    tp_group=tp,
+                )
+        for b, k in ((1, 3), (1, 4), (4, 3)):
+            rows = b * (k + 1)
+            if rows <= self.local_logits.size(0):
+                dm = torch.zeros((b, k), dtype=torch.long, device=self.device)
+                _ = tp_gumbel_onehot_rejection_from_local_logits(
+                    self.local_logits[:rows],
+                    dm,
+                    temperature=0.6,
+                    shard_start=shard_start,
+                    vocab_size=vocab_size,
+                    seed=1,
+                    tp_group=tp,
+                )
+        torch.cuda.synchronize(self.device)
 
     def last_hidden(self, active: int) -> torch.Tensor:
         if self._last_hidden is not None:
             return self._last_hidden[:active]
         return self.hidden[:active]
+
+    def last_local_logits(self, active: int) -> torch.Tensor:
+        if self._last_local_logits is not None:
+            return self._last_local_logits[:active]
+        return self.local_logits[:active]
 
     @torch.inference_mode()
     def execute_step(
@@ -255,6 +384,7 @@ class GPUModelRunner:
             )
         else:
             self._last_hidden = None
+            self._last_local_logits = None
             self.cudagraph.graphs[chosen].replay()
             self.cudagraph.replays[chosen] += 1
             reason = None
@@ -264,11 +394,43 @@ class GPUModelRunner:
             h_src = self._last_hidden if self._last_hidden is not None else self.hidden
             params_list = [sampling_metadata.stochastic_rows[r][0] for r in rows_idx]
             gens = [sampling_metadata.stochastic_rows[r][1] for r in rows_idx]
-            # Fast path (zero H2D copy -> preserves 100% AsyncScheduler CUDA Graph overlap!):
+            # Fast path (zero H2D copy & zero second lm_head GEMM on decode!):
             if len(rows_idx) == active and rows_idx[0] == 0 and rows_idx[-1] == active - 1:
-                logits = self.model.compute_logits(h_src[:active])
-                tok = self.sampler(logits, params_list, gens, tp_group=get_tp_group())
-                self.sampled[:active].copy_(tok)
+                tp = get_tp_group()
+                p0 = params_list[0]
+                pure_uniform = (
+                    batch.decode
+                    and all(g is None for g in gens)
+                    and p0.temperature > 0.0
+                    and p0.top_k <= 0
+                    and p0.top_p >= 1.0
+                    and p0.min_p == 0.0
+                    and all(
+                        (p.temperature, p.top_k, p.top_p, p.min_p)
+                        == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
+                        for p in params_list
+                    )
+                )
+                if pure_uniform:
+                    lm = self.model.lm_head
+                    self._rng_step += 1
+                    tok = tp_gumbel_sample_from_local_logits(
+                        self.last_local_logits(active),
+                        temperature=p0.temperature,
+                        shard_start=lm.tp_rank * lm.shard_size,
+                        vocab_size=lm.num_embeddings,
+                        seed=self._rng_step,
+                        tp_group=tp,
+                    )
+                    self.sampled[:active].copy_(tok)
+                else:
+                    logits = (
+                        self.model.lm_head.gather_from_shard(self.last_local_logits(active))
+                        if batch.decode
+                        else self.model.compute_logits(h_src[:active])
+                    )
+                    tok = self.sampler(logits, params_list, gens, tp_group=tp)
+                    self.sampled[:active].copy_(tok)
             else:
                 pin_idx = self._stoch_idx_pin[: len(rows_idx)]
                 pin_idx.copy_(torch.tensor(rows_idx, dtype=torch.long))
@@ -311,6 +473,7 @@ class GPUModelRunner:
             )
         else:
             self._last_hidden = None
+            self._last_local_logits = None
             self.cudagraph.graphs[chosen].replay()
             self.cudagraph.replays[chosen] += 1
             reason = None

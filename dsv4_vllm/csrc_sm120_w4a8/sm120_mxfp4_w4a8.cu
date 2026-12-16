@@ -49,6 +49,12 @@ __device__ __forceinline__ void cp_async_ca_8(void* smem_ptr, const void* gmem_p
                  :: "r"(smem_addr), "l"(gmem_ptr));
 }
 
+__device__ __forceinline__ void cp_async_ca_4(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr));
+}
+
 __device__ __forceinline__ void cp_async_ca_4_z(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
@@ -186,7 +192,7 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
     const int32_t* __restrict__ SFA_tma,
     int sfa_stride,
     const uint8_t* __restrict__ B,
-    const uint8_t* __restrict__ SFB,
+    const uint32_t* __restrict__ SFB_dg,
     const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ expert_ids,
     const int32_t* __restrict__ num_padded_ptr,
@@ -225,7 +231,7 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
     __shared__ __align__(16) uint8_t sA[STAGES][TILE_M][TILE_K];
     __shared__ __align__(16) uint8_t sB[STAGES][TILE_N][HALF_TILE_K];
     __shared__ __align__(16) int32_t sSFA[STAGES][TILE_M];
-    __shared__ __align__(16) uint64_t sSFB[STAGES][TILE_N];
+    __shared__ __align__(16) uint32_t sSFB[STAGES][2][TILE_N];
     __shared__ int32_t sRowTok[TILE_M];
     __shared__ int32_t sRowSorted[TILE_M];
 
@@ -243,9 +249,9 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
     if (k_start >= k_end) return;
 
     const int half_K = K >> 1;
-    const int sf_K = K >> 5;
+    const int k128_per_exp = K >> 7;
     const uint8_t* B_exp = B + static_cast<int64_t>(expert_id) * N * half_K + static_cast<int64_t>(n_base) * half_K;
-    const uint8_t* SFB_exp = SFB + static_cast<int64_t>(expert_id) * N * sf_K + static_cast<int64_t>(n_base) * sf_K;
+    const uint32_t* SFB_exp = SFB_dg + static_cast<int64_t>(expert_id) * k128_per_exp * N + n_base;
 
     auto issue_stage = [&](int stage, int kt256) {
         constexpr int A_CHUNKS = TILE_M * 16;
@@ -274,8 +280,10 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
             const void* gptr = (tok >= 0) ? (&SFA_tma[(k128 >> 2) * sfa_stride + tok]) : SFA_tma;
             cp_async_ca_4_z(&sSFA[stage][tid], gptr, (tok >= 0) ? 4 : 0);
         }
-        if (tid < TILE_N) {
-            cp_async_ca_8(&sSFB[stage][tid], SFB_exp + static_cast<int64_t>(tid) * sf_K + kt256 * 8);
+        if (tid < 2 * TILE_N) {
+            int half = tid / TILE_N;
+            int col = tid % TILE_N;
+            cp_async_ca_4(&sSFB[stage][half][col], SFB_exp + static_cast<int64_t>(kt256 * 2 + half) * N + col);
         }
         cp_async_commit();
     };
@@ -329,10 +337,13 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
             (sfa_packed >> ((k128_base + 1) * 8)) & 0xFFu
         };
 
-        uint64_t sfb8[N_ATOMS];
+        uint32_t sfb_lo[N_ATOMS];
+        uint32_t sfb_hi[N_ATOMS];
         #pragma unroll
         for (int ni = 0; ni < N_ATOMS; ++ni) {
-            sfb8[ni] = sSFB[cur_stage][n_off + ni * 8 + group_id];
+            int bn_s = n_off + ni * 8 + group_id;
+            sfb_lo[ni] = sSFB[cur_stage][0][bn_s];
+            sfb_hi[ni] = sSFB[cur_stage][1][bn_s];
         }
 
         #pragma unroll
@@ -351,7 +362,7 @@ __global__ void __launch_bounds__(THREADS, 2) sm120_w4a8_moe_k256_kernel(
                 uint16_t raw_b1 = *reinterpret_cast<const uint16_t*>(&sB[cur_stage][bn][b_chunk * 16 + 8 + tid_in_grp * 2]);
                 uint32_t b0 = unpack4_fp4_to_sm120(raw_b0);
                 uint32_t b1 = unpack4_fp4_to_sm120(raw_b1);
-                uint32_t sfb_byte = static_cast<uint32_t>((sfb8[ni] >> (sub * 8)) & 0xFFull);
+                uint32_t sfb_byte = (((sub < 4) ? sfb_lo[ni] : sfb_hi[ni]) >> ((sub & 3) * 8)) & 0xFFu;
                 mma_m16n8k32_e4m3_e2m1(
                     acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3],
                     a0, a1, a2, a3, b0, b1,
@@ -666,7 +677,7 @@ void sm120_w4a8_moe_k256(
                 reinterpret_cast<const uint8_t*>(A.data_ptr()),
                 SFA_tma.data_ptr<int32_t>(), sfa_stride,
                 reinterpret_cast<const uint8_t*>(B.data_ptr()),
-                reinterpret_cast<const uint8_t*>(SFB.data_ptr()),
+                reinterpret_cast<const uint32_t*>(SFB.data_ptr()),
                 sorted_ids.data_ptr<int32_t>(),
                 expert_ids.data_ptr<int32_t>(),
                 num_padded.data_ptr<int32_t>(),

@@ -23,13 +23,15 @@ Full report & root-cause analysis: [docs/benchmark_8x5090_report.md](docs/benchm
 
 | Suite / Case | `vllm-dp4-deepgemm-dspark` | **`dsv4-vllm-sm120fp4-dspark`** | Delta vs vLLM DeepGEMM-DSpark |
 |---|---:|---:|---|
-| **Pareto `c=1`** (`512/256, T=0`) | `171.07 tok/s` (`4.98ms`) | **`262.58 tok/s` (`2.55ms`)** | **+53.5% out / -48.8% (`1.95×`) TPOT!** |
-| **Pareto `c=16`** (`512/256, T=0`) | `998.86 tok/s` (`12.72ms`) | **`1017.73 tok/s` (`11.63ms`)** | **+1.9% out / -8.6% TPOT** |
-| **Pareto `c=64`** (`512/256, T=0`) | `1980.71 tok/s` (`24.56ms`) | **`2185.28 tok/s` (`20.53ms`)** | **+10.3% out / -16.4% TPOT** |
-| **Pareto `c=128`** (`512/256, T=0`) | `1583.17 tok/s` (`63.91ms`) | **`2896.57 tok/s` (`36.01ms`)** | **+83.0% (`1.83×`) out / -43.7% TPOT / 4.4× P99 ITL** |
-| **ShareGPT `QPS=4`** (`T=0.6`) | `673.74 tok/s` (`278.8ms TTFT`) | `666.56 tok/s` (**`156.4ms TTFT`**) | `-1.1%` out / **-43.9% TTFT / -9.1% TPOT / -17% P99** |
-| **ShareGPT `QPS=8`** (`T=0.6`) | `1003.81 tok/s` (`340.1ms TTFT`) | `992.16 tok/s` (**`203.9ms TTFT`**) | `-1.2%` out / **-40.0% TTFT / -8.2% TPOT** |
-| **ShareGPT `QPS=16`** (`T=0.6`) | `1217.40 tok/s` (`429.4ms TTFT`) | **`1244.21 tok/s` (`206.9ms TTFT`)** | **+2.2% out / -51.8% TTFT / -21.8% TPOT / parity P99** |
+| **Pareto `c=1`** (`512/256, T=0`) | `171.07 tok/s` (`4.98ms`) | **`251.27 tok/s` (`2.75ms`)** | **+46.9% out / -44.8% (`1.81×`) TPOT!** |
+| **Pareto `c=16`** (`512/256, T=0`) | `998.86 tok/s` (`12.72ms`) | **`1046.40 tok/s` (`10.91ms`)** | **+4.8% out / -14.2% TPOT / -3.5% P99 ITL** |
+| **Pareto `c=64`** (`512/256, T=0`) | `1980.71 tok/s` (`24.56ms`) | **`2275.56 tok/s` (`19.07ms`)** | **+14.9% out / -22.4% TPOT** |
+| **Pareto `c=128`** (`512/256, T=0`) | `1583.17 tok/s` (`63.91ms`) | **`2899.37 tok/s` (`35.61ms`)** | **+83.1% (`1.83×`) out / -44.3% TPOT / 4.3× P99 ITL** |
+| **LongCtx 4K `c=32`** (`budget=2048`) | `660.78 tok/s` (`33.14ms`) | `639.16 tok/s` (**`30.67ms`**) | **`-7.5%` FASTER TPOT** (`96.7%` out parity, `3.89 GiB` KV) |
+| **ShareGPT `QPS=4`** (`T=0.6`) | `673.74 tok/s` (`278.8ms TTFT`) | `673.25 tok/s` (**`164.9ms TTFT`**) | **Parity out / -40.9% TTFT / -6.8% TPOT / -13.4% P99** |
+| **ShareGPT `QPS=8`** (`T=0.6`) | `1003.81 tok/s` (`340.1ms TTFT`) | **`1033.49 tok/s` (`172.3ms TTFT`)** | **+3.0% out / -49.3% TTFT / -20.5% TPOT / -3.7% P99 (4/4 WIN!)** |
+| **ShareGPT `QPS=16`** (`T=0.6`) | `1217.40 tok/s` (`429.4ms TTFT`) | **`1287.01 tok/s` (`187.8ms TTFT`)** | **+5.7% out / -56.3% TTFT / -25.4% TPOT / -11.6% P99 (4/4 WIN!)** |
+| **Stochastic `c=1`** (`T=0.6, p=0.95`) | `180.38 tok/s` (`4.76ms`) | **`192.60 tok/s` (`4.68ms`)** | **+6.8% out / -34.3% TTFT / -1.7% TPOT (WIN!)** |
 
 ## Architecture & Review Guides
 
@@ -69,5 +71,5 @@ source /data/syh/infra/stage1/tp8-sm120-8heads-fi0618/activate.sh
 PYTHONPATH=. python3 benchmarks/run_vllm_compare.py --suite all \
   --targets vllm-dp4-marlin vllm-dp4-deepgemm dsv4-vllm-sm120fp4 \
             vllm-dp4-deepgemm-dspark dsv4-vllm-sm120fp4-dspark \
-  --output-dir benchmarks/results/full_8x5090_v1_dspark_full_align
+  --output-dir benchmarks/results/full_8x5090_v1_dspark_v2_final
 ```

@@ -370,20 +370,27 @@ class DSparkDraftModel:
             slot_list = [o * window + (p % window) for o, p in zip(owners, pos_list)]
 
         n = len(idx_list)
-        at = bisect_left(self.observe_sizes, n) if self.observe_sizes else -1
-        if 0 <= at < len(self.observe_sizes):
-            bucket = self.observe_sizes[at]
+        if self.observe_sizes:
+            # Always replay captured observe CUDA Graphs (chunking > max_bucket into <= max_bucket
+            # slices) so mixed prefill+decode steps never trigger eager dynamic-M DeepGEMM JIT.
+            max_b = self.observe_sizes[-1]
             cpu = self._observe_cpu
             assert cpu is not None and self._observe_pad_slots is not None
-            cpu[0, :n] = torch.tensor(idx_list, dtype=torch.long)
-            cpu[1, :n] = torch.tensor(pos_list, dtype=torch.long)
-            cpu[2, :n] = torch.tensor(slot_list, dtype=torch.long)
-            if n < bucket:
-                cpu[0, n:bucket].zero_()
-                cpu[1, n:bucket].zero_()
-                cpu[2, n:bucket].copy_(self._observe_pad_slots[n:bucket])
-            self.observe_inputs_map[bucket].copy_(cpu[:, :bucket], non_blocking=True)
-            self.observe_graphs[bucket].replay()
+            off = 0
+            while off < n:
+                chunk = min(max_b, n - off)
+                at = bisect_left(self.observe_sizes, chunk)
+                bucket = self.observe_sizes[at]
+                cpu[0, :chunk] = torch.tensor(idx_list[off : off + chunk], dtype=torch.long)
+                cpu[1, :chunk] = torch.tensor(pos_list[off : off + chunk], dtype=torch.long)
+                cpu[2, :chunk] = torch.tensor(slot_list[off : off + chunk], dtype=torch.long)
+                if chunk < bucket:
+                    cpu[0, chunk:bucket].zero_()
+                    cpu[1, chunk:bucket].zero_()
+                    cpu[2, chunk:bucket].copy_(self._observe_pad_slots[chunk:bucket])
+                self.observe_inputs_map[bucket].copy_(cpu[:, :bucket], non_blocking=True)
+                self.observe_graphs[bucket].replay()
+                off += chunk
         else:
             idx_t = torch.tensor(idx_list, device=self.device, dtype=torch.long)
             pos_t = torch.tensor(pos_list, device=self.device, dtype=torch.long)

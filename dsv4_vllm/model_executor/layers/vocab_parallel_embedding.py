@@ -76,16 +76,18 @@ class ParallelLMHead(nn.Module):
             requires_grad=False,
         )
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Return full FP32 logits [rows, vocab_size] gathered across TP ranks."""
+    def gather_from_shard(self, local_logits: torch.Tensor) -> torch.Tensor:
+        """Gather precomputed sharded logits `[rows, shard]` into full FP32 `[rows, vocab]`."""
         tp = get_tp_group()
-        local_logits = F.linear(hidden_states, self.weight)
         if tp.world_size == 1:
             return local_logits.float()
         gathered = tp.all_gather_single(local_logits)
-        # all_gather_single stacks [tp, rows, shard] along dim 0 -> transpose to [rows, vocab]
-        rows = hidden_states.size(0)
+        rows = local_logits.size(0)
         return gathered.view(tp.world_size, rows, -1).transpose(0, 1).reshape(rows, -1).float()
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Return full FP32 logits [rows, vocab_size] gathered across TP ranks."""
+        return self.gather_from_shard(F.linear(hidden_states, self.weight))
 
     def greedy(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Fast TP-parallel argmax (gathers only [tp, 2, rows] scalars, CUDA-Graph safe)."""

@@ -23,6 +23,9 @@ import torch.distributed as dist
 
 from ...config.speculative import SpeculativeConfig
 from ...distributed.parallel_state import get_tp_group
+from ...kernels.fused_rejection_sample import (
+    tp_gumbel_onehot_rejection_from_local_logits,
+)
 from ...sampling_params import SamplingParams
 from ..core.sched.output import SchedulerOutput
 from ..sample.rejection_sampler import RejectionSampler, greedy_prefix
@@ -108,12 +111,11 @@ def _onehot_rejection_gpu_uniform(
         all_acc, orig_mass, torch.zeros_like(orig_mass)
     )
     row_sum = p_final.sum(dim=-1, keepdim=True)
-    # Fallback to unmasked distribution if target put ~100% mass on d_r
-    degenerate = row_sum.squeeze(-1) <= 1e-12
-    if degenerate.any():
-        p_fallback = probs_3d[row_idx, n_acc, :]
-        p_final = torch.where(degenerate.unsqueeze(-1), p_fallback, p_final)
-        row_sum = p_final.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    # 100% branchless GPU fallback (ZERO CPU sync -> preserves full async DSpark overlap!)
+    degenerate = row_sum <= 1e-12
+    p_fallback = probs_3d[row_idx, n_acc, :]
+    p_final = torch.where(degenerate, p_fallback, p_final)
+    row_sum = torch.where(degenerate, torch.ones_like(row_sum), row_sum).clamp_min(1e-12)
     p_final = p_final / row_sum
 
     if _fi_sampling is not None:
@@ -157,6 +159,7 @@ class DSparkProposer:
             for _ in range(2)
         ]
         self.async_overlapped_steps = 0
+        self._rng_step = 1
 
     @property
     def max_batch(self) -> int:
@@ -208,6 +211,7 @@ class DSparkProposer:
         owners_gpu: torch.Tensor,
         sampled_gpu: torch.Tensor,
         hidden_states: torch.Tensor,
+        local_logits: torch.Tensor | None = None,
         k_cur: int,
         k_next: int,
         width: int,
@@ -268,19 +272,44 @@ class DSparkProposer:
         else:
             assert uniform_params is not None
             tp = get_tp_group()
-            logits = runner.model.compute_logits(hidden_states[:active])
-            buf = torch.empty((b, stride + 1), dtype=torch.long, device=device)
-            if tp.is_first_rank:
-                probs_3d = prepare_probs(logits, uniform_params).view(b, stride, -1)
-                k_lens_t = torch.full((b,), k_cur, dtype=torch.long, device=device)
-                n_e, em = _onehot_rejection_gpu_uniform(probs_3d, draft_mat, k_lens_t)
-                buf[:, 0] = n_e
-                buf[:, 1:] = em
-            if tp.world_size > 1:
-                tp.broadcast(buf, src=0)
-            n_emit = buf[:, 0]
-            emitted_gpu = buf[:, 1:]
-            n_acc = n_emit - 1
+            if (
+                local_logits is not None
+                and uniform_params.top_k <= 0
+                and uniform_params.top_p >= 1.0
+                and uniform_params.min_p == 0.0
+            ):
+                # Fused TP-distributed single-pass Online-LSE + Gumbel-Max one-hot rejection:
+                # zero second lm_head GEMM, zero 2MB full-vocab all_gather, zero FlashInfer sort!
+                lm = runner.model.lm_head
+                self._rng_step += 1
+                n_emit, emitted_gpu = tp_gumbel_onehot_rejection_from_local_logits(
+                    local_logits[:active],
+                    draft_mat,
+                    temperature=uniform_params.temperature,
+                    shard_start=lm.tp_rank * lm.shard_size,
+                    vocab_size=lm.num_embeddings,
+                    seed=self._rng_step,
+                    tp_group=tp,
+                )
+                n_acc = n_emit - 1
+            else:
+                logits = (
+                    runner.model.lm_head.gather_from_shard(local_logits[:active])
+                    if local_logits is not None
+                    else runner.model.compute_logits(hidden_states[:active])
+                )
+                buf = torch.empty((b, stride + 1), dtype=torch.long, device=device)
+                if tp.is_first_rank:
+                    probs_3d = prepare_probs(logits, uniform_params).view(b, stride, -1)
+                    k_lens_t = torch.full((b,), k_cur, dtype=torch.long, device=device)
+                    n_e, em = _onehot_rejection_gpu_uniform(probs_3d, draft_mat, k_lens_t)
+                    buf[:, 0] = n_e
+                    buf[:, 1:] = em
+                if tp.world_size > 1:
+                    tp.broadcast(buf, src=0)
+                n_emit = buf[:, 0]
+                emitted_gpu = buf[:, 1:]
+                n_acc = n_emit - 1
 
         row_idx = torch.arange(b, device=device, dtype=torch.long)
         bonus_tok_gpu = emitted_gpu[row_idx, n_acc]
