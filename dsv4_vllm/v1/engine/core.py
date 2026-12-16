@@ -26,7 +26,7 @@ from ..core.sched.output import ModelRunnerOutput, SchedulerOutput
 from ..core.sched.scheduler import AsyncScheduler, Scheduler
 from ..request import Request, RequestStatus
 from ..sample.metadata import SamplingMetadata
-from ..spec_decode.dspark_proposer import DSparkProposer
+from ..spec_decode.dspark_proposer import DSparkProposer, PendingDSparkStep
 from ..worker.gpu.input_batch import InputBatch
 from ..worker.gpu.worker import GPUWorker
 
@@ -118,7 +118,9 @@ class EngineCore:
 
         # Async lookahead state
         self.pending: PendingAsyncDecode | None = None
+        self.pending_dspark: PendingDSparkStep | None = None
         self._deferred_events: list[tuple[str, list[int], str | None]] = []
+        self._deferred_release_slots: list[tuple[str, int | None]] = []
         self.overlapped_steps = 0
         self.pinned_out = torch.empty(
             sc.max_num_batched_tokens, dtype=torch.long, pin_memory=True
@@ -139,7 +141,12 @@ class EngineCore:
         return len(self.scheduler.requests)
 
     def has_work(self) -> bool:
-        return self.scheduler.has_unfinished_requests() or self.pending is not None or bool(self._deferred_events)
+        return (
+            self.scheduler.has_unfinished_requests()
+            or self.pending is not None
+            or self.pending_dspark is not None
+            or bool(self._deferred_events)
+        )
 
     def _sync_int_max(self, values: list[int]) -> list[int]:
         if self.dp_size <= 1 or self.control_group is None:
@@ -180,8 +187,25 @@ class EngineCore:
         if self.pending is not None:
             ev, _ = self._drain_pending()
             self._deferred_events.extend(ev)
+        if self.pending_dspark is not None:
+            ev, _ = self._drain_pending_dspark(has_in_flight=False)
+            self._deferred_events.extend(ev)
         self.scheduler.finish_requests([req_id], RequestStatus.FINISHED_ABORTED)
         self._release_request_resources(req_id)
+
+    def _flush_deferred_releases(self) -> None:
+        self.scheduler.flush_deferred_kv_free()
+        if not self._deferred_release_slots:
+            return
+        pending_rels = list(self._deferred_release_slots)
+        self._deferred_release_slots.clear()
+        for rid, slot in pending_rels:
+            if slot is not None:
+                self.runner.block_tables.release_owner(slot)
+                self.free_slots.append(slot)
+            self.generators.pop(rid, None)
+            if self.proposer is not None:
+                self.proposer.clear_request(rid)
 
     def _release_request_resources(self, req_id: str) -> None:
         slot = self.req_to_slot.pop(req_id, None)
@@ -312,6 +336,7 @@ class EngineCore:
         sampled_list: list[int] | None,
         *,
         verified: dict[str, list[int]] | None = None,
+        in_flight_window: int = 0,
     ) -> list[tuple[str, list[int], str | None]]:
         req_ids = list(ends.keys())
         req_id_to_index = {rid: i for i, rid in enumerate(req_ids)}
@@ -326,14 +351,47 @@ class EngineCore:
             req_id_to_index=req_id_to_index,
             sampled_token_ids=sampled_tokens,
         )
-        deltas = self.scheduler.update_from_output(plan, out)
+        defer = in_flight_window > 0
+        deltas = self.scheduler.update_from_output(
+            plan, out, in_flight_window=in_flight_window, defer_kv_free=defer
+        )
         events: list[tuple[str, list[int], str | None]] = list(self._deferred_events)
         self._deferred_events.clear()
         for d in deltas:
             events.append((d.request_id, d.new_token_ids, d.finish_reason))
             if d.finish_reason is not None:
-                self._release_request_resources(d.request_id)
+                if defer:
+                    slot = self.req_to_slot.pop(d.request_id, None)
+                    self._deferred_release_slots.append((d.request_id, slot))
+                else:
+                    self._release_request_resources(d.request_id)
         return events
+
+    def _drain_pending_dspark(
+        self, *, has_in_flight: bool = False
+    ) -> tuple[list[tuple[str, list[int], str | None]], dict[str, Any]]:
+        assert self.pending_dspark is not None and self.proposer is not None
+        p = self.pending_dspark
+        self.pending_dspark = None
+        ev, stats = self.proposer.drain_async_gpu_step(
+            p,
+            scheduler=self.scheduler,
+            max_len=self.max_len,
+            commit_fn=self._commit,
+            has_in_flight=has_in_flight,
+        )
+        if not has_in_flight:
+            self._flush_deferred_releases()
+        return ev, stats
+
+    def _sync_int_min(self, values: list[int]) -> list[int]:
+        if self.dp_size <= 1 or self.control_group is None:
+            return values
+        backend = dist.get_backend(self.control_group)
+        dev = self.runner.device if backend == "nccl" else torch.device("cpu")
+        t = torch.tensor(values, dtype=torch.int64, device=dev)
+        dist.all_reduce(t, op=dist.ReduceOp.MIN, group=self.control_group)
+        return [int(v) for v in t.tolist()]
 
     def _drain_pending(self) -> tuple[list[tuple[str, list[int], str | None]], dict[str, Any]]:
         assert self.pending is not None
@@ -368,6 +426,9 @@ class EngineCore:
                 if self.pending is not None:
                     ev, _ = self._drain_pending()
                     events.extend(ev)
+                if self.pending_dspark is not None:
+                    ev, _ = self._drain_pending_dspark(has_in_flight=False)
+                    events.extend(ev)
                 self._dspark_active = want_dspark
                 self.runner.defer_retirement = want_dspark
                 self.runner.draft_hook = (
@@ -380,6 +441,106 @@ class EngineCore:
                     for req in self.scheduler.requests.values():
                         req.spec_token_ids.clear()
                     self.proposer.draft_probs.clear()
+
+        # ---- Path A1: GPU-side Async DSpark double-step overlap (vLLM V1 aligned) ----
+        if self._dspark_active and self.proposer is not None:
+            has_any_pending_dspark = self._sync_int_max(
+                [int(self.pending_dspark is not None)]
+            )[0]
+            if has_any_pending_dspark:
+                p_prev = self.pending_dspark
+                if p_prev is None or len(p_prev.req_ids) == 0:
+                    local_can_ds = int(
+                        self.async_enabled
+                        and not self.scheduler.waiting
+                        and not self.scheduler.running
+                    )
+                else:
+                    stride_next = p_prev.k_next + 1
+                    local_can_ds = int(
+                        self.async_enabled
+                        and not self.scheduler.waiting
+                        and bool(self.scheduler.running)
+                        and p_prev.k_next > 0
+                        and [r.request_id for r in self.scheduler.running] == p_prev.req_ids
+                        and len(p_prev.req_ids) * stride_next <= self.proposer.draft.window
+                        and all(
+                            r.num_computed_tokens >= r.num_prompt_tokens
+                            and r.num_output_tokens + 2 * stride_next < r.max_tokens
+                            and r.num_tokens + 2 * stride_next < self.max_len
+                            for r in self.scheduler.running
+                        )
+                        and self.scheduler.can_fit_next_dspark_step(p_prev.k_next)
+                    )
+                can_overlap_ds = bool(self._sync_int_min([local_can_ds])[0])
+                if can_overlap_ds and p_prev is not None:
+                    self.pending_dspark = None
+                    plan_next = self.scheduler.schedule_dspark_lookahead(p_prev.k_next)
+                    self._sync_block_tables(plan_next)
+                    req_ids_n = [r.request_id for r in self.scheduler.running]
+                    b_n = len(req_ids_n)
+                    stride_n = p_prev.k_next + 1
+                    local_rows_n = b_n * stride_n
+                    ends_n = {rid: (i + 1) * stride_n - 1 for i, rid in enumerate(req_ids_n)}
+                    global_rows_n, width_n = self._sync_int_max([local_rows_n, b_n])
+                    k_next_2 = (
+                        self.proposer.select_num_candidates(width_n) if width_n > 0 else 0
+                    )
+                    chosen_n = self.runner.cudagraph.match_bucket(
+                        global_rows_n, decode=True, allow_graph=allow_graph
+                    )
+                    padded_n = chosen_n if chosen_n is not None else global_rows_n
+                    if b_n > 0:
+                        self.runner.buffers.prepare_dspark_lookahead_step(
+                            p_prev.owners_gpu,
+                            p_prev.bonus_tok_gpu,
+                            p_prev.next_draft_gpu,
+                            p_prev.new_pos_gpu,
+                            padded_n,
+                        )
+                    else:
+                        self.runner.buffers.prepare_step([], [], [], padded_n, self.runner.sampled)
+                    max_pos_hint = max(
+                        (r.num_computed_tokens for r in self.scheduler.running), default=0
+                    )
+                    sampled_gpu_n, step_stats_n = self.runner.execute_prepared_decode(
+                        local_rows_n,
+                        global_rows_n,
+                        allow_graph=allow_graph,
+                        max_pos_hint=max_pos_hint,
+                    )
+                    next_pending = self.proposer.launch_async_gpu_step(
+                        runner=self.runner,
+                        plan=plan_next,
+                        ends=ends_n,
+                        req_ids=req_ids_n,
+                        owners_gpu=p_prev.owners_gpu,
+                        sampled_gpu=sampled_gpu_n,
+                        hidden_states=self.runner.last_hidden(local_rows_n),
+                        k_cur=p_prev.k_next,
+                        k_next=k_next_2,
+                        width=width_n,
+                        is_stochastic=p_prev.is_stochastic,
+                        uniform_params=p_prev.uniform_params,
+                        step_stats=step_stats_n,
+                        step_start=t0,
+                    )
+                    # Drain step t while step t+1 executes on GPU!
+                    prev_ev, prev_stats = self.proposer.drain_async_gpu_step(
+                        p_prev,
+                        scheduler=self.scheduler,
+                        max_len=self.max_len,
+                        commit_fn=self._commit,
+                        has_in_flight=True,
+                    )
+                    self.pending_dspark = next_pending
+                    self.proposer.async_overlapped_steps += 1
+                    self.overlapped_steps += 1
+                    events.extend(prev_ev)
+                    return events, prev_stats
+                elif p_prev is not None:
+                    ev_d, _ = self._drain_pending_dspark(has_in_flight=False)
+                    events.extend(ev_d)
 
         # Check if we can overlap a pure-decode step with the previous pending GPU step.
         can_overlap = (
@@ -436,6 +597,10 @@ class EngineCore:
         if global_rows == 0:
             if self.pending is not None:
                 ev, stats = self._drain_pending()
+                events.extend(ev)
+                return events, stats
+            if self.pending_dspark is not None:
+                ev, stats = self._drain_pending_dspark(has_in_flight=False)
                 events.extend(ev)
                 return events, stats
             return events, {"active": 0, "global_rows": 0}
@@ -501,11 +666,94 @@ class EngineCore:
                     owner_spans=owner_spans,
                     force_prefill_a2a=unequal_dp_eager,
                 )
+                # Check if this pure-decode step can launch via zero-sync GPU async DSpark!
+                can_launch_async_ds = False
+                async_req_ids: list[str] = []
+                async_k_cur = 0
+                async_is_stoch = False
+                async_uniform_params: SamplingParams | None = None
+                if self.async_enabled and decode_mode and not self.time_draft:
+                    if local_rows == 0:
+                        local_ok = 1
+                    else:
+                        async_req_ids = list(spans.keys())
+                        k_vals = [
+                            len(plan.scheduled_spec_decode_tokens.get(rid, ()))
+                            for rid in async_req_ids
+                        ]
+                        reqs_a = [self.scheduler.requests[rid] for rid in async_req_ids]
+                        all_greedy = all(r.sampling_params.is_greedy for r in reqs_a)
+                        all_unseeded_stoch = (
+                            not all_greedy
+                            and all(
+                                (not r.sampling_params.is_greedy)
+                                and self.generators.get(r.request_id) is None
+                                for r in reqs_a
+                            )
+                        )
+                        same_stoch = False
+                        if all_unseeded_stoch:
+                            p0 = reqs_a[0].sampling_params
+                            same_stoch = all(
+                                (
+                                    r.sampling_params.temperature,
+                                    r.sampling_params.top_k,
+                                    r.sampling_params.top_p,
+                                    r.sampling_params.min_p,
+                                )
+                                == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
+                                for r in reqs_a
+                            )
+                            if same_stoch:
+                                async_uniform_params = p0
+                        local_ok = int(
+                            all(rid in ends for rid in async_req_ids)
+                            and len(set(k_vals)) == 1
+                            and local_rows <= self.proposer.draft.window
+                            and len(async_req_ids) <= self.proposer.max_batch
+                            and (all_greedy or same_stoch)
+                        )
+                        if local_ok:
+                            async_k_cur = k_vals[0]
+                            async_is_stoch = same_stoch
+                    if bool(self._sync_int_min([local_ok])[0]):
+                        can_launch_async_ds = True
+
                 sampled_gpu, stats = self.runner.execute_step(
                     batch, allow_graph=allow_graph, sampling_metadata=None
                 )
-                # Avoid synchronous GPU->CPU stall when all active requests are stochastic
-                # (stochastic verification reads hidden_states directly on GPU!).
+
+                if can_launch_async_ds:
+                    width_a = self._sync_int_max([len(async_req_ids)])[0]
+                    k_next_a = (
+                        self.proposer.select_num_candidates(width_a) if width_a > 0 else 0
+                    )
+                    owners_gpu_a = torch.tensor(
+                        [self.req_to_slot[rid] for rid in async_req_ids],
+                        dtype=torch.long,
+                        device=self.runner.device,
+                    )
+                    self.pending_dspark = self.proposer.launch_async_gpu_step(
+                        runner=self.runner,
+                        plan=plan,
+                        ends=ends,
+                        req_ids=async_req_ids,
+                        owners_gpu=owners_gpu_a,
+                        sampled_gpu=sampled_gpu,
+                        hidden_states=self.runner.last_hidden(local_rows),
+                        k_cur=async_k_cur,
+                        k_next=k_next_a,
+                        width=width_a,
+                        is_stochastic=async_is_stoch,
+                        uniform_params=async_uniform_params,
+                        step_stats=stats,
+                        step_start=t0,
+                    )
+                    if proposal_ms:
+                        stats["prev_proposal_wall_ms"] = proposal_ms
+                    return events, stats
+
+                # Fallback sync DSpark path (prefill / mixed / seeded / heterogeneous sampling params)
                 need_greedy_ids = any(
                     self.scheduler.requests[k].sampling_params.is_greedy
                     for k in ends

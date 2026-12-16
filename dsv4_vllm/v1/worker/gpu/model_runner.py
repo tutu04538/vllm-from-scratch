@@ -286,5 +286,41 @@ class GPUModelRunner:
             "fallback": reason,
         }
 
+    @torch.inference_mode()
+    def execute_prepared_decode(
+        self,
+        active: int,
+        global_rows: int,
+        *,
+        allow_graph: bool = True,
+        max_pos_hint: int = 2052,
+    ) -> tuple[torch.Tensor, dict]:
+        """Execute a decode step whose `self.buffers` were already populated on GPU."""
+        chosen = self.cudagraph.match_bucket(
+            global_rows, decode=True, allow_graph=allow_graph
+        )
+        n = chosen if chosen is not None else global_rows
+        if chosen is None:
+            reason = "disabled" if not allow_graph else "uncaptured"
+            self.cudagraph.eager[reason] += 1
+            self._execute_graph_body(
+                n,
+                max_pos_hint >= 2051,
+                None,
+                decode=True,
+            )
+        else:
+            self._last_hidden = None
+            self.cudagraph.graphs[chosen].replay()
+            self.cudagraph.replays[chosen] += 1
+            reason = None
+        return self.sampled[:active], {
+            "active": active,
+            "global_rows": global_rows,
+            "bucket": chosen,
+            "padding": n - active,
+            "fallback": reason,
+        }
+
     def close(self) -> None:
         self.cudagraph.close()

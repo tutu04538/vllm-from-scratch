@@ -74,6 +74,37 @@ class InputBuffers:
         if active < padded_rows:
             self.is_padding[active:padded_rows].fill_(True)
 
+    def prepare_dspark_lookahead_step(
+        self,
+        owners_gpu: torch.Tensor,
+        bonus_tok_gpu: torch.Tensor,
+        draft_tok_gpu: torch.Tensor,
+        new_pos_gpu: torch.Tensor,
+        padded_rows: int,
+    ) -> int:
+        """Populate GPU step buffers directly from previous GPU DSpark outputs (zero CPU sync)."""
+        b = int(owners_gpu.size(0))
+        k = int(draft_tok_gpu.size(1))
+        stride = k + 1
+        active = b * stride
+        if active > 0:
+            ids_mat = self.input_ids[:active].view(b, stride)
+            ids_mat[:, 0].copy_(bonus_tok_gpu.to(self.input_ids.dtype))
+            if k > 0:
+                ids_mat[:, 1:].copy_(draft_tok_gpu.to(self.input_ids.dtype))
+            offs = torch.arange(stride, device=self.device, dtype=torch.int64)
+            pos_mat = self.positions[:active].view(b, stride)
+            pos_mat.copy_(new_pos_gpu.unsqueeze(1) + offs.unsqueeze(0))
+            own_mat = self.owners[:active].view(b, stride)
+            own_mat.copy_(owners_gpu.unsqueeze(1).expand(b, stride))
+            self.is_padding[:active].fill_(False)
+        if active < padded_rows:
+            self.input_ids[active:padded_rows].zero_()
+            self.positions[active:padded_rows].zero_()
+            self.owners[active:padded_rows].zero_()
+            self.is_padding[active:padded_rows].fill_(True)
+        return active
+
 
 @dataclass
 class InputBatch:

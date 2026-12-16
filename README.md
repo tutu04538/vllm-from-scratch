@@ -1,6 +1,6 @@
 # `dsv4_vllm` — vLLM V1-Aligned Inference Engine for DeepSeek-V4-Flash-0731 on 8×RTX 5090
 
-Standalone, zero-upstream-dependency (`benchmarks/isolated.py` verified: zero runtime `vllm` imports) inference engine architected after **vLLM V1** (`ModelRunner V2`, unified shared hybrid `BlockPool` + `KVCacheSpec`/`SlidingWindowManager`, real `profile_run()`, modular `FusedMoEModularKernel` + `PrepareAndFinalize`, Unequal-DP2 Eager Prefill, `AsyncScheduler`, decoupled `FastAPI + ZMQ IPC` OpenAI server) and deeply optimized for **8×RTX 5090 (SM120 / Blackwell, dual-socket PCIe without NVLink)** under `TP4 × DP2 × EP8`.
+Standalone, zero-upstream-dependency (`benchmarks/isolated.py` verified: zero runtime `vllm` imports) inference engine architected after **vLLM V1** (`ModelRunner V2`, unified shared hybrid `BlockPool` + `KVCacheSpec`/`SlidingWindowManager`, real `profile_run()`, modular `FusedMoEModularKernel` + `PrepareAndFinalize`, Unequal-DP2 Eager Prefill, unified single-graph GPU-Async DSpark with exact one-hot rejection sampling, `AsyncScheduler`, decoupled `FastAPI + ZMQ IPC` OpenAI server) and deeply optimized for **8×RTX 5090 (SM120 / Blackwell, dual-socket PCIe without NVLink)** under `TP4 × DP2 × EP8`.
 
 ## 8×RTX 5090 Paired Serving Results vs `vLLM 0.28.0` (`vllm bench serve`, `failed=0`)
 
@@ -19,18 +19,17 @@ Full report & root-cause analysis: [docs/benchmark_8x5090_report.md](docs/benchm
 | **ShareGPT `QPS=16`** (`T=0.6`) | `862.74` (`97.1ms TPOT`) | `945.08` (`66.3ms TPOT`) | **`1053.27 tok/s` (`48.3ms TPOT`)** | **+22.1% / +11.4%** (`2.2–16× TTFT`, `138ms P99`) |
 | **Stochastic `c=16`** (`T=0.6`) | `837.89` (`16.21ms`) | `795.57` (`17.52ms`) | **`945.49 tok/s` (`14.59ms`)** | **+12.8% / +18.8%** (`-10%/-17% TPOT`) |
 
-### DSpark Speculative Decoding (`--gpu-memory-utilization 0.91`, `3,143` Unified KV Blocks)
+### DSpark Speculative Decoding (Unified Single-Graph + GPU-Async Double-Step Overlap)
 
 | Suite / Case | `vllm-dp4-deepgemm-dspark` | **`dsv4-vllm-sm120fp4-dspark`** | Delta vs vLLM DeepGEMM-DSpark |
 |---|---:|---:|---|
-| **Pareto `c=1`** (`512/256, T=0`) | `171.07 tok/s` (`4.98ms`) | **`204.59 tok/s` (`3.32ms`)** | **+19.6% out / -33.3% TPOT** |
-| **Pareto `c=4`** (`512/256, T=0`) | `454.70 tok/s` (`7.40ms`) | **`487.44 tok/s` (`6.14ms`)** | **+7.2% out / -17.0% TPOT / -30% P99 ITL** |
-| **Pareto `c=16`** (`512/256, T=0`) | `998.86 tok/s` (`12.72ms`) | `985.10 tok/s` (**`12.19ms`**) | `-1.4%` out / **-4.2% TPOT / -20% P99 ITL** (`1008.8` w/ CuTe) |
-| **Pareto `c=64`** (`512/256, T=0`) | `1980.71 tok/s` (`24.56ms`) | **`2060.82 tok/s` (`21.52ms`)** | **+4.0% out / -12.4% TPOT** |
-| **Pareto `c=128`** (`512/256, T=0`) | `1583.17 tok/s` (`63.91ms`) | **`2902.37 tok/s` (`35.97ms`)** | **+83.3% (`1.83×`) out / -43.7% TPOT / 3.2× P99 ITL** |
-| **ShareGPT `QPS=4`** (`T=0.6`) | `673.74 tok/s` (`278.8ms TTFT`) | `669.42 tok/s` (**`161.3ms TTFT`**) | `-0.6%` out / **-42.2% TTFT / -11.3% TPOT / -29% P99** |
-| **ShareGPT `QPS=8`** (`T=0.6`) | `1003.81 tok/s` (`340.1ms TTFT`) | **`1008.54 tok/s` (`194.5ms TTFT`)** | **+0.5% out / -42.8% TTFT / -13.2% TPOT** |
-| **ShareGPT `QPS=16`** (`T=0.6`) | `1217.40 tok/s` (`429.4ms TTFT`) | **`1257.33 tok/s` (`261.9ms TTFT`)** | **+3.3% out / -39.0% TTFT / -8.7% TPOT** |
+| **Pareto `c=1`** (`512/256, T=0`) | `171.07 tok/s` (`4.98ms`) | **`262.58 tok/s` (`2.55ms`)** | **+53.5% out / -48.8% (`1.95×`) TPOT!** |
+| **Pareto `c=16`** (`512/256, T=0`) | `998.86 tok/s` (`12.72ms`) | **`1017.73 tok/s` (`11.63ms`)** | **+1.9% out / -8.6% TPOT** |
+| **Pareto `c=64`** (`512/256, T=0`) | `1980.71 tok/s` (`24.56ms`) | **`2185.28 tok/s` (`20.53ms`)** | **+10.3% out / -16.4% TPOT** |
+| **Pareto `c=128`** (`512/256, T=0`) | `1583.17 tok/s` (`63.91ms`) | **`2896.57 tok/s` (`36.01ms`)** | **+83.0% (`1.83×`) out / -43.7% TPOT / 4.4× P99 ITL** |
+| **ShareGPT `QPS=4`** (`T=0.6`) | `673.74 tok/s` (`278.8ms TTFT`) | `666.56 tok/s` (**`156.4ms TTFT`**) | `-1.1%` out / **-43.9% TTFT / -9.1% TPOT / -17% P99** |
+| **ShareGPT `QPS=8`** (`T=0.6`) | `1003.81 tok/s` (`340.1ms TTFT`) | `992.16 tok/s` (**`203.9ms TTFT`**) | `-1.2%` out / **-40.0% TTFT / -8.2% TPOT** |
+| **ShareGPT `QPS=16`** (`T=0.6`) | `1217.40 tok/s` (`429.4ms TTFT`) | **`1244.21 tok/s` (`206.9ms TTFT`)** | **+2.2% out / -51.8% TTFT / -21.8% TPOT / parity P99** |
 
 ## Architecture & Review Guides
 
@@ -40,12 +39,12 @@ Full report & root-cause analysis: [docs/benchmark_8x5090_report.md](docs/benchm
   - Modular `FusedMoE` (`FusedMoEModularKernel` + `prepare_finalize/` [`StandardAgRs`, `SingleShotFP8AgRs`, `PrefillFP8All2All`] decoupled from `FusedMoEExperts` [`Sm120Fp4Mxfp4Experts`, `MarlinMxfp4Experts`, `DeepGemmMxfp4Experts`]) & `DeepseekV4ForCausalLM`
 - **Phase 2 — V1 Core Scheduler, Unified Shared Hybrid KV Pool, MRV2 Runner, & Sampler** ([docs/phase2_review_guide.md](docs/phase2_review_guide.md))
   - `dsv4_vllm/v1/kv_cache_interface.py` (`KVCacheSpec`, `SlidingWindowSpec`, `KVCacheGroupSpec`, `KVCacheConfig`)
-  - `dsv4_vllm/v1/core/` (`BlockPool`, `SingleTypeKVCacheManager` [`FullAttentionManager`, `SlidingWindowManager`], `HybridKVCacheCoordinator`, `Scheduler`, `AsyncScheduler`)
+  - `dsv4_vllm/v1/core/` (`BlockPool`, `SingleTypeKVCacheManager` [`FullAttentionManager`, `SlidingWindowManager`], `HybridKVCacheCoordinator`, `Scheduler`, `AsyncScheduler` with DSpark lookahead)
   - `dsv4_vllm/v1/worker/gpu/` (`StagedWriteTensor`, passive 5-group MRV2 `BlockTables`, `CUDAGraphManager`, `GPUModelRunner`, `GPUWorker`, real `profile_run()` `memory_profiler.py`)
   - `dsv4_vllm/v1/sample/` (zero-H2D async FlashInfer `Sampler`, lossless `RejectionSampler`)
-- **Phase 3 — Async DSpark Speculative Decoding, EngineCore + ZMQ DPCoordinator, & OpenAI Server** ([docs/phase3_review_guide.md](docs/phase3_review_guide.md))
-  - `dsv4_vllm/v1/spec_decode/` (`DSparkDraftModel` with fused `mHC+FP8` + O(window) `observe()`, `DSparkProposer` async non-blocking greedy/stochastic `pending_proposal` + adaptive-K + 1-sync vectorized rejection)
-  - `dsv4_vllm/v1/engine/` (`EngineCore` with Unequal-DP2 Eager Prefill, Gloo-isolated `DPCoordinator` ZMQ IPC, `IncrementalDetokenizer`, `AsyncLLM`)
+- **Phase 3 — GPU-Async DSpark Speculative Decoding, EngineCore + ZMQ DPCoordinator, & OpenAI Server** ([docs/phase3_review_guide.md](docs/phase3_review_guide.md))
+  - `dsv4_vllm/v1/spec_decode/` (`DSparkDraftModel` unified single CUDA Graph + fused `mHC+FP8` + `observe_gpu()`, `DSparkProposer` exact lossless GPU one-hot rejection + `PendingDSparkStep` double-step overlap + adaptive-K)
+  - `dsv4_vllm/v1/engine/` (`EngineCore` with Unequal-DP2 Eager Prefill & GPU-Async DSpark overlap, Gloo-isolated `DPCoordinator` ZMQ IPC, `IncrementalDetokenizer`, `AsyncLLM`)
   - `dsv4_vllm/entrypoints/openai/` (decoupled CPU FastAPI/Uvicorn server + unified launcher, `vllm bench serve` verified)
 - **Phase 4 & 4++ — 8×RTX 5090 Surpassing Optimizations** ([docs/phase4_review_guide.md](docs/phase4_review_guide.md))
   - Custom SM120 Native W4A8 V2 Tensor Core MoE (`m16n8k32.e4m3`, `ldmatrix.m8n8.x4`, 4-inst `PRMT/SHF/LOP3` FP4 unpack, double-buffered `cp.async.cg.16`) + buffer-aliased DeepGEMM Prefill
@@ -70,5 +69,5 @@ source /data/syh/infra/stage1/tp8-sm120-8heads-fi0618/activate.sh
 PYTHONPATH=. python3 benchmarks/run_vllm_compare.py --suite all \
   --targets vllm-dp4-marlin vllm-dp4-deepgemm dsv4-vllm-sm120fp4 \
             vllm-dp4-deepgemm-dspark dsv4-vllm-sm120fp4-dspark \
-  --output-dir benchmarks/results/full_8x5090_v1_longctx_opt_triton
+  --output-dir benchmarks/results/full_8x5090_v1_dspark_full_align
 ```

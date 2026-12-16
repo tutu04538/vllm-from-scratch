@@ -54,6 +54,7 @@ class Scheduler:
         self.finished_req_ids: set[str] = set()
         self.num_preemptions = 0
         self._last_block_ids: dict[str, tuple[tuple[int, ...], ...]] = {}
+        self._deferred_kv_free: list[str] = []
 
     def has_unfinished_requests(self) -> bool:
         return bool(self.requests)
@@ -66,7 +67,11 @@ class Scheduler:
         self.waiting.append(request)
 
     def finish_requests(
-        self, request_ids: list[str], status: RequestStatus
+        self,
+        request_ids: list[str],
+        status: RequestStatus,
+        *,
+        defer_kv_free: bool = False,
     ) -> list[str]:
         removed: list[str] = []
         for req_id in request_ids:
@@ -79,11 +84,84 @@ class Scheduler:
                 self.running.remove(req)
             elif req in self.waiting:
                 self.waiting.remove(req)
-            self.kv_cache_manager.free(req_id)
-            self._last_block_ids.pop(req_id, None)
-            self.finished_req_ids.add(req_id)
+            if defer_kv_free:
+                self._deferred_kv_free.append(req_id)
+            else:
+                self.kv_cache_manager.free(req_id)
+                self._last_block_ids.pop(req_id, None)
+                self.finished_req_ids.add(req_id)
             removed.append(req_id)
         return removed
+
+    def flush_deferred_kv_free(self) -> list[str]:
+        if not self._deferred_kv_free:
+            return []
+        freed = list(self._deferred_kv_free)
+        self._deferred_kv_free.clear()
+        for rid in freed:
+            self.kv_cache_manager.free(rid)
+            self._last_block_ids.pop(rid, None)
+            self.finished_req_ids.add(rid)
+        return freed
+
+    def can_fit_next_dspark_step(self, k_next: int) -> bool:
+        if not self.running:
+            return True
+        total_new = 1 + k_next
+        coord = self.kv_cache_manager.coordinator
+        needed = 0
+        for req in self.running:
+            end_pos = req.num_computed_tokens + total_new
+            needed += sum(
+                mgr.get_num_blocks_needed(req.request_id, end_pos)
+                for mgr in coord.single_type_managers
+            )
+        return coord.get_num_free_blocks() >= needed
+
+    def schedule_dspark_lookahead(self, k_next: int) -> SchedulerOutput:
+        """Schedule an overlapped GPU-side DSpark lookahead step without waiting for CPU drain."""
+        total_new = 1 + k_next
+        cached_ids: list[str] = []
+        cached_new_blocks: dict[str, tuple[tuple[int, ...], ...]] = {}
+        cached_computed: dict[str, int] = {}
+        num_scheduled_tokens: dict[str, int] = {}
+        spec_decode_tokens: dict[str, list[int]] = {}
+        placeholder = [0] * k_next
+        for req in self.running:
+            res = self.kv_cache_manager.allocate_slots(req, total_new)
+            if res is None:
+                raise RuntimeError(
+                    f"schedule_dspark_lookahead OOM for {req.request_id}; check can_fit_next_dspark_step"
+                )
+            rid = req.request_id
+            blocks = self.kv_cache_manager.get_block_ids(rid)
+            if self._last_block_ids.get(rid) != blocks:
+                cached_new_blocks[rid] = blocks
+                self._last_block_ids[rid] = blocks
+            cached_ids.append(rid)
+            cached_computed[rid] = req.num_computed_tokens
+            num_scheduled_tokens[rid] = total_new
+            if k_next > 0:
+                spec_decode_tokens[rid] = list(placeholder)
+            req.spec_token_ids = []
+            req.num_computed_tokens += total_new
+            req.is_prefill_chunk = False
+        finished = self.finished_req_ids
+        self.finished_req_ids = set()
+        return SchedulerOutput(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=CachedRequestData(
+                req_ids=cached_ids,
+                new_block_ids=cached_new_blocks,
+                num_computed_tokens=cached_computed,
+                resumed_from_preemption=set(),
+            ),
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=sum(num_scheduled_tokens.values()),
+            scheduled_spec_decode_tokens=spec_decode_tokens,
+            finished_req_ids=finished,
+            preempted_req_ids=[],
+        )
 
     def _compute_base_tokens(self, req: Request, token_budget: int) -> int:
         start = req.num_computed_tokens
@@ -233,6 +311,9 @@ class Scheduler:
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
+        *,
+        in_flight_window: int = 0,
+        defer_kv_free: bool = False,
     ) -> list[RequestOutputDelta]:
         deltas: list[RequestOutputDelta] = []
         to_finish: list[tuple[str, RequestStatus]] = []
@@ -275,7 +356,8 @@ class Scheduler:
             # Immediately recycle out-of-window sliding blocks back to the unified BlockPool
             # once committed_pos is finalized (safe for both AsyncScheduler and DSpark rollback).
             if finish_status is None:
-                safe_pos = max(0, req.num_computed_tokens - (1 if self.async_scheduling else 0))
+                guard = max(in_flight_window, 1 if self.async_scheduling else 0)
+                safe_pos = max(0, req.num_computed_tokens - guard)
                 if self.kv_cache_manager.remove_skipped_blocks(req_id, safe_pos):
                     self._last_block_ids.pop(req_id, None)
 
@@ -296,7 +378,7 @@ class Scheduler:
                 self._last_block_ids.pop(req_id, None)
 
         for req_id, status in to_finish:
-            self.finish_requests([req_id], status)
+            self.finish_requests([req_id], status, defer_kv_free=defer_kv_free)
         return deltas
 
 

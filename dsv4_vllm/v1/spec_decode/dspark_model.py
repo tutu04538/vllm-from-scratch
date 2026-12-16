@@ -279,14 +279,11 @@ class DSparkDraftModel:
         )
         self.features: torch.Tensor | None = None
 
-        # CUDA graph registries
+        # Unified single-graph CUDA registries (mirrors vLLM draft_sample_method='greedy')
         self.shared_expert_stream: torch.cuda.Stream | None = None
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.graph_inputs: dict[int, torch.Tensor] = {}
         self.graph_outputs: dict[int, torch.Tensor] = {}
-        self.logits_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.logits_graph_inputs: dict[int, torch.Tensor] = {}
-        self.logits_graph_outputs: dict[int, torch.Tensor] = {}
         self.graph_sizes: tuple[int, ...] = ()
 
         self.observe_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -297,6 +294,7 @@ class DSparkDraftModel:
         self.propose_host: torch.Tensor | None = None
         self._observe_cpu: torch.Tensor | None = None
         self._observe_pad_slots: torch.Tensor | None = None
+        self._observe_pad_slots_gpu: torch.Tensor | None = None
 
     def bind(self, max_tokens: int) -> None:
         self.features = torch.empty(
@@ -391,6 +389,33 @@ class DSparkDraftModel:
             pos_t = torch.tensor(pos_list, device=self.device, dtype=torch.long)
             slot_t = torch.tensor(slot_list, device=self.device, dtype=torch.long)
             self._store(idx_t, pos_t, slot_t)
+
+    @torch.inference_mode()
+    def observe_gpu(
+        self,
+        idx_gpu: torch.Tensor,
+        pos_gpu: torch.Tensor,
+        slot_gpu: torch.Tensor,
+    ) -> None:
+        """Zero-CPU-sync draft KV update directly from GPU tensors (replays observe_graphs)."""
+        n = int(idx_gpu.numel())
+        if n == 0:
+            return
+        at = bisect_left(self.observe_sizes, n) if self.observe_sizes else -1
+        if 0 <= at < len(self.observe_sizes):
+            bucket = self.observe_sizes[at]
+            buf = self.observe_inputs_map[bucket]
+            buf[0, :n].copy_(idx_gpu)
+            buf[1, :n].copy_(pos_gpu)
+            buf[2, :n].copy_(slot_gpu)
+            if n < bucket:
+                assert self._observe_pad_slots_gpu is not None
+                buf[0, n:bucket].zero_()
+                buf[1, n:bucket].zero_()
+                buf[2, n:bucket].copy_(self._observe_pad_slots_gpu[n:bucket])
+            self.observe_graphs[bucket].replay()
+        else:
+            self._store(idx_gpu, pos_gpu, slot_gpu)
 
     def _forward_logits(
         self,
@@ -533,6 +558,9 @@ class DSparkDraftModel:
             (3, self.observe_sizes[-1]), dtype=torch.long, pin_memory=True
         )
         self._observe_pad_slots = torch.arange(self.observe_sizes[-1], dtype=torch.long)
+        self._observe_pad_slots_gpu = torch.arange(
+            self.observe_sizes[-1], dtype=torch.long, device=device
+        )
         for bucket in sorted(self.observe_sizes, reverse=True):
             buf = torch.zeros((3, bucket), device=device, dtype=torch.long)
             buf[2] = torch.arange(bucket, device=device, dtype=torch.long)
@@ -564,30 +592,12 @@ class DSparkDraftModel:
             self.graph_outputs[bucket] = out
             self.graphs[bucket] = g
 
-            lbuf = torch.zeros((3, bucket), device=device, dtype=torch.long)
-            self._forward_logits(*lbuf.unbind())
-            torch.cuda.synchronize(device)
-            lg = torch.cuda.CUDAGraph()
-            lctx = torch.cuda.graph(lg, pool=pool) if pool is not None else torch.cuda.graph(lg)
-            with lctx:
-                lout = self._forward_logits(*lbuf.unbind())
-            self.logits_graph_inputs[bucket] = lbuf
-            self.logits_graph_outputs[bucket] = lout
-            self.logits_graphs[bucket] = lg
-
     def release_graphs(self) -> None:
-        for g in (
-            list(self.graphs.values())
-            + list(self.logits_graphs.values())
-            + list(self.observe_graphs.values())
-        ):
+        for g in list(self.graphs.values()) + list(self.observe_graphs.values()):
             g.reset()
         self.graphs.clear()
         self.graph_inputs.clear()
         self.graph_outputs.clear()
-        self.logits_graphs.clear()
-        self.logits_graph_inputs.clear()
-        self.logits_graph_outputs.clear()
         self.observe_graphs.clear()
         self.observe_inputs_map.clear()
         self.graph_sizes = ()
@@ -635,140 +645,3 @@ class DSparkDraftModel:
             torch.tensor(anchors, device=self.device, dtype=torch.long),
             torch.tensor(positions, device=self.device, dtype=torch.long),
         )[:, :k]
-
-    def _run_logits(
-        self, owners: list[int], anchors: list[int], positions: list[int]
-    ) -> torch.Tensor:
-        n = len(owners)
-        at = bisect_left(self.graph_sizes, n) if self.graph_sizes else -1
-        if 0 <= at < len(self.graph_sizes):
-            bucket = self.graph_sizes[at]
-            assert self._propose_cpu is not None
-            cpu = self._propose_cpu
-            cpu[0, :n] = torch.tensor(owners, dtype=torch.long)
-            cpu[1, :n] = torch.tensor(anchors, dtype=torch.long)
-            cpu[2, :n] = torch.tensor(positions, dtype=torch.long)
-            if n < bucket:
-                cpu[:, n:bucket].zero_()
-            self.logits_graph_inputs[bucket].copy_(cpu[:, :bucket], non_blocking=True)
-            self.logits_graphs[bucket].replay()
-            return self.logits_graph_outputs[bucket][:n]
-        return self._forward_logits(
-            torch.tensor(owners, device=self.device, dtype=torch.long),
-            torch.tensor(anchors, device=self.device, dtype=torch.long),
-            torch.tensor(positions, device=self.device, dtype=torch.long),
-        )
-
-    @torch.inference_mode()
-    def propose_stochastic(
-        self,
-        owners: list[int],
-        anchors: list[int],
-        positions: list[int],
-        params_list: list[SamplingParams],
-        generators: list[torch.Generator | None],
-        *,
-        num_candidates: int | None = None,
-    ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
-        """Propose K candidates and return `(tokens [n, K], draft_probs {row: [K, V]})`."""
-        k = self.candidates if num_candidates is None else min(num_candidates, self.width)
-        tp = get_tp_group()
-        device = self.device
-        n = len(owners)
-        local_logits = self._run_logits(owners, anchors, positions)
-        last = self.blocks[-1]
-        assert last.markov_w1 is not None and last.markov_w2 is not None
-        # Zero-sync anchor read: reuse already-staged GPU buffer from _run_logits when captured.
-        at = bisect_left(self.graph_sizes, n) if self.graph_sizes else -1
-        if 0 <= at < len(self.graph_sizes):
-            token = self.logits_graph_inputs[self.graph_sizes[at]][1, :n].clone()
-        else:
-            token = torch.tensor(anchors, dtype=torch.long, pin_memory=True).to(
-                device, non_blocking=True
-            )
-        proposed: list[torch.Tensor] = []
-        active_stoch = [i for i, s in enumerate(params_list) if not s.is_greedy]
-        probs_per_row: dict[int, list[torch.Tensor]] = {i: [] for i in active_stoch}
-        all_stoch = len(active_stoch) == n
-        same_p = False
-        p0 = params_list[active_stoch[0]] if active_stoch else None
-        s_idx: torch.Tensor | None = None
-        if active_stoch:
-            same_p = all(
-                (params_list[i].temperature, params_list[i].top_k, params_list[i].top_p, params_list[i].min_p)
-                == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
-                and generators[i] is None
-                for i in active_stoch
-            )
-            if same_p and not all_stoch and tp.rank_in_group == 0:
-                s_idx = torch.tensor(active_stoch, dtype=torch.long, pin_memory=True).to(
-                    device, non_blocking=True
-                )
-        from ..sample.sampler import _fi_sampling
-
-        for j in range(k):
-            embed = F.embedding(token, last.markov_w1)
-            bias = torch.mm(embed, last.markov_w2.T, out_dtype=torch.float32)
-            shard_logits = local_logits[:, j] + bias
-            if not active_stoch:
-                token = self.target_model.lm_head.greedy_from_shard(shard_logits)
-            else:
-                if tp.world_size > 1:
-                    shards = torch.empty(
-                        (tp.world_size, *shard_logits.shape),
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                    dist.all_gather_single(
-                        shards.flatten(0, 1),
-                        shard_logits.contiguous(),
-                        group=tp.device_group,
-                    )
-                    full_logits = shards.transpose(0, 1).reshape(n, -1)
-                else:
-                    full_logits = shard_logits
-                if tp.rank_in_group == 0:
-                    if same_p and all_stoch:
-                        q_batch = prepare_probs(full_logits, p0)
-                        if _fi_sampling is not None:
-                            token = _fi_sampling.sampling_from_probs(q_batch).to(torch.long)
-                        else:
-                            token = torch.multinomial(q_batch, 1).squeeze(-1)
-                        for orig_i in range(n):
-                            probs_per_row[orig_i].append(q_batch[orig_i])
-                    elif same_p and s_idx is not None:
-                        next_tok = full_logits.argmax(dim=-1)
-                        q_batch = prepare_probs(full_logits.index_select(0, s_idx), p0)
-                        if _fi_sampling is not None:
-                            picked_batch = _fi_sampling.sampling_from_probs(q_batch).to(torch.long)
-                        else:
-                            picked_batch = torch.multinomial(q_batch, 1).squeeze(-1)
-                        next_tok.index_copy_(0, s_idx, picked_batch)
-                        for local_i, orig_i in enumerate(active_stoch):
-                            probs_per_row[orig_i].append(q_batch[local_i])
-                        token = next_tok
-                    else:
-                        next_tok = full_logits.argmax(dim=-1)
-                        for orig_i in active_stoch:
-                            row_p = prepare_probs(
-                                full_logits[orig_i : orig_i + 1], params_list[orig_i]
-                            )[0]
-                            probs_per_row[orig_i].append(row_p)
-                            gen = generators[orig_i]
-                            picked = torch.multinomial(
-                                row_p.unsqueeze(0), 1, generator=gen
-                            ).squeeze()
-                            next_tok[orig_i] = picked
-                        token = next_tok
-                else:
-                    token = torch.empty(n, dtype=torch.long, device=device)
-                if tp.world_size > 1:
-                    dist.broadcast(token, src=tp.ranks[0], group=tp.device_group)
-            proposed.append(token)
-
-        out_tokens = torch.stack(proposed, dim=1)
-        draft_probs: dict[int, torch.Tensor] = {}
-        if tp.rank_in_group == 0:
-            for orig_i, plist in probs_per_row.items():
-                draft_probs[orig_i] = torch.stack(plist, dim=0)
-        return out_tokens, draft_probs
