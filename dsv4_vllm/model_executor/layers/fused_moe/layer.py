@@ -50,6 +50,7 @@ class FusedMoE(nn.Module):
         enable_fp8_comm: bool = False,
         enable_prefill_a2a: bool = False,
         prefill_a2a_min_rows: int = 1536,
+        force_prefill_a2a: bool = False,
     ) -> torch.Tensor:
         ep = get_ep_group()
         use_sp = self.moe_config.parallel_config.use_sequence_parallel
@@ -63,6 +64,7 @@ class FusedMoE(nn.Module):
                 fp8_input=fp8_input,
                 group_ep_all_gather=group_ep_all_gather,
                 enable_prefill_a2a=enable_prefill_a2a,
+                force_prefill_a2a=force_prefill_a2a,
             )
         return self._standard_kernel(
             x,

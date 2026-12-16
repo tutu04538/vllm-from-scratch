@@ -87,3 +87,4 @@ class InputBatch:
     sample_rows: list[int] | None = None
     previous_rows: dict[int, int] | None = None
     owner_spans: dict[int, tuple[int, int]] | None = None
+    force_prefill_a2a: bool = False

@@ -92,6 +92,15 @@ class GPUModelRunner:
             self.max_tokens, dtype=torch.long, pin_memory=True
         )
         self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
+        pc = vllm_config.parallel_config
+        first_moe = next((l.mlp.experts for l in model.model.layers if hasattr(l, "mlp")), None)
+        self.supports_unequal_dp_eager = bool(
+            pc.enable_fp8_comm
+            and pc.enable_prefill_a2a
+            and pc.sequence_parallel
+            and first_moe is not None
+            and hasattr(first_moe.experts, "apply_fp8")
+        )
 
     def _build_attention_metadata(
         self,
@@ -101,6 +110,7 @@ class GPUModelRunner:
         *,
         decode: bool,
         allow_aux_streams: bool = True,
+        force_prefill_a2a: bool = False,
     ) -> AttentionMetadata:
         b = self.buffers
         c = self.comp_cfg
@@ -125,6 +135,7 @@ class GPUModelRunner:
             ),
             fuse_c4_page_indices=decode and c.fuse_c4_page_indices and n <= c.c4_max_rows,
             group_ep_all_gather=decode and c.group_ep_all_gather and n <= c.ep_gather_max_rows,
+            force_prefill_a2a=force_prefill_a2a,
         )
 
     def _use_tbo(self, n: int, *, decode: bool) -> bool:
@@ -144,6 +155,7 @@ class GPUModelRunner:
         sample_rows: list[int] | None = None,
         *,
         decode: bool = True,
+        force_prefill_a2a: bool = False,
     ) -> None:
         if self._use_tbo(n, decode=decode):
             assert self.tbo_stream is not None
@@ -162,7 +174,9 @@ class GPUModelRunner:
                 self.tbo_stream,
             )
         else:
-            meta = self._build_attention_metadata(0, n, long_index, decode=decode)
+            meta = self._build_attention_metadata(
+                0, n, long_index, decode=decode, force_prefill_a2a=force_prefill_a2a
+            )
             hidden = self.model.forward(
                 self.buffers.input_ids[:n], meta, draft_hook=self.draft_hook
             )
@@ -237,6 +251,7 @@ class GPUModelRunner:
                 max(batch.positions, default=0) >= 2051,
                 batch.sample_rows,
                 decode=batch.decode,
+                force_prefill_a2a=batch.force_prefill_a2a,
             )
         else:
             self._last_hidden = None

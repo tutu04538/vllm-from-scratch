@@ -180,6 +180,7 @@ class DeepseekV4MoE(nn.Module):
         shared_expert_stream: torch.cuda.Stream | None = None,
         group_ep_all_gather: bool = False,
         fp8_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+        force_prefill_a2a: bool = False,
     ) -> torch.Tensor:
         weights, selected = self.router(x, token_ids)
         if not_sp_padding is not None:
@@ -202,6 +203,7 @@ class DeepseekV4MoE(nn.Module):
             enable_fp8_comm=self.enable_fp8_comm,
             enable_prefill_a2a=self.enable_prefill_a2a,
             prefill_a2a_min_rows=self.prefill_a2a_min_rows,
+            force_prefill_a2a=force_prefill_a2a,
         )
         if shared_expert_stream is None:
             shared = self.shared_experts(x, fp8_input=fp8_input)
@@ -343,6 +345,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             shared_expert_stream=attn_meta.shared_expert_stream,
             group_ep_all_gather=attn_meta.group_ep_all_gather,
             fp8_input=ffn_fp8,
+            force_prefill_a2a=attn_meta.force_prefill_a2a,
         )
         return residual, ffn_out, post, mix
 

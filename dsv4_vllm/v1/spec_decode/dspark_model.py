@@ -345,13 +345,28 @@ class DSparkDraftModel:
         idx_list = list(indices)
         n_in = len(idx_list)
         if n_in > window:
-            # Keep only the most recent write per (owner, pos % window) slot for long prefill.
-            latest: dict[int, tuple[int, int]] = {}
-            for i, o, p in zip(idx_list, owners, positions):
-                latest[o * window + (p % window)] = (i, p)
-            slot_list = list(latest.keys())
-            idx_list = [v[0] for v in latest.values()]
-            pos_list = [v[1] for v in latest.values()]
+            # Fast tail-window selection: in chunked prefill, each owner's tokens are contiguous
+            # and strictly increasing in position, so only the last `window` tokens per run matter.
+            new_idx: list[int] = []
+            new_pos: list[int] = []
+            new_slot: list[int] = []
+            run_start = 0
+            while run_start < n_in:
+                cur_o = owners[run_start]
+                run_end = run_start + 1
+                while run_end < n_in and owners[run_end] == cur_o:
+                    run_end += 1
+                keep_from = max(run_start, run_end - window)
+                base_slot = cur_o * window
+                for k_i in range(keep_from, run_end):
+                    p_val = positions[k_i]
+                    new_idx.append(idx_list[k_i])
+                    new_pos.append(p_val)
+                    new_slot.append(base_slot + (p_val % window))
+                run_start = run_end
+            idx_list = new_idx
+            pos_list = new_pos
+            slot_list = new_slot
         else:
             pos_list = list(positions)
             slot_list = [o * window + (p % window) for o, p in zip(owners, pos_list)]

@@ -219,6 +219,7 @@ class AttentionMetadata:
         shared_expert_stream: torch.cuda.Stream | None = None,
         fuse_c4_page_indices: bool = False,
         group_ep_all_gather: bool = False,
+        force_prefill_a2a: bool = False,
     ) -> None:
         self.pos = positions
         self.valid = valid_mask
@@ -229,6 +230,7 @@ class AttentionMetadata:
         self.shared_expert_stream = shared_expert_stream
         self.fuse_c4_page_indices = fuse_c4_page_indices
         self.group_ep_all_gather = group_ep_all_gather
+        self.force_prefill_a2a = force_prefill_a2a
 
         swa_lo, swa_hi, history_table, c4_state, c128_state = group_tables
         self.history_table = history_table

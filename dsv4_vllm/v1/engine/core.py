@@ -274,7 +274,16 @@ class EngineCore:
             if not req.is_prefill_chunk:
                 ends[req_id] = len(ids) - 1
 
-        sample_rows = list(ends.values()) if is_prefill_or_mixed else None
+        if is_prefill_or_mixed:
+            sample_rows = []
+            for rid, end_row in ends.items():
+                k_spec = len(plan.scheduled_spec_decode_tokens.get(rid, ()))
+                if k_spec > 0:
+                    sample_rows.extend(range(end_row - k_spec, end_row + 1))
+                else:
+                    sample_rows.append(end_row)
+        else:
+            sample_rows = None
         return (
             ids,
             positions,
@@ -432,6 +441,16 @@ class EngineCore:
             return events, {"active": 0, "global_rows": 0}
 
         decode_mode = not bool(any_mixed)
+        unequal_dp_eager = (
+            self.dp_size > 1
+            and not decode_mode
+            and self.runner.supports_unequal_dp_eager
+        )
+        if unequal_dp_eager:
+            tp_sz = max(1, get_tp_group().world_size)
+            step_rows = max(tp_sz, ((local_rows + tp_sz - 1) // tp_sz) * tp_sz)
+        else:
+            step_rows = global_rows
 
         # ---- Branch A: DSpark active ----
         if self._dspark_active and self.proposer is not None:
@@ -476,10 +495,11 @@ class EngineCore:
                     ids=ids,
                     positions=positions,
                     owners=owners,
-                    global_rows=global_rows,
+                    global_rows=step_rows,
                     decode=decode_mode,
                     sample_rows=sample_rows if not decode_mode else None,
                     owner_spans=owner_spans,
+                    force_prefill_a2a=unequal_dp_eager,
                 )
                 sampled_gpu, stats = self.runner.execute_step(
                     batch, allow_graph=allow_graph, sampling_metadata=None
@@ -528,11 +548,12 @@ class EngineCore:
             ids=ids,
             positions=positions,
             owners=owners,
-            global_rows=global_rows,
+            global_rows=step_rows,
             decode=decode_mode,
             sample_rows=sample_rows if not decode_mode else None,
             previous_rows=previous_rows,
             owner_spans=owner_spans,
+            force_prefill_a2a=unequal_dp_eager,
         )
         sampled_gpu, stats = self.runner.execute_step(
             batch, allow_graph=allow_graph, sampling_metadata=sampling_meta
