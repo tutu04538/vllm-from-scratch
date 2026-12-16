@@ -10,7 +10,14 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
-from ....model_executor.models.deepseek_v4.kv_cache import AttentionMetadata
+from math import ceil
+
+from ....model_executor.models.deepseek_v4.kv_cache import (
+    FULL_HISTORY_BLOCK_SIZE,
+    STATE_BLOCK_SIZES,
+    SWA_BLOCK_SIZE,
+    AttentionMetadata,
+)
 from ...kv_cache_interface import build_deepseek_v4_kv_cache_groups
 
 GIB = 1024**3
@@ -43,19 +50,47 @@ def profile_run_peak_activation(
 
     tp_size = max(1, model.vllm_config.parallel_config.tensor_parallel_size)
     n = ((max(1, prefill_token_budget) + tp_size - 1) // tp_size) * tp_size
+    use_long_index = model.max_len >= 2052
     dummy_ids = torch.zeros(n, dtype=torch.int32, device=device)
-    dummy_pos = torch.zeros(n, dtype=torch.int64, device=device)
+    dummy_pos = torch.full(
+        (n,), 2052 if use_long_index else 0, dtype=torch.int64, device=device
+    )
     dummy_valid = torch.ones(n, dtype=torch.bool, device=device)
-    dummy_tbl = torch.zeros((n, 2), dtype=torch.int32, device=device)
+    dummy_swa_tbl = torch.zeros(
+        (n, max(2, ceil(model.max_len / SWA_BLOCK_SIZE))),
+        dtype=torch.int32,
+        device=device,
+    )
+    dummy_hist_tbl = torch.zeros(
+        (n, max(2, ceil(model.max_len / FULL_HISTORY_BLOCK_SIZE))),
+        dtype=torch.int32,
+        device=device,
+    )
+    dummy_c4_tbl = torch.zeros(
+        (n, max(2, ceil(model.max_len / STATE_BLOCK_SIZES[4]))),
+        dtype=torch.int32,
+        device=device,
+    )
+    dummy_c128_tbl = torch.zeros(
+        (n, max(2, ceil(model.max_len / STATE_BLOCK_SIZES[128]))),
+        dtype=torch.int32,
+        device=device,
+    )
     dummy_scratch = torch.empty((n, 512), dtype=torch.float32, device=device)
     meta = AttentionMetadata(
         positions=dummy_pos,
-        group_tables=(dummy_tbl, dummy_tbl, dummy_tbl, dummy_tbl, dummy_tbl),
+        group_tables=(
+            dummy_swa_tbl,
+            dummy_swa_tbl,
+            dummy_hist_tbl,
+            dummy_c4_tbl,
+            dummy_c128_tbl,
+        ),
         valid_mask=dummy_valid,
         max_len=model.max_len,
-        long_index=False,
+        long_index=use_long_index,
         compress_scratch=dummy_scratch,
-        fuse_c4_page_indices=False,
+        fuse_c4_page_indices=True,
     )
     hidden = model.forward(dummy_ids, meta)
     _ = model.greedy(hidden[:1])
@@ -63,7 +98,18 @@ def profile_run_peak_activation(
     peak_alloc = torch.cuda.max_memory_allocated(device)
     peak_activation = max(0, peak_alloc - before_alloc)
 
-    del hidden, meta, dummy_ids, dummy_pos, dummy_valid, dummy_tbl, dummy_scratch
+    del (
+        hidden,
+        meta,
+        dummy_ids,
+        dummy_pos,
+        dummy_valid,
+        dummy_swa_tbl,
+        dummy_hist_tbl,
+        dummy_c4_tbl,
+        dummy_c128_tbl,
+        dummy_scratch,
+    )
     model.free_kv_caches()
     torch.cuda.empty_cache()
     return peak_activation
@@ -108,7 +154,7 @@ def determine_available_kv_blocks(
         getattr(getattr(model, "vllm_config", None), "speculative_config", None)
         and model.vllm_config.speculative_config.method == "dspark"
     )
-    target_cushion = int(3.15 * GIB) if has_dspark else int(2.0 * GIB)
+    target_cushion = int(3.45 * GIB) if has_dspark else int(2.0 * GIB)
     graph_cushion_inside_budget = max(0, target_cushion - unreserved_vram)
     available_for_kv = max(
         0, budget - non_kv_used - peak_activation - graph_cushion_inside_budget

@@ -282,7 +282,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         attn_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
         swa_only = self.self_attn.compress_ratio == 0
         use_tp_fp8_comm = self.enable_fp8_comm and swa_only and total_rows >= 32
-        want_attn_fp8 = self.fuse_mhc_fp8 or use_tp_fp8_comm
+        want_attn_fp8 = use_tp_fp8_comm or (self.fuse_mhc_fp8 and not use_sp)
 
         if want_attn_fp8:
             if prev_ffn is None:

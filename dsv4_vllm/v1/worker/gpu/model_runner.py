@@ -144,7 +144,7 @@ class GPUModelRunner:
                 if (allow_aux_streams and decode and n <= c.shared_max_rows)
                 else None
             ),
-            fuse_c4_page_indices=decode and c.fuse_c4_page_indices and n <= c.c4_max_rows,
+            fuse_c4_page_indices=c.fuse_c4_page_indices,
             group_ep_all_gather=decode and c.group_ep_all_gather and n <= c.ep_gather_max_rows,
             force_prefill_a2a=force_prefill_a2a,
         )
