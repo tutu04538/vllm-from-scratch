@@ -250,7 +250,9 @@ def create_app(engine: AsyncLLM) -> FastAPI:
                                 }
                             )
                     else:
-                        if emit or eff_finish is not None:
+                        # Mirror vLLM completion/serving.py: always emit an SSE chunk when new tokens
+                        # were generated even if detokenized text is empty (e.g. special/U+FFFD tokens).
+                        if new_ids or emit or eff_finish is not None:
                             yield _sse(
                                 {
                                     "id": req_id,
