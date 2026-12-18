@@ -56,7 +56,13 @@ class GPUModelRunner:
             torch.cuda.Stream(device) if self.comp_cfg.parallel_shared_experts else None
         )
         self.tbo_stream = (
-            torch.cuda.Stream(device) if vllm_config.parallel_config.enable_tbo else None
+            torch.cuda.Stream(device)
+            if (
+                vllm_config.parallel_config.enable_tbo
+                or get_tp_group().world_size > 1
+                or vllm_config.parallel_config.enable_expert_parallel
+            )
+            else None
         )
         self.c4_streams = C4AuxStreams(device) if self.comp_cfg.c4_aux_streams else None
 
@@ -167,6 +173,7 @@ class GPUModelRunner:
         *,
         decode: bool = True,
         force_prefill_a2a: bool = False,
+        use_prefill_tbo: bool = False,
     ) -> None:
         if self._use_tbo(n, decode=decode):
             assert self.tbo_stream is not None
@@ -183,6 +190,38 @@ class GPUModelRunner:
                 self.buffers.input_ids[half:n],
                 meta_b,
                 self.tbo_stream,
+            )
+        elif (
+            use_prefill_tbo
+            and self.tbo_stream is not None
+            and not decode
+            and n >= 16
+            and n % (2 * max(1, get_tp_group().world_size)) == 0
+        ):
+            half = n // 2
+            meta_a = self._build_attention_metadata(
+                0,
+                half,
+                long_index,
+                decode=False,
+                allow_aux_streams=False,
+                force_prefill_a2a=force_prefill_a2a,
+            )
+            meta_b = self._build_attention_metadata(
+                half,
+                n,
+                long_index,
+                decode=False,
+                allow_aux_streams=False,
+                force_prefill_a2a=force_prefill_a2a,
+            )
+            hidden = self.model.forward_tbo(
+                self.buffers.input_ids[:half],
+                meta_a,
+                self.buffers.input_ids[half:n],
+                meta_b,
+                self.tbo_stream,
+                draft_hook=self.draft_hook,
             )
         else:
             meta = self._build_attention_metadata(
@@ -236,10 +275,14 @@ class GPUModelRunner:
             for m in (*eager_buckets, max_m)
             if m <= max_m
         }
-        # Include Sequence-Parallel local token counts (M // tp_sz) used by qkv_proj / shared_experts!
-        m_sp = {max(1, m // tp_sz) for m in m_full} if tp_sz > 1 else set()
-        buckets = sorted(m_full | m_sp)
-        ein_buckets = sorted(m_full)
+        # Include Prefill TBO half-buckets (M // 2) and SP local counts (M // tp_sz, M // (2 * tp_sz))!
+        m_half = {
+            m // 2 for m in m_full if m >= 16 and m % (2 * tp_sz) == 0
+        }
+        m_all = m_full | m_half
+        m_sp = {max(1, m // tp_sz) for m in m_all} if tp_sz > 1 else set()
+        buckets = sorted(m_all | m_sp)
+        ein_buckets = sorted(m_all)
         if not buckets:
             return
 
@@ -385,6 +428,7 @@ class GPUModelRunner:
                 batch.sample_rows,
                 decode=batch.decode,
                 force_prefill_a2a=batch.force_prefill_a2a,
+                use_prefill_tbo=batch.use_prefill_tbo,
             )
         else:
             self._last_hidden = None

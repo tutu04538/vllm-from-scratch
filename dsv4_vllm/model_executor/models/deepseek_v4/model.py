@@ -207,6 +207,8 @@ class DeepseekV4Model(nn.Module):
         meta_b: AttentionMetadata,
         kv_caches: list[LayerKVCache],
         tbo_stream: torch.cuda.Stream,
+        *,
+        draft_hook=None,
     ) -> torch.Tensor:
         """Static dual-stream CUDA-Graph Two-Batch Overlap (TBO) for PCIe 8x5090.
 
@@ -242,9 +244,13 @@ class DeepseekV4Model(nn.Module):
 
         ev_b_mlp = ev_b_ready
         ev_b_attn = ev_b_ready
+        hook_layers = getattr(draft_hook, "target_layers", None) if draft_hook is not None else None
+        hook_states_a: list[tuple[DeepseekV4DecoderLayer, torch.Tensor]] = []
+        hook_states_b: list[tuple[DeepseekV4DecoderLayer, torch.Tensor]] = []
 
         for idx, (layer, kv_cache) in enumerate(zip(self.layers, kv_caches)):
-            # Stage 1: main runs Attn(A, l) || alt runs MoE(B, l-1)
+            # Stage 1: Launch zero-sync Attn(A, l) FIRST on main, then MoE(B, l-1) on tbo_stream
+            # so PrefillFP8All2All's 1-sync overlaps 100% with Attn(A, l)!
             main.wait_event(ev_b_attn)
             res_a, post_a, mix_a, att_a = layer.forward_attn(
                 res_a, ffn_a, post_a, mix_a, meta_a, kv_cache, rows_a
@@ -258,29 +264,48 @@ class DeepseekV4Model(nn.Module):
                     res_b, ffn_b, post_b, mix_b = prev_layer.forward_mlp(
                         att_b, res_b, post_b, mix_b, local_ids_b, meta_b
                     )
+                    if draft_hook is not None and (
+                        hook_layers is None or prev_layer.layer_idx in hook_layers
+                    ):
+                        hook_states_b.append(
+                            (prev_layer, prev_layer.ffn_hc.post(ffn_b, res_b, post_b, mix_b).mean(dim=1))
+                        )
                 ev_b_mlp = tbo_stream.record_event()
 
-            # Stage 2: main runs MoE(A, l) || alt runs Attn(B, l)
-            main.wait_event(ev_b_mlp)
-            res_a, ffn_a, post_a, mix_a = layer.forward_mlp(
-                att_a, res_a, post_a, mix_a, local_ids_a, meta_a
-            )
-            ev_a_mlp = main.record_event()
-
+            # Stage 2: Launch zero-sync Attn(B, l) FIRST on tbo_stream, then MoE(A, l) on main!
             tbo_stream.wait_event(ev_a_attn)
             with torch.cuda.stream(tbo_stream):
                 res_b, post_b, mix_b, att_b = layer.forward_attn(
                     res_b, ffn_b, post_b, mix_b, meta_b, kv_cache, rows_b
                 )
             ev_b_attn = tbo_stream.record_event()
+
+            main.wait_event(ev_b_mlp)
+            res_a, ffn_a, post_a, mix_a = layer.forward_mlp(
+                att_a, res_a, post_a, mix_a, local_ids_a, meta_a
+            )
+            if draft_hook is not None and (
+                hook_layers is None or layer.layer_idx in hook_layers
+            ):
+                hook_states_a.append(
+                    (layer, layer.ffn_hc.post(ffn_a, res_a, post_a, mix_a).mean(dim=1))
+                )
+            ev_a_mlp = main.record_event()
             tbo_stream.wait_event(ev_a_mlp)
 
         # Epilogue: alt finishes final MoE(B, L-1) + head(B) || main finishes head(A)
         with torch.cuda.stream(tbo_stream):
             assert att_b is not None and post_b is not None and mix_b is not None
-            res_b, ffn_b, post_b, mix_b = self.layers[-1].forward_mlp(
+            last_layer = self.layers[-1]
+            res_b, ffn_b, post_b, mix_b = last_layer.forward_mlp(
                 att_b, res_b, post_b, mix_b, local_ids_b, meta_b
             )
+            if draft_hook is not None and (
+                hook_layers is None or last_layer.layer_idx in hook_layers
+            ):
+                hook_states_b.append(
+                    (last_layer, last_layer.ffn_hc.post(ffn_b, res_b, post_b, mix_b).mean(dim=1))
+                )
             out_b = self._finish_head(ffn_b, res_b, post_b, mix_b, first_b.shape, rows_b)
         ev_b_done = tbo_stream.record_event()
 
@@ -289,6 +314,13 @@ class DeepseekV4Model(nn.Module):
 
         main.wait_event(ev_b_done)
         out_b.record_stream(main)
+        if draft_hook is not None:
+            # Run TP gather for the 3 DSpark target layers strictly on main stream (zero concurrent tp_group!)
+            for layer_h, st_a in hook_states_a:
+                draft_hook(layer_h, None, None, None, None, rows_a, offset=0, precomputed_state=st_a)
+            for layer_h, st_b in hook_states_b:
+                st_b.record_stream(main)
+                draft_hook(layer_h, None, None, None, None, rows_b, offset=rows_a, precomputed_state=st_b)
         return torch.cat((out_a, out_b), dim=0)
 
 
@@ -407,10 +439,12 @@ class DeepseekV4ForCausalLM(nn.Module):
         meta_b: AttentionMetadata,
         tbo_stream: torch.cuda.Stream,
         kv_caches: list[LayerKVCache] | None = None,
+        *,
+        draft_hook=None,
     ) -> torch.Tensor:
         caches = self.kv_caches if kv_caches is None else kv_caches
         return self.model.forward_tbo(
-            ids_a, meta_a, ids_b, meta_b, caches, tbo_stream
+            ids_a, meta_a, ids_b, meta_b, caches, tbo_stream, draft_hook=draft_hook
         )
 
     @torch.inference_mode()

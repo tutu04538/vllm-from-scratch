@@ -122,6 +122,7 @@ class EngineCore:
         self._deferred_events: list[tuple[str, list[int], str | None]] = []
         self._deferred_release_slots: list[tuple[str, int | None]] = []
         self.overlapped_steps = 0
+        self._prefill_defer_steps = 0
         self.pinned_out = torch.empty(
             sc.max_num_batched_tokens, dtype=torch.long, pin_memory=True
         )
@@ -442,6 +443,41 @@ class EngineCore:
                         req.spec_token_ids.clear()
                     self.proposer.draft_probs.clear()
 
+        # Wave-2 Anti-Stagger Long-Prefill Coalescing (DP2 + DSpark + busy decode):
+        # Packed into 1 single Gloo all_reduce(MAX) using negation for MIN; skipped when DSpark is off.
+        admit_waiting = True
+        if self._dspark_active and self.dp_size > 1 and self.control_group is not None:
+            inprog_rem = sum(
+                max(0, r.num_prompt_tokens - r.num_computed_tokens)
+                for r in self.scheduler.running
+            )
+            wait_rem = sum(r.num_prompt_tokens for r in self.scheduler.waiting)
+            has_heavy_pf = int((inprog_rem + wait_rem) >= 1024)
+            local_busy_decode = int(len(self.scheduler.running) >= 8 and inprog_rem < 1024)
+            local_long_wait = int(
+                bool(self.scheduler.waiting)
+                and inprog_rem == 0
+                and self.scheduler.waiting[0].num_prompt_tokens >= 2048
+            )
+            max_pf, max_lw, neg_min_pf, neg_min_busy = self._sync_int_max(
+                [has_heavy_pf, local_long_wait, -has_heavy_pf, -local_busy_decode]
+            )
+            min_pf = -neg_min_pf
+            min_busy = -neg_min_busy
+            if (
+                max_pf == 1
+                and min_pf == 0
+                and max_lw == 1
+                and min_busy == 1
+                and self._prefill_defer_steps < 14
+            ):
+                admit_waiting = False
+                self._prefill_defer_steps += 1
+            else:
+                self._prefill_defer_steps = 0
+        else:
+            self._prefill_defer_steps = 0
+
         # ---- Path A1: GPU-side Async DSpark double-step overlap (vLLM V1 aligned) ----
         if self._dspark_active and self.proposer is not None:
             has_any_pending_dspark = self._sync_int_max(
@@ -459,7 +495,7 @@ class EngineCore:
                     stride_next = p_prev.k_next + 1
                     local_can_ds = int(
                         self.async_enabled
-                        and not self.scheduler.waiting
+                        and (not self.scheduler.waiting or not admit_waiting)
                         and bool(self.scheduler.running)
                         and p_prev.k_next > 0
                         and [r.request_id for r in self.scheduler.running] == p_prev.req_ids
@@ -571,7 +607,7 @@ class EngineCore:
             ev, _ = self._drain_pending()
             events.extend(ev)
 
-        plan = self.scheduler.schedule()
+        plan = self.scheduler.schedule(admit_waiting=admit_waiting)
         self._sync_block_tables(plan)
 
         # Free preempted/finished slots if any.
@@ -607,27 +643,41 @@ class EngineCore:
             return events, {"active": 0, "global_rows": 0}
 
         decode_mode = not bool(any_mixed)
+        tp_sz = max(1, get_tp_group().world_size)
+        # Below global_rows=768 (e.g. Asym 512/4 at c=1), AgRs (80ms) beats A2A (90ms);
+        # at >=768 (e.g. 969/64, 2048/64, 2048/2048), A2A + Prefill TBO wins decisively!
         unequal_dp_eager = (
             self.dp_size > 1
             and not decode_mode
+            and global_rows >= 768
             and self.runner.supports_unequal_dp_eager
         )
-        if unequal_dp_eager:
-            # Bucket to fixed pre-warmed Eager buckets so neither M nor SP (M // tp_sz)
-            # ever triggers a 1.8s DeepGEMM runtime JIT compile on odd remainder chunks!
-            tp_sz = max(1, get_tp_group().world_size)
+        if not decode_mode:
+            # Always bucket ALL Eager/Prefill steps (both symmetric AgRs and asymmetric A2A)
+            # to pre-warmed buckets so odd remainder chunks (e.g. 168, 465, 819) NEVER trigger
+            # a 1.7s DeepGEMM runtime JIT stall!
+            raw_rows = local_rows if unequal_dp_eager else global_rows
             max_tok = self.runner.max_tokens
             _eager_buckets = (16, 32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048)
-            if local_rows <= tp_sz:
-                step_rows = tp_sz
+            if raw_rows <= 16:
+                step_rows = 16 if (unequal_dp_eager or raw_rows > 8) else max(tp_sz, ((raw_rows + tp_sz - 1) // tp_sz) * tp_sz)
             else:
                 step_rows = next(
-                    (b for b in _eager_buckets if b >= local_rows and b <= max_tok),
-                    min(max_tok, max(tp_sz, ((local_rows + 255) // 256) * 256)),
+                    (b for b in _eager_buckets if b >= raw_rows and b <= max_tok),
+                    min(max_tok, max(tp_sz, ((raw_rows + 255) // 256) * 256)),
                 )
                 step_rows = max(tp_sz, ((step_rows + tp_sz - 1) // tp_sz) * tp_sz)
         else:
             step_rows = global_rows
+
+        use_prefill_tbo = False
+        if (
+            not decode_mode
+            and global_rows >= 1024
+            and self.runner.tbo_stream is not None
+        ):
+            local_tbo_ok = int(step_rows >= 16 and (step_rows % (2 * tp_sz) == 0))
+            use_prefill_tbo = bool(self._sync_int_min([local_tbo_ok])[0])
 
         # ---- Branch A: DSpark active ----
         if self._dspark_active and self.proposer is not None:
@@ -677,6 +727,7 @@ class EngineCore:
                     sample_rows=sample_rows if not decode_mode else None,
                     owner_spans=owner_spans,
                     force_prefill_a2a=unequal_dp_eager,
+                    use_prefill_tbo=use_prefill_tbo,
                 )
                 # Check if this pure-decode step can launch via zero-sync GPU async DSpark!
                 can_launch_async_ds = False
@@ -815,6 +866,7 @@ class EngineCore:
             previous_rows=previous_rows,
             owner_spans=owner_spans,
             force_prefill_a2a=unequal_dp_eager,
+            use_prefill_tbo=use_prefill_tbo,
         )
         sampled_gpu, stats = self.runner.execute_step(
             batch, allow_graph=allow_graph, sampling_metadata=sampling_meta

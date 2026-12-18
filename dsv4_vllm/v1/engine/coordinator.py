@@ -130,13 +130,22 @@ class ZmqEndpoint:
                     pass
 
 
-def _pick_replica(active_counts: list[int], serial: int) -> int:
+def _pick_replica(
+    active_counts: list[int],
+    serial: int,
+    prefill_rem: list[int] | None = None,
+) -> int:
     if len(active_counts) == 1:
         return 0
     if active_counts[0] < active_counts[1]:
         return 0
     if active_counts[1] < active_counts[0]:
         return 1
+    if prefill_rem is not None:
+        if prefill_rem[0] < prefill_rem[1]:
+            return 0
+        if prefill_rem[1] < prefill_rem[0]:
+            return 1
     return serial % len(active_counts)
 
 
@@ -329,6 +338,8 @@ def main(args: argparse.Namespace) -> None:
             )
 
         r0_active = [0] * dp_size
+        r0_prefill_rem = [0] * dp_size
+        r0_req_prefill: dict[str, int] = {}
         r0_owners: dict[str, int] = {}
         serial = 0
         stop = False
@@ -347,13 +358,33 @@ def main(args: argparse.Namespace) -> None:
             if world_rank == 0:
                 assert bridge is not None
                 raw_cmds = bridge.poll(block=(not any_work and not stop))
+                if (
+                    dp_size > 1
+                    and not any_work
+                    and not stop
+                    and len(raw_cmds) == 1
+                    and raw_cmds[0][0] == "add"
+                    and len(raw_cmds[0][2]) >= 1024
+                ):
+                    # Briefly coalesce concurrent long-prompt idle-start bursts (<=15ms) so
+                    # DP2 starts Wave 1 in lockstep (2048, 2048) instead of running step 0 solo.
+                    # Short prompts (<1024, e.g. c=1 latency tests) bypass with zero delay.
+                    deadline = time.perf_counter() + 0.015
+                    while len(raw_cmds) < dp_size and time.perf_counter() < deadline:
+                        time.sleep(0.0005)
+                        more = bridge.poll(block=False)
+                        if more:
+                            raw_cmds.extend(more)
                 for cmd in raw_cmds:
                     kind = cmd[0]
                     if kind == "add":
                         _, req_id, token_ids, max_tokens, sampling_kwargs = cmd
-                        target_rep = _pick_replica(r0_active, serial)
+                        target_rep = _pick_replica(r0_active, serial, r0_prefill_rem)
                         serial += 1
                         r0_active[target_rep] += 1
+                        plen = len(token_ids)
+                        r0_prefill_rem[target_rep] += plen
+                        r0_req_prefill[req_id] = plen
                         r0_owners[req_id] = target_rep
                         cmds.append(
                             ("add", target_rep, req_id, token_ids, max_tokens, sampling_kwargs)
@@ -363,6 +394,9 @@ def main(args: argparse.Namespace) -> None:
                         target_rep = r0_owners.pop(req_id, None)
                         if target_rep is not None:
                             r0_active[target_rep] = max(0, r0_active[target_rep] - 1)
+                            rem_p = r0_req_prefill.pop(req_id, 0)
+                            if rem_p:
+                                r0_prefill_rem[target_rep] = max(0, r0_prefill_rem[target_rep] - rem_p)
                             cmds.append(("cancel", target_rep, req_id))
                     elif kind == "stop":
                         stop = True
@@ -406,6 +440,11 @@ def main(args: argparse.Namespace) -> None:
                 if world_rank == 0 and events:
                     assert bridge is not None
                     for req_id, _toks, reason in events:
+                        rem_p = r0_req_prefill.pop(req_id, 0)
+                        if rem_p:
+                            rep_p = r0_owners.get(req_id)
+                            if rep_p is not None:
+                                r0_prefill_rem[rep_p] = max(0, r0_prefill_rem[rep_p] - rem_p)
                         if reason is not None:
                             rep = r0_owners.pop(req_id, None)
                             if rep is not None:
@@ -423,6 +462,11 @@ def main(args: argparse.Namespace) -> None:
                     assert bridge is not None and gathered is not None
                     merged = (gathered[0] or []) + (gathered[peer_rank] or [])
                     for req_id, _toks, reason in merged:
+                        rem_p = r0_req_prefill.pop(req_id, 0)
+                        if rem_p:
+                            rep_p = r0_owners.get(req_id)
+                            if rep_p is not None:
+                                r0_prefill_rem[rep_p] = max(0, r0_prefill_rem[rep_p] - rem_p)
                         if reason is not None:
                             rep = r0_owners.pop(req_id, None)
                             if rep is not None:

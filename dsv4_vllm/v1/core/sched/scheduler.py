@@ -168,7 +168,7 @@ class Scheduler:
         pending = req.num_tokens + req.num_output_placeholders - start
         return min(pending, token_budget, self.max_model_len - 1 - start)
 
-    def schedule(self) -> SchedulerOutput:
+    def schedule(self, *, admit_waiting: bool = True) -> SchedulerOutput:
         token_budget = self.max_num_batched_tokens
         scheduled_new: list[NewRequestData] = []
         cached_ids: list[str] = []
@@ -236,7 +236,8 @@ class Scheduler:
 
         # 2) Admit WAITING requests if no preemption happened and capacity allows.
         while (
-            self.waiting
+            admit_waiting
+            and self.waiting
             and token_budget > 0
             and len(self.running) < self.max_num_seqs
             and not preempted_ids

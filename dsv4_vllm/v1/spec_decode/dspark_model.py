@@ -304,18 +304,33 @@ class DSparkDraftModel:
         )
 
     def make_target_hook(self) -> Callable:
-        """Return a `draft_hook` callback for `DeepseekV4Model.forward`."""
+        """Return a `draft_hook` callback for `DeepseekV4Model.forward` & `forward_tbo`."""
         layer_to_slot = {lid: i for i, lid in enumerate(self.target_layers)}
 
-        def _hook(layer, ffn, residual, post, mix, rows) -> None:
+        def _hook(
+            layer,
+            ffn,
+            residual,
+            post,
+            mix,
+            rows,
+            *,
+            offset: int = 0,
+            precomputed_state: torch.Tensor | None = None,
+        ) -> None:
             slot = layer_to_slot.get(layer.layer_idx)
             if slot is None or self.features is None:
                 return
-            state = layer.ffn_hc.post(ffn, residual, post, mix).mean(dim=1)
+            state = (
+                precomputed_state
+                if precomputed_state is not None
+                else layer.ffn_hc.post(ffn, residual, post, mix).mean(dim=1)
+            )
             if is_sequence_parallel():
                 state = get_tp_group().gather_tokens(state, rows)
-            self.features[:rows, slot].copy_(state)
+            self.features[offset : offset + rows, slot].copy_(state)
 
+        _hook.target_layers = set(self.target_layers)  # type: ignore[attr-defined]
         return _hook
 
     def _store(

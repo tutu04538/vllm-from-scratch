@@ -119,3 +119,4 @@ class InputBatch:
     previous_rows: dict[int, int] | None = None
     owner_spans: dict[int, tuple[int, int]] | None = None
     force_prefill_a2a: bool = False
+    use_prefill_tbo: bool = False
