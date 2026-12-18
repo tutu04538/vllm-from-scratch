@@ -307,27 +307,31 @@ class GPUModelRunner:
         vocab_size = lm.num_embeddings
         for r in (1, 16):
             if r <= self.local_logits.size(0):
-                _ = tp_gumbel_sample_from_local_logits(
-                    self.local_logits[:r],
-                    temperature=0.6,
-                    shard_start=shard_start,
-                    vocab_size=vocab_size,
-                    seed=1,
-                    tp_group=tp,
-                )
+                for top_p_w in (1.0, 0.95):
+                    _ = tp_gumbel_sample_from_local_logits(
+                        self.local_logits[:r],
+                        temperature=0.6,
+                        shard_start=shard_start,
+                        vocab_size=vocab_size,
+                        seed=3,
+                        tp_group=tp,
+                        top_p=top_p_w,
+                    )
         for b, k in ((1, 3), (1, 4), (4, 3)):
             rows = b * (k + 1)
             if rows <= self.local_logits.size(0):
                 dm = torch.zeros((b, k), dtype=torch.long, device=self.device)
-                _ = tp_gumbel_onehot_rejection_from_local_logits(
-                    self.local_logits[:rows],
-                    dm,
-                    temperature=0.6,
-                    shard_start=shard_start,
-                    vocab_size=vocab_size,
-                    seed=1,
-                    tp_group=tp,
-                )
+                for top_p_w in (1.0, 0.95):
+                    _ = tp_gumbel_onehot_rejection_from_local_logits(
+                        self.local_logits[:rows],
+                        dm,
+                        temperature=0.6,
+                        shard_start=shard_start,
+                        vocab_size=vocab_size,
+                        seed=3,
+                        tp_group=tp,
+                        top_p=top_p_w,
+                    )
         torch.cuda.synchronize(self.device)
 
     def last_hidden(self, active: int) -> torch.Tensor:
@@ -403,8 +407,6 @@ class GPUModelRunner:
                     and all(g is None for g in gens)
                     and p0.temperature > 0.0
                     and p0.top_k <= 0
-                    and p0.top_p >= 1.0
-                    and p0.min_p == 0.0
                     and all(
                         (p.temperature, p.top_k, p.top_p, p.min_p)
                         == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
@@ -421,6 +423,8 @@ class GPUModelRunner:
                         vocab_size=lm.num_embeddings,
                         seed=self._rng_step,
                         tp_group=tp,
+                        top_p=p0.top_p,
+                        min_p=p0.min_p,
                     )
                     self.sampled[:active].copy_(tok)
                 else:

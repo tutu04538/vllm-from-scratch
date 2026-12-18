@@ -275,11 +275,9 @@ class DSparkProposer:
             if (
                 local_logits is not None
                 and uniform_params.top_k <= 0
-                and uniform_params.top_p >= 1.0
-                and uniform_params.min_p == 0.0
             ):
-                # Fused TP-distributed single-pass Online-LSE + Gumbel-Max one-hot rejection:
-                # zero second lm_head GEMM, zero 2MB full-vocab all_gather, zero FlashInfer sort!
+                # Fused TP-distributed Online-LSE + Dual-Histogram Top-P/Min-P + Gumbel-Max rejection:
+                # zero second lm_head GEMM, zero full-vocab all_gather, zero FlashInfer sort!
                 lm = runner.model.lm_head
                 self._rng_step += 1
                 n_emit, emitted_gpu = tp_gumbel_onehot_rejection_from_local_logits(
@@ -290,6 +288,8 @@ class DSparkProposer:
                     vocab_size=lm.num_embeddings,
                     seed=self._rng_step,
                     tp_group=tp,
+                    top_p=uniform_params.top_p,
+                    min_p=uniform_params.min_p,
                 )
                 n_acc = n_emit - 1
             else:
