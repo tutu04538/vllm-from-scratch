@@ -158,7 +158,8 @@ class GPUModelRunner:
     def _use_tbo(self, n: int, *, decode: bool) -> bool:
         pc = self.vllm_config.parallel_config
         return (
-            self.tbo_stream is not None
+            pc.enable_tbo
+            and self.tbo_stream is not None
             and decode
             and self.draft_hook is None
             and n >= pc.tbo_decode_token_threshold
@@ -269,7 +270,7 @@ class GPUModelRunner:
         if max_m <= 128:
             return
         tp_sz = max(1, get_tp_group().world_size)
-        eager_buckets = (4, 8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048)
+        eager_buckets = (4, 8, 16, 32, 64, 128, 256, 384, 512, 640, 768, 1024, 1280, 1536, 1792, 2048)
         m_full = {
             ((min(m, max_m) + tp_sz - 1) // tp_sz) * tp_sz
             for m in (*eager_buckets, max_m)

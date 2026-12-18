@@ -417,11 +417,28 @@ class EngineCore:
         if self.proposer is not None:
             proposal_ms = self.proposer.materialize_pending(self.max_len)
 
-        # Dynamically choose DSpark vs AsyncScheduler based on global replica load.
+        # Dynamically choose DSpark vs AsyncScheduler based on global replica load,
+        # piggybacking Wave-2 Anti-Stagger Long-Prefill Coalescing flags onto the
+        # SAME single Gloo all_reduce (ZERO extra control-plane syncs!).
         want_dspark = False
+        admit_waiting = True
         if self.proposer is not None:
             local_load = len(self.scheduler.requests)
-            max_load = self._sync_int_max([local_load])[0]
+            inprog_rem = sum(
+                max(0, r.num_prompt_tokens - r.num_computed_tokens)
+                for r in self.scheduler.running
+            )
+            wait_rem = sum(r.num_prompt_tokens for r in self.scheduler.waiting)
+            has_heavy_pf = int((inprog_rem + wait_rem) >= 1024)
+            local_busy_decode = int(len(self.scheduler.running) >= 8 and inprog_rem < 1024)
+            local_long_wait = int(
+                bool(self.scheduler.waiting)
+                and inprog_rem == 0
+                and self.scheduler.waiting[0].num_prompt_tokens >= 2048
+            )
+            max_load, max_pf, max_lw, neg_min_pf, neg_min_busy = self._sync_int_max(
+                [local_load, has_heavy_pf, local_long_wait, -has_heavy_pf, -local_busy_decode]
+            )
             want_dspark = max_load <= self.proposer.max_batch
             if want_dspark != self._dspark_active:
                 if self.pending is not None:
@@ -442,33 +459,13 @@ class EngineCore:
                     for req in self.scheduler.requests.values():
                         req.spec_token_ids.clear()
                     self.proposer.draft_probs.clear()
-
-        # Wave-2 Anti-Stagger Long-Prefill Coalescing (DP2 + DSpark + busy decode):
-        # Packed into 1 single Gloo all_reduce(MAX) using negation for MIN; skipped when DSpark is off.
-        admit_waiting = True
-        if self._dspark_active and self.dp_size > 1 and self.control_group is not None:
-            inprog_rem = sum(
-                max(0, r.num_prompt_tokens - r.num_computed_tokens)
-                for r in self.scheduler.running
-            )
-            wait_rem = sum(r.num_prompt_tokens for r in self.scheduler.waiting)
-            has_heavy_pf = int((inprog_rem + wait_rem) >= 1024)
-            local_busy_decode = int(len(self.scheduler.running) >= 8 and inprog_rem < 1024)
-            local_long_wait = int(
-                bool(self.scheduler.waiting)
-                and inprog_rem == 0
-                and self.scheduler.waiting[0].num_prompt_tokens >= 2048
-            )
-            max_pf, max_lw, neg_min_pf, neg_min_busy = self._sync_int_max(
-                [has_heavy_pf, local_long_wait, -has_heavy_pf, -local_busy_decode]
-            )
-            min_pf = -neg_min_pf
-            min_busy = -neg_min_busy
             if (
-                max_pf == 1
-                and min_pf == 0
+                self._dspark_active
+                and self.dp_size > 1
+                and max_pf == 1
+                and (-neg_min_pf) == 0
                 and max_lw == 1
-                and min_busy == 1
+                and (-neg_min_busy) == 1
                 and self._prefill_defer_steps < 14
             ):
                 admit_waiting = False
@@ -644,12 +641,13 @@ class EngineCore:
 
         decode_mode = not bool(any_mixed)
         tp_sz = max(1, get_tp_group().world_size)
-        # Below global_rows=768 (e.g. Asym 512/4 at c=1), AgRs (80ms) beats A2A (90ms);
-        # at >=768 (e.g. 969/64, 2048/64, 2048/2048), A2A + Prefill TBO wins decisively!
+        # At <=512 (e.g. Asym 512/0 at c=1), AgRs (80ms) beats A2A (90ms);
+        # above 512 (e.g. 540/32 at c=16 Wave 2/3, 969/64, 2048/64, 2048/2048), A2A avoids
+        # 16-24x padding on the peer DP and wins decisively!
         unequal_dp_eager = (
             self.dp_size > 1
             and not decode_mode
-            and global_rows >= 768
+            and global_rows > 512
             and self.runner.supports_unequal_dp_eager
         )
         if not decode_mode:
@@ -658,7 +656,7 @@ class EngineCore:
             # a 1.7s DeepGEMM runtime JIT stall!
             raw_rows = local_rows if unequal_dp_eager else global_rows
             max_tok = self.runner.max_tokens
-            _eager_buckets = (16, 32, 64, 128, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048)
+            _eager_buckets = (16, 32, 64, 128, 256, 384, 512, 640, 768, 1024, 1280, 1536, 1792, 2048)
             if raw_rows <= 16:
                 step_rows = 16 if (unequal_dp_eager or raw_rows > 8) else max(tp_sz, ((raw_rows + tp_sz - 1) // tp_sz) * tp_sz)
             else:
