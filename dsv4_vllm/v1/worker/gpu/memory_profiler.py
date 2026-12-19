@@ -143,13 +143,17 @@ def determine_available_kv_blocks(
     torch.cuda.empty_cache()
     cur = memory_snapshot(device)
     total = initial_snapshot["total"]
-    budget = int(total * utilization) if budget_gib is None else int(budget_gib * GIB)
+    requested_budget = int(total * utilization) if budget_gib is None else int(budget_gib * GIB)
     baseline_other = initial_snapshot["device_used"] - initial_snapshot["reserved"]
+    # Cap budget to physical VRAM actually available to this process (total - baseline_other)
+    # so co-located external GPU processes cannot cause KV over-allocation and OOM.
+    physical_avail = max(0, total - baseline_other)
+    budget = min(requested_budget, physical_avail)
     non_kv_used = cur["device_used"] - baseline_other
 
-    # Reserve measured peak activation + modest CUDA-Graph pool cushion (1.2 GiB total below
-    # physical VRAM; any unreserved VRAM outside `utilization` already counts toward graphs!).
-    unreserved_vram = max(0, total - budget)
+    # Reserve measured peak activation + CUDA-Graph pool cushion; only truly free physical
+    # VRAM outside `budget` (physical_avail - budget) counts toward the cushion.
+    unreserved_vram = max(0, physical_avail - budget)
     has_dspark = bool(
         getattr(getattr(model, "vllm_config", None), "speculative_config", None)
         and model.vllm_config.speculative_config.method == "dspark"
