@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from ...config.vllm import VllmConfig
 from ...distributed.parallel_state import get_tp_group, is_sequence_parallel
+from ...kernels.fp8 import unscaled_rope_cache
 from ...model_executor.layers.layernorm import RMSNorm
 from ...model_executor.layers.linear import FP8BlockLinear
 from ...model_executor.layers.mhc import HyperConnectionLayer, apply_hc_head
@@ -109,13 +110,8 @@ class DSparkDraftBlock(nn.Module):
         self.draft_wo: torch.Tensor | None = None
         self.mlp = DeepseekV4MoE(vllm_config, device)
 
-        # Uncompressed draft attention uses unscaled RoPE frequencies.
-        rope_theta = float(mc.hf_config["rope_theta"])
-        freq = 1.0 / (
-            rope_theta ** (torch.arange(0, 64, 2, device=device).float() / 64)
-        )
-        phase = torch.outer(torch.arange(max_pos, device=device).float(), freq)
-        self.trig = torch.cat((phase.cos(), phase.sin()), -1)
+        # Uncompressed draft attention uses shared unscaled RoPE frequencies across stages.
+        self.trig = unscaled_rope_cache(float(mc.hf_config["rope_theta"]), 64, max_pos, device)
 
         # Stage 0 projects concatenated target layer features into hidden_size.
         self.main_proj: FP8BlockLinear | None = None
