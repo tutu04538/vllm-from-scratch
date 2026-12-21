@@ -116,6 +116,7 @@ class GPUModelRunner:
         self.buffers = self.input_buffers  # alias for any helper/tests
         self.req_states = RequestState(
             self.max_requests,
+            max_model_len=model.max_len,
             max_spec_tokens=max(1, dspark_k),
             device=device,
             is_tp_leader=get_tp_group().is_first_rank,
@@ -310,7 +311,7 @@ class GPUModelRunner:
                 self.sampled[:n].copy_(self.model.lm_head.greedy_from_shard(local_l))
         elif sample_rows:
             self._last_local_logits = None
-            index = async_tensor_h2d(sample_rows, self.device, torch.long)
+            index = self.input_buffers.copy_row_indices_uva(sample_rows)
             self.sampled.index_copy_(
                 0, index, self.model.greedy(hidden.index_select(0, index))
             )
@@ -437,6 +438,37 @@ class GPUModelRunner:
     def capture_model(self, sizes: tuple[int, ...] | None = None) -> None:
         if not self.comp_cfg.use_cudagraph:
             return
+        # Pre-warm pure MRV2 Triton kernels (_apply_write_kernel + _prepare_inputs_kernel) at startup.
+        self.req_states.all_token_ids.stage_write(0, 0, [0, 0])
+        self.req_states.apply_staged_writes()
+        self.block_tables.stage_groups(0, tuple((0,) for _ in self.block_tables.tables), overwrite_all=True)
+        self.block_tables.apply_staged()
+        self.input_buffers.prepare_inputs_gpu(
+            slots=[0],
+            offsets=[0],
+            counts=[1],
+            k_specs=[0],
+            use_gpu_decode=[0],
+            active_tokens=1,
+            padded_tokens=1,
+            all_token_ids_uva=self.req_states.all_token_ids.gpu,
+            num_computed_gpu=self.req_states.num_computed_tokens_gpu,
+            last_sampled_gpu=self.req_states.last_sampled_tokens_gpu,
+            draft_tokens_gpu=self.req_states.draft_tokens_gpu,
+        )
+        self.input_buffers.prepare_inputs_gpu(
+            slots=[0],
+            offsets=[0],
+            counts=[1],
+            k_specs=[0],
+            use_gpu_decode=[1],
+            active_tokens=1,
+            padded_tokens=1,
+            all_token_ids_uva=self.req_states.all_token_ids.gpu,
+            num_computed_gpu=self.req_states.num_computed_tokens_gpu,
+            last_sampled_gpu=self.req_states.last_sampled_tokens_gpu,
+            draft_tokens_gpu=self.req_states.draft_tokens_gpu,
+        )
         self.input_buffers.prepare_dummy(self.max_tokens)
         self.cudagraph.capture_all(self._execute_graph_body, sizes=sizes)
         self.warmup_deepgemm_eager_buckets()
@@ -554,88 +586,50 @@ class GPUModelRunner:
                 spans=[],
                 active_tokens=0,
                 padded_tokens=padded,
-                pure_gpu_decode=True,
                 uniform_k_spec=0,
                 sample_rows=None,
+                has_prefill=False,
                 max_pos_hint=max_pos_hint,
             )
 
-        # Fast path: pure decode/DSpark where all reqs live in GPU RequestState and share K!
-        k_set = {sp.k_spec for sp in spans}
-        pure_gpu_decode = (
-            batch_desc.decode_mode
-            and len(k_set) == 1
-            and all(sp.is_decode and sp.has_gpu_state for sp in spans)
-        )
-        if pure_gpu_decode:
-            k_spec = next(iter(k_set))
-            slots_gpu = self.input_buffers.copy_slots_async([sp.slot for sp in spans])
-            active = self.input_buffers.prepare_gpu_decode_step(
-                slots_gpu,
-                self.req_states.num_computed_tokens_gpu,
-                self.req_states.last_sampled_tokens_gpu,
-                self.req_states.draft_tokens_gpu,
-                k_spec,
-                padded,
-            )
-            return InputBatch(
-                spans=spans,
-                active_tokens=active,
-                padded_tokens=padded,
-                pure_gpu_decode=True,
-                uniform_k_spec=k_spec,
-                sample_rows=None,
-                max_pos_hint=max(max_pos_hint, 2052),
-            )
-
-        # General path: prefill, mixed prefill+decode, or heterogeneous K.
-        ids: list[int] = []
-        positions: list[int] = []
-        owners: list[int] = []
-        gpu_decode_entries: list[tuple[int, int, int]] = []
+        slots: list[int] = []
+        offsets: list[int] = []
+        counts: list[int] = []
+        k_specs: list[int] = []
+        use_gpu_decode: list[int] = []
         sample_rows: list[int] = []
-        prefill_indices: list[int] = []
-        prefill_owners: list[int] = []
-        prefill_positions: list[int] = []
+        has_prefill = False
+        has_gpu_dec = False
+        k_set: set[int] = set()
 
-        spec_map = scheduler_output.scheduled_spec_decode_tokens
         for sp in spans:
-            if sp.is_decode and sp.has_gpu_state:
-                # Placeholders in CPU list; overwritten directly on GPU with zero CPU sync!
-                gpu_decode_entries.append((sp.offset, sp.slot, sp.k_spec))
-                ids.extend([0] * sp.count)
-                positions.extend(range(sp.start_pos, sp.start_pos + sp.count))
-                owners.extend([sp.slot] * sp.count)
-                sample_rows.extend(range(sp.offset, sp.offset + sp.count))
-            else:
-                # Prefill chunk (or sync-mode decode with concrete CPU tokens).
-                prompt = self.req_states.prompt_token_ids[sp.req_id]
-                base = sp.count - sp.k_spec
-                chunk_ids = prompt[sp.start_pos : sp.start_pos + base]
-                if len(chunk_ids) < base:
-                    chunk_ids = list(chunk_ids) + [0] * (base - len(chunk_ids))
-                if sp.k_spec > 0:
-                    chunk_ids = list(chunk_ids) + list(spec_map.get(sp.req_id, [0] * sp.k_spec))
-                chunk_pos = list(range(sp.start_pos, sp.start_pos + sp.count))
-                ids.extend(chunk_ids)
-                positions.extend(chunk_pos)
-                owners.extend([sp.slot] * sp.count)
-                if not sp.is_decode:
-                    prefill_indices.extend(range(sp.offset, sp.offset + sp.count))
-                    prefill_owners.extend([sp.slot] * sp.count)
-                    prefill_positions.extend(chunk_pos)
-                if sp.is_final_chunk:
-                    if sp.k_spec > 0:
-                        sample_rows.extend(range(sp.offset, sp.offset + sp.count))
-                    else:
-                        sample_rows.append(sp.offset + sp.count - 1)
+            slots.append(sp.slot)
+            offsets.append(sp.offset)
+            counts.append(sp.count)
+            k_specs.append(sp.k_spec)
+            k_set.add(sp.k_spec)
+            is_gpu_dec = sp.is_decode and sp.has_gpu_state
+            use_gpu_decode.append(1 if is_gpu_dec else 0)
+            if is_gpu_dec:
+                has_gpu_dec = True
+            if not sp.is_decode:
+                has_prefill = True
+            if sp.is_final_chunk:
+                if sp.is_decode or sp.k_spec > 0:
+                    sample_rows.extend(range(sp.offset, sp.offset + sp.count))
+                else:
+                    sample_rows.append(sp.offset + sp.count - 1)
 
-        active = self.input_buffers.prepare_mixed_step(
-            ids,
-            positions,
-            owners,
-            padded,
-            gpu_decode_entries=gpu_decode_entries,
+        active = spans[-1].offset + spans[-1].count
+        self.input_buffers.prepare_inputs_gpu(
+            slots=slots,
+            offsets=offsets,
+            counts=counts,
+            k_specs=k_specs,
+            use_gpu_decode=use_gpu_decode,
+            active_tokens=active,
+            padded_tokens=padded,
+            all_token_ids_uva=self.req_states.all_token_ids.gpu,
             num_computed_gpu=self.req_states.num_computed_tokens_gpu,
             last_sampled_gpu=self.req_states.last_sampled_tokens_gpu,
             draft_tokens_gpu=self.req_states.draft_tokens_gpu,
@@ -644,13 +638,10 @@ class GPUModelRunner:
             spans=spans,
             active_tokens=active,
             padded_tokens=padded,
-            pure_gpu_decode=False,
             uniform_k_spec=(next(iter(k_set)) if len(k_set) == 1 else None),
             sample_rows=(None if batch_desc.decode_mode else sample_rows),
-            prefill_indices=prefill_indices,
-            prefill_owners=prefill_owners,
-            prefill_positions=prefill_positions,
-            max_pos_hint=max(max_pos_hint, 2052 if gpu_decode_entries else 0),
+            has_prefill=has_prefill,
+            max_pos_hint=max(max_pos_hint, 2052 if has_gpu_dec else 0),
         )
 
     # ------------------------------------------------------------------
@@ -667,6 +658,7 @@ class GPUModelRunner:
         self.finish_requests(scheduler_output)
         self.add_requests(scheduler_output)
         self.update_requests(scheduler_output)
+        self.req_states.apply_staged_writes()
         self.block_tables.apply_staged()
 
         spans, is_decode, num_final_reqs, max_pos_hint = self._analyze_batch(
@@ -778,9 +770,9 @@ class GPUModelRunner:
             spans=[],
             active_tokens=0,
             padded_tokens=batch_desc.num_tokens,
-            pure_gpu_decode=True,
             uniform_k_spec=0,
             sample_rows=None,
+            has_prefill=False,
             max_pos_hint=0,
         )
         self._run_target_forward(dummy_batch, batch_desc)
@@ -843,7 +835,7 @@ class GPUModelRunner:
         if contiguous_decode:
             sampled_1d = self.sampled[:b].clone()
         else:
-            idx_gpu = async_tensor_h2d(sample_row_indices, self.device, torch.long)
+            idx_gpu = self.input_buffers.copy_row_indices_uva(sample_row_indices)
             sampled_1d = self.sampled.index_select(0, idx_gpu)
 
         # Apply stochastic sampling where temperature > 0.
@@ -918,7 +910,7 @@ class GPUModelRunner:
         )
 
         # Postprocess GPU RequestState for next async step (zero CPU sync).
-        slots_gpu = self.input_buffers.copy_slots_async([sp.slot for sp in final_spans])
+        slots_gpu = self.input_buffers.copy_slots_uva([sp.slot for sp in final_spans])
         self.req_states.last_sampled_tokens_gpu.index_copy_(
             0, slots_gpu, sampled_1d.to(torch.int32)
         )
@@ -949,13 +941,23 @@ class GPUModelRunner:
         k_next = batch_desc.draft_k_next
         width = batch_desc.draft_width
 
-        # Observe any prefill rows first (chunked prefill & final prefill).
-        if input_batch.prefill_indices:
-            draft.observe(
-                input_batch.prefill_indices,
-                input_batch.prefill_owners,
-                input_batch.prefill_positions,
-            )
+        # Observe any prefill rows directly on GPU (last `window` tokens per prefill span, ZERO CPU lists!).
+        if input_batch.has_prefill:
+            win = draft.window
+            pf_idx_parts: list[torch.Tensor] = []
+            for sp in input_batch.spans:
+                if not sp.is_decode and sp.count > 0:
+                    keep = min(sp.count, win)
+                    start_row = sp.offset + sp.count - keep
+                    pf_idx_parts.append(
+                        torch.arange(start_row, start_row + keep, dtype=torch.long, device=device)
+                    )
+            if pf_idx_parts:
+                pf_idx = torch.cat(pf_idx_parts) if len(pf_idx_parts) > 1 else pf_idx_parts[0]
+                pf_pos = self.input_buffers.positions.index_select(0, pf_idx)
+                pf_own = self.input_buffers.owners.index_select(0, pf_idx)
+                pf_slot = pf_own * win + (pf_pos % win)
+                draft.observe_gpu(pf_idx, pf_pos, pf_slot)
 
         if b == 0:
             if width > 0 and k_next > 0:
@@ -965,7 +967,7 @@ class GPUModelRunner:
 
         req_ids = [sp.req_id for sp in final_spans]
         slots_list = [sp.slot for sp in final_spans]
-        slots_gpu = self.input_buffers.copy_slots_async(slots_list)
+        slots_gpu = self.input_buffers.copy_slots_uva(slots_list)
 
         # ---- Fast Path: Pure-Decode Uniform-K GPU Verify + Observe + Propose (ZERO CPU sync!) ----
         k_set = {sp.k_spec for sp in final_spans}

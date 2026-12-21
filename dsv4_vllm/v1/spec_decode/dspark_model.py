@@ -415,23 +415,28 @@ class DSparkDraftModel:
         pos_gpu: torch.Tensor,
         slot_gpu: torch.Tensor,
     ) -> None:
-        """Zero-CPU-sync draft KV update directly from GPU tensors (replays observe_graphs)."""
+        """Zero-CPU-sync draft KV update directly from GPU tensors (chunks through observe_graphs)."""
         n = int(idx_gpu.numel())
         if n == 0:
             return
-        at = bisect_left(self.observe_sizes, n) if self.observe_sizes else -1
-        if 0 <= at < len(self.observe_sizes):
-            bucket = self.observe_sizes[at]
-            buf = self.observe_inputs_map[bucket]
-            buf[0, :n].copy_(idx_gpu)
-            buf[1, :n].copy_(pos_gpu)
-            buf[2, :n].copy_(slot_gpu)
-            if n < bucket:
-                assert self._observe_pad_slots_gpu is not None
-                buf[0, n:bucket].zero_()
-                buf[1, n:bucket].zero_()
-                buf[2, n:bucket].copy_(self._observe_pad_slots_gpu[n:bucket])
-            self.observe_graphs[bucket].replay()
+        if self.observe_sizes:
+            max_b = self.observe_sizes[-1]
+            off = 0
+            while off < n:
+                chunk = min(max_b, n - off)
+                at = bisect_left(self.observe_sizes, chunk)
+                bucket = self.observe_sizes[at]
+                buf = self.observe_inputs_map[bucket]
+                buf[0, :chunk].copy_(idx_gpu[off : off + chunk])
+                buf[1, :chunk].copy_(pos_gpu[off : off + chunk])
+                buf[2, :chunk].copy_(slot_gpu[off : off + chunk])
+                if chunk < bucket:
+                    assert self._observe_pad_slots_gpu is not None
+                    buf[0, chunk:bucket].zero_()
+                    buf[1, chunk:bucket].zero_()
+                    buf[2, chunk:bucket].copy_(self._observe_pad_slots_gpu[chunk:bucket])
+                self.observe_graphs[bucket].replay()
+                off += chunk
         else:
             self._store(idx_gpu, pos_gpu, slot_gpu)
 

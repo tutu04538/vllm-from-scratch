@@ -1,33 +1,118 @@
-"""MRV2 per-step InputBuffers, InputBatch & ExecuteModelState.
+"""Pure MRV2 InputBuffers, InputBatch & Triton GPU input preparation.
 
-Mirrors `vllm/v1/worker/gpu/input_batch.py` + `ExecuteModelState` from `model_runner.py`.
-Supports zero-CPU-sync GPU input construction for:
-1. Pure decode / pure DSpark batches (reading `num_computed_tokens_gpu`,
-   `last_sampled_tokens_gpu`, and `draft_tokens_gpu` directly on GPU).
-2. Mixed prefill + decode (+ DSpark) batches (pinned staging for prefill rows +
-   GPU-resident overwrite for in-flight decode/spec rows).
+Mirrors `vllm/v1/worker/gpu/input_batch.py` 1:1 (without unneeded `query_start_loc` bloat):
+- `InputBuffers` owns ONLY pure GPU step tensors + round-robin `UvaBufferPool`s for tiny
+  per-request descriptors (`B <= max_requests`). ZERO CPU token/position/owner list building!
+- `_prepare_inputs_kernel` (Triton): fills `input_ids`, `positions`, `owners`, and `is_padding`
+  (including trailing CUDA-Graph/Eager padding rows) in ONE GPU kernel launch for ALL batch types:
+  pure decode, pure DSpark, chunked prefill, and mixed prefill+decode+DSpark!
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import triton
+import triton.language as tl
 
-from .buffer_utils import async_tensor_h2d
+from .buffer_utils import UvaBufferPool
 
 if TYPE_CHECKING:
     from ...core.sched.output import SchedulerOutput
     from .dp_utils import BatchExecutionDescriptor
 
 
+@triton.jit
+def _prepare_inputs_kernel(
+    # Output GPU step buffers
+    input_ids_ptr,
+    positions_ptr,
+    owners_ptr,
+    is_padding_ptr,
+    # Per-request tiny UVA descriptors [num_reqs]
+    slots_ptr,
+    offsets_ptr,
+    counts_ptr,
+    k_specs_ptr,
+    use_gpu_decode_ptr,
+    # Persistent RequestState tables (UVA all_token_ids + GPU decode state)
+    all_token_ids_ptr,
+    all_token_ids_stride,
+    num_computed_ptr,
+    last_sampled_ptr,
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    # Batch bounds
+    num_reqs,
+    active_tokens,
+    padded_tokens,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+
+    # Last program block zeroes and marks trailing padding rows [active_tokens : padded_tokens].
+    if pid == num_reqs:
+        for i in range(active_tokens, padded_tokens, BLOCK_SIZE):
+            idx = i + tl.arange(0, BLOCK_SIZE)
+            mask = idx < padded_tokens
+            tl.store(input_ids_ptr + idx, 0, mask=mask)
+            tl.store(positions_ptr + idx, 0, mask=mask)
+            tl.store(owners_ptr + idx, 0, mask=mask)
+            tl.store(is_padding_ptr + idx, True, mask=mask)
+        return
+
+    slot = tl.load(slots_ptr + pid).to(tl.int64)
+    row_start = tl.load(offsets_ptr + pid).to(tl.int64)
+    count = tl.load(counts_ptr + pid).to(tl.int64)
+    k_spec = tl.load(k_specs_ptr + pid).to(tl.int64)
+    use_gpu_decode = tl.load(use_gpu_decode_ptr + pid)
+
+    base_pos = tl.load(num_computed_ptr + slot)
+
+    if use_gpu_decode != 0:
+        # Pure GPU decode / DSpark verify (count == 1 + k_spec <= 8):
+        # row 0 = bonus token from last_sampled_ptr[slot]; rows 1..k_spec = draft_tokens_ptr[slot, j-1]
+        bonus = tl.load(last_sampled_ptr + slot)
+        tl.store(input_ids_ptr + row_start, bonus)
+        tl.store(positions_ptr + row_start, base_pos)
+        tl.store(owners_ptr + row_start, slot)
+        tl.store(is_padding_ptr + row_start, False)
+
+        if k_spec > 0:
+            draft_row_ptr = draft_tokens_ptr + slot * draft_tokens_stride
+            j = tl.arange(0, 8)
+            dmask = j < k_spec
+            drafts = tl.load(draft_row_ptr + j, mask=dmask, other=0)
+            dst_idx = row_start + 1 + j
+            tl.store(input_ids_ptr + dst_idx, drafts, mask=dmask)
+            tl.store(positions_ptr + dst_idx, base_pos + 1 + j, mask=dmask)
+            tl.store(owners_ptr + dst_idx, slot, mask=dmask)
+            tl.store(is_padding_ptr + dst_idx, False, mask=dmask)
+    else:
+        # Prefill chunk: read prompt tokens directly from UVA all_token_ids[slot, base_pos + block]!
+        req_tok_ptr = all_token_ids_ptr + slot * all_token_ids_stride
+        for i in range(0, count, BLOCK_SIZE):
+            offs = i + tl.arange(0, BLOCK_SIZE)
+            mask = offs < count
+            toks = tl.load(req_tok_ptr + base_pos + offs, mask=mask, other=0)
+            dst_idx = row_start + offs
+            tl.store(input_ids_ptr + dst_idx, toks, mask=mask)
+            tl.store(positions_ptr + dst_idx, base_pos + offs, mask=mask)
+            tl.store(owners_ptr + dst_idx, slot, mask=mask)
+            tl.store(is_padding_ptr + dst_idx, False, mask=mask)
+
+
 class InputBuffers:
-    """Static pre-allocated GPU step buffers + pinned CPU staging (zero pageable H2D syncs)."""
+    """Pure GPU step buffers + round-robin UVA descriptor pools (zero CPU token staging!)."""
 
     def __init__(self, max_tokens: int, max_requests: int, device: torch.device) -> None:
         self.device = device
         self.max_tokens = max_tokens
+        self.max_requests = max_requests
+
+        # Pure GPU step buffers (exact vLLM MRV2 InputBuffers!).
         self.input_ids = torch.zeros(max_tokens, dtype=torch.int32, device=device)
         self.positions = torch.zeros(max_tokens, dtype=torch.int64, device=device)
         self.owners = torch.zeros(max_tokens, dtype=torch.long, device=device)
@@ -36,9 +121,26 @@ class InputBuffers:
             (max_tokens, 512), dtype=torch.float32, device=device
         )
 
-        # All H2D copies use PyTorch's CachingHostAllocator (`async_tensor_h2d`),
-        # which automatically tracks CUDA stream events so pipelined async steps
-        # never overwrite in-flight pinned DMA buffers (exact vLLM `async_copy_to_gpu`).
+        # Round-robin multi-buffered UVA pools (depth=4 >= batch_queue_size=2) for tiny per-req metadata.
+        cap = max(16, max_requests + 1)
+        self._slots_pool = UvaBufferPool(cap, torch.int32, device)
+        self._slots64_pool = UvaBufferPool(cap, torch.int64, device)
+        self._offsets_pool = UvaBufferPool(cap, torch.int32, device)
+        self._counts_pool = UvaBufferPool(cap, torch.int32, device)
+        self._kspecs_pool = UvaBufferPool(cap, torch.int32, device)
+        self._decode_flag_pool = UvaBufferPool(cap, torch.int32, device)
+        self._row_idx_pool = UvaBufferPool(max_tokens, torch.int64, device)
+
+    def copy_slots_uva(self, slots: list[int]) -> torch.Tensor:
+        """Return a race-free UVA int64 GPU view of per-req slot indices."""
+        if not slots:
+            return torch.empty(0, dtype=torch.int64, device=self.device)
+        return self._slots64_pool.copy_to_uva(slots)
+
+    def copy_row_indices_uva(self, indices: list[int]) -> torch.Tensor:
+        if not indices:
+            return torch.empty(0, dtype=torch.int64, device=self.device)
+        return self._row_idx_pool.copy_to_uva(indices)
 
     def prepare_dummy(self, padded_rows: int) -> None:
         if padded_rows > 0:
@@ -47,123 +149,53 @@ class InputBuffers:
             self.owners[:padded_rows].zero_()
             self.is_padding[:padded_rows].fill_(True)
 
-    def copy_slots_async(self, slots: list[int]) -> torch.Tensor:
-        if not slots:
-            return torch.empty(0, dtype=torch.long, device=self.device)
-        return async_tensor_h2d(slots, self.device, torch.long)
-
-    def prepare_gpu_decode_step(
+    def prepare_inputs_gpu(
         self,
-        slots_gpu: torch.Tensor,            # [B] int64
-        num_computed_gpu: torch.Tensor,     # [max_reqs+1] int64
-        last_sampled_gpu: torch.Tensor,     # [max_reqs+1] int32
-        draft_tokens_gpu: torch.Tensor,     # [max_reqs+1, max_spec] int32
-        k_spec: int,
-        padded_rows: int,
-    ) -> int:
-        """Populate GPU buffers for uniform-K pure decode/DSpark with ZERO CPU sync."""
-        b = int(slots_gpu.size(0))
-        stride = 1 + k_spec
-        active = b * stride
-        if active > 0:
-            ids_mat = self.input_ids[:active].view(b, stride)
-            ids_mat[:, 0].copy_(last_sampled_gpu.index_select(0, slots_gpu))
-            if k_spec > 0:
-                ids_mat[:, 1:].copy_(
-                    draft_tokens_gpu.index_select(0, slots_gpu)[:, :k_spec]
-                )
-            base_pos = num_computed_gpu.index_select(0, slots_gpu)
-            offs = torch.arange(stride, device=self.device, dtype=torch.int64)
-            self.positions[:active].view(b, stride).copy_(
-                base_pos.unsqueeze(1) + offs.unsqueeze(0)
-            )
-            self.owners[:active].view(b, stride).copy_(
-                slots_gpu.unsqueeze(1).expand(b, stride)
-            )
-            self.is_padding[:active].fill_(False)
-        if active < padded_rows:
-            self.input_ids[active:padded_rows].zero_()
-            self.positions[active:padded_rows].zero_()
-            self.owners[active:padded_rows].zero_()
-            self.is_padding[active:padded_rows].fill_(True)
-        return active
-
-    def prepare_mixed_step(
-        self,
-        ids: list[int],
-        positions: list[int],
-        owners: list[int],
-        padded_rows: int,
         *,
-        gpu_decode_entries: list[tuple[int, int, int]] | None = None,
-        num_computed_gpu: torch.Tensor | None = None,
-        last_sampled_gpu: torch.Tensor | None = None,
-        draft_tokens_gpu: torch.Tensor | None = None,
-    ) -> int:
-        """Populate GPU buffers for prefill/mixed batches, overlaying GPU async decode rows."""
-        active = len(ids)
-        if active > 0:
-            self.input_ids[:active].copy_(
-                async_tensor_h2d(ids, self.device, torch.int32), non_blocking=True
-            )
-            self.positions[:active].copy_(
-                async_tensor_h2d(positions, self.device, torch.int64), non_blocking=True
-            )
-            self.owners[:active].copy_(
-                async_tensor_h2d(owners, self.device, torch.long), non_blocking=True
-            )
+        slots: list[int],
+        offsets: list[int],
+        counts: list[int],
+        k_specs: list[int],
+        use_gpu_decode: list[int],
+        active_tokens: int,
+        padded_tokens: int,
+        all_token_ids_uva: torch.Tensor,
+        num_computed_gpu: torch.Tensor,
+        last_sampled_gpu: torch.Tensor,
+        draft_tokens_gpu: torch.Tensor,
+    ) -> None:
+        """Populate GPU step buffers in ONE Triton kernel launch (zero CPU token slicing!)."""
+        num_reqs = len(slots)
+        if num_reqs == 0:
+            self.prepare_dummy(padded_tokens)
+            return
+        slots_u = self._slots_pool.copy_to_uva(slots)
+        offsets_u = self._offsets_pool.copy_to_uva(offsets)
+        counts_u = self._counts_pool.copy_to_uva(counts)
+        kspecs_u = self._kspecs_pool.copy_to_uva(k_specs)
+        decode_u = self._decode_flag_pool.copy_to_uva(use_gpu_decode)
 
-            # Overlay any in-flight async decode/spec requests directly from GPU state
-            # (zero CPU sync even when prefill and async decode/DSpark are mixed!).
-            if gpu_decode_entries:
-                assert (
-                    num_computed_gpu is not None
-                    and last_sampled_gpu is not None
-                    and draft_tokens_gpu is not None
-                )
-                # Vectorized batched GPU overlay: 2 bulk index ops instead of O(B) tiny kernels!
-                b_rows: list[int] = []
-                b_slots: list[int] = []
-                d_rows: list[int] = []
-                d_slots: list[int] = []
-                d_kidx: list[int] = []
-                p_rows: list[int] = []
-                p_slots: list[int] = []
-                p_offs: list[int] = []
-                for row_off, slot, k_spec in gpu_decode_entries:
-                    b_rows.append(row_off)
-                    b_slots.append(slot)
-                    p_rows.append(row_off)
-                    p_slots.append(slot)
-                    p_offs.append(0)
-                    for j in range(1, 1 + k_spec):
-                        d_rows.append(row_off + j)
-                        d_slots.append(slot)
-                        d_kidx.append(j - 1)
-                        p_rows.append(row_off + j)
-                        p_slots.append(slot)
-                        p_offs.append(j)
-                br_t = torch.tensor(b_rows, dtype=torch.long, device=self.device)
-                bs_t = torch.tensor(b_slots, dtype=torch.long, device=self.device)
-                self.input_ids.index_copy_(0, br_t, last_sampled_gpu.index_select(0, bs_t))
-                if d_rows:
-                    dr_t = torch.tensor(d_rows, dtype=torch.long, device=self.device)
-                    ds_t = torch.tensor(d_slots, dtype=torch.long, device=self.device)
-                    dk_t = torch.tensor(d_kidx, dtype=torch.long, device=self.device)
-                    self.input_ids.index_copy_(0, dr_t, draft_tokens_gpu[ds_t, dk_t])
-                pr_t = torch.tensor(p_rows, dtype=torch.long, device=self.device)
-                ps_t = torch.tensor(p_slots, dtype=torch.long, device=self.device)
-                po_t = torch.tensor(p_offs, dtype=torch.int64, device=self.device)
-                self.positions.index_copy_(0, pr_t, num_computed_gpu.index_select(0, ps_t) + po_t)
-
-            self.is_padding[:active].fill_(False)
-
-        if active < padded_rows:
-            self.input_ids[active:padded_rows].zero_()
-            self.positions[active:padded_rows].zero_()
-            self.owners[active:padded_rows].zero_()
-            self.is_padding[active:padded_rows].fill_(True)
-        return active
+        _prepare_inputs_kernel[(num_reqs + 1,)](
+            self.input_ids,
+            self.positions,
+            self.owners,
+            self.is_padding,
+            slots_u,
+            offsets_u,
+            counts_u,
+            kspecs_u,
+            decode_u,
+            all_token_ids_uva,
+            all_token_ids_uva.stride(0),
+            num_computed_gpu,
+            last_sampled_gpu,
+            draft_tokens_gpu,
+            draft_tokens_gpu.stride(0),
+            num_reqs,
+            active_tokens,
+            padded_tokens,
+            BLOCK_SIZE=1024,
+        )
 
 
 @dataclass
@@ -172,13 +204,13 @@ class ReqSpan:
 
     req_id: str
     slot: int
-    offset: int          # Starting token row in `InputBuffers`
-    count: int           # Total scheduled tokens (base + k_spec)
-    start_pos: int       # Scheduler start pos (authoritative for prefill; GPU authoritative for async decode)
-    k_spec: int          # Number of spec draft tokens attached (0 for prefill / non-spec)
-    is_decode: bool      # True if decode/spec request (uses GPU state when available)
-    is_final_chunk: bool # True if this request produces output tokens on this step
-    has_gpu_state: bool  # True if true pos/bonus/draft live in GPU RequestState
+    offset: int
+    count: int
+    start_pos: int
+    k_spec: int
+    is_decode: bool
+    is_final_chunk: bool
+    has_gpu_state: bool
 
 
 @dataclass
@@ -188,12 +220,9 @@ class InputBatch:
     spans: list[ReqSpan]
     active_tokens: int
     padded_tokens: int
-    pure_gpu_decode: bool
     uniform_k_spec: int | None
     sample_rows: list[int] | None  # None when every active row needs logits (pure decode/DSpark)
-    prefill_indices: list[int] = field(default_factory=list)
-    prefill_owners: list[int] = field(default_factory=list)
-    prefill_positions: list[int] = field(default_factory=list)
+    has_prefill: bool
     max_pos_hint: int = 2052
 
 
