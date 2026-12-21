@@ -385,13 +385,13 @@ class DSparkDraftModel:
             # Always replay captured observe CUDA Graphs (chunking > max_bucket into <= max_bucket
             # slices) so mixed prefill+decode steps never trigger eager dynamic-M DeepGEMM JIT.
             max_b = self.observe_sizes[-1]
-            cpu = self._observe_cpu
-            assert cpu is not None and self._observe_pad_slots is not None
+            assert self._observe_pad_slots is not None
             off = 0
             while off < n:
                 chunk = min(max_b, n - off)
                 at = bisect_left(self.observe_sizes, chunk)
                 bucket = self.observe_sizes[at]
+                cpu = torch.empty((3, bucket), dtype=torch.long, pin_memory=True)
                 cpu[0, :chunk] = torch.tensor(idx_list[off : off + chunk], dtype=torch.long)
                 cpu[1, :chunk] = torch.tensor(pos_list[off : off + chunk], dtype=torch.long)
                 cpu[2, :chunk] = torch.tensor(slot_list[off : off + chunk], dtype=torch.long)
@@ -399,7 +399,7 @@ class DSparkDraftModel:
                     cpu[0, chunk:bucket].zero_()
                     cpu[1, chunk:bucket].zero_()
                     cpu[2, chunk:bucket].copy_(self._observe_pad_slots[chunk:bucket])
-                self.observe_inputs_map[bucket].copy_(cpu[:, :bucket], non_blocking=True)
+                self.observe_inputs_map[bucket].copy_(cpu, non_blocking=True)
                 self.observe_graphs[bucket].replay()
                 off += chunk
         else:

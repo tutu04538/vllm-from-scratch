@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .buffer_utils import async_tensor_h2d
+
 if TYPE_CHECKING:
     from ...core.sched.output import SchedulerOutput
     from .dp_utils import BatchExecutionDescriptor
@@ -34,12 +36,9 @@ class InputBuffers:
             (max_tokens, 512), dtype=torch.float32, device=device
         )
 
-        # Pinned CPU staging buffers eliminate pageable H2D sync stalls.
-        self._ids_pin = torch.empty(max_tokens, dtype=torch.int32, pin_memory=True)
-        self._pos_pin = torch.empty(max_tokens, dtype=torch.int64, pin_memory=True)
-        self._own_pin = torch.empty(max_tokens, dtype=torch.long, pin_memory=True)
-        self._slots_pin = torch.empty(max_requests + 1, dtype=torch.long, pin_memory=True)
-        self._row_idx_pin = torch.empty(max_tokens, dtype=torch.long, pin_memory=True)
+        # All H2D copies use PyTorch's CachingHostAllocator (`async_tensor_h2d`),
+        # which automatically tracks CUDA stream events so pipelined async steps
+        # never overwrite in-flight pinned DMA buffers (exact vLLM `async_copy_to_gpu`).
 
     def prepare_dummy(self, padded_rows: int) -> None:
         if padded_rows > 0:
@@ -49,11 +48,9 @@ class InputBuffers:
             self.is_padding[:padded_rows].fill_(True)
 
     def copy_slots_async(self, slots: list[int]) -> torch.Tensor:
-        k = len(slots)
-        if k == 0:
+        if not slots:
             return torch.empty(0, dtype=torch.long, device=self.device)
-        self._slots_pin[:k].copy_(torch.tensor(slots, dtype=torch.long))
-        return self._slots_pin[:k].to(self.device, non_blocking=True)
+        return async_tensor_h2d(slots, self.device, torch.long)
 
     def prepare_gpu_decode_step(
         self,
@@ -106,13 +103,15 @@ class InputBuffers:
         """Populate GPU buffers for prefill/mixed batches, overlaying GPU async decode rows."""
         active = len(ids)
         if active > 0:
-            for dst, pin, values in (
-                (self.input_ids, self._ids_pin, ids),
-                (self.positions, self._pos_pin, positions),
-                (self.owners, self._own_pin, owners),
-            ):
-                pin[:active].copy_(torch.tensor(values, dtype=pin.dtype))
-                dst[:active].copy_(pin[:active], non_blocking=True)
+            self.input_ids[:active].copy_(
+                async_tensor_h2d(ids, self.device, torch.int32), non_blocking=True
+            )
+            self.positions[:active].copy_(
+                async_tensor_h2d(positions, self.device, torch.int64), non_blocking=True
+            )
+            self.owners[:active].copy_(
+                async_tensor_h2d(owners, self.device, torch.long), non_blocking=True
+            )
 
             # Overlay any in-flight async decode/spec requests directly from GPU state
             # (zero CPU sync even when prefill and async decode/DSpark are mixed!).

@@ -42,6 +42,7 @@ from ...sample.sampler import prepare_probs
 from ...spec_decode.dspark_proposer import DSparkProposer, _onehot_rejection_gpu_uniform
 from .async_utils import AsyncOutput
 from .block_table import BlockTables
+from .buffer_utils import async_tensor_h2d
 from .cudagraph_utils import CUDAGraphManager
 from .dp_utils import BatchExecutionDescriptor, dispatch_cg_and_sync_dp
 from .input_batch import ExecuteModelState, InputBatch, InputBuffers, ReqSpan
@@ -145,19 +146,17 @@ class GPUModelRunner:
         self._last_local_logits: torch.Tensor | None = None
         self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
 
-        # Alternating pinned host staging slots for zero-malloc AsyncOutput D2H.
+        # 4-slot pinned host ring for zero-malloc AsyncOutput D2H (safe for batch_queue_size=2).
         max_emit = max(1, dspark_k + 1)
         self._out_slot = 0
         self._host_sampled = [
-            torch.empty((self.max_requests, max_emit), dtype=torch.long, pin_memory=True),
-            torch.empty((self.max_requests, max_emit), dtype=torch.long, pin_memory=True),
+            torch.empty((self.max_requests, max_emit), dtype=torch.long, pin_memory=True)
+            for _ in range(4)
         ]
         self._host_num_sampled = [
-            torch.empty(self.max_requests, dtype=torch.long, pin_memory=True),
-            torch.empty(self.max_requests, dtype=torch.long, pin_memory=True),
+            torch.empty(self.max_requests, dtype=torch.long, pin_memory=True)
+            for _ in range(4)
         ]
-        self._stoch_idx_pin = torch.empty(self.max_tokens, dtype=torch.long, pin_memory=True)
-        self._sample_rows_pin = torch.empty(self.max_tokens, dtype=torch.long, pin_memory=True)
         self._rng_step = 1
         self._execute_model_state: ExecuteModelState | None = None
 
@@ -311,9 +310,7 @@ class GPUModelRunner:
                 self.sampled[:n].copy_(self.model.lm_head.greedy_from_shard(local_l))
         elif sample_rows:
             self._last_local_logits = None
-            k_sr = len(sample_rows)
-            self._sample_rows_pin[:k_sr].copy_(torch.tensor(sample_rows, dtype=torch.long))
-            index = self._sample_rows_pin[:k_sr].to(self.device, non_blocking=True)
+            index = async_tensor_h2d(sample_rows, self.device, torch.long)
             self.sampled.index_copy_(
                 0, index, self.model.greedy(hidden.index_select(0, index))
             )
@@ -846,10 +843,7 @@ class GPUModelRunner:
         if contiguous_decode:
             sampled_1d = self.sampled[:b].clone()
         else:
-            self.input_buffers._row_idx_pin[:b].copy_(
-                torch.tensor(sample_row_indices, dtype=torch.long)
-            )
-            idx_gpu = self.input_buffers._row_idx_pin[:b].to(self.device, non_blocking=True)
+            idx_gpu = async_tensor_h2d(sample_row_indices, self.device, torch.long)
             sampled_1d = self.sampled.index_select(0, idx_gpu)
 
         # Apply stochastic sampling where temperature > 0.
@@ -898,9 +892,7 @@ class GPUModelRunner:
                     sampled_1d = self.sampler(logits, params_list, gens, tp_group=tp)
             else:
                 rows_for_stoch = [sample_row_indices[i] for i in stoch_positions]
-                k_st = len(rows_for_stoch)
-                self._stoch_idx_pin[:k_st].copy_(torch.tensor(rows_for_stoch, dtype=torch.long))
-                row_gpu = self._stoch_idx_pin[:k_st].to(self.device, non_blocking=True)
+                row_gpu = async_tensor_h2d(rows_for_stoch, self.device, torch.long)
                 logits = self.model.compute_logits(h_src.index_select(0, row_gpu))
                 tok_st = self.sampler(logits, params_list, gens, tp_group=tp)
                 pos_gpu = torch.tensor(stoch_positions, dtype=torch.long, device=self.device)
@@ -908,7 +900,7 @@ class GPUModelRunner:
 
         # Launch async D2H immediately on output_copy_stream (BEFORE GPU state updates!).
         out_slot = self._out_slot
-        self._out_slot = 1 - out_slot
+        self._out_slot = (out_slot + 1) & 3
         mro = ModelRunnerOutput(
             req_ids=req_ids,
             req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
@@ -1063,7 +1055,7 @@ class GPUModelRunner:
 
             # 1) Launch AsyncOutput D2H IMMEDIATELY so D2H overlaps with observe + propose!
             out_slot = self._out_slot
-            self._out_slot = 1 - out_slot
+            self._out_slot = (out_slot + 1) & 3
             mro = ModelRunnerOutput(
                 req_ids=req_ids,
                 req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
@@ -1147,9 +1139,7 @@ class GPUModelRunner:
                 stoch_row_indices.extend(range(r0, r0 + ln))
 
         if stoch_items:
-            n_sr = len(stoch_row_indices)
-            self._stoch_idx_pin[:n_sr].copy_(torch.tensor(stoch_row_indices, dtype=torch.long))
-            sr_gpu = self._stoch_idx_pin[:n_sr].to(device, non_blocking=True)
+            sr_gpu = async_tensor_h2d(stoch_row_indices, device, torch.long)
             all_logits = self.model.compute_logits(h_src.index_select(0, sr_gpu))
             buf = torch.zeros((len(stoch_items), max_stride + 1), dtype=torch.long, device=device)
             if tp.is_first_rank:
@@ -1254,7 +1244,7 @@ class GPUModelRunner:
 
         # Launch AsyncOutput D2H immediately.
         out_slot = self._out_slot
-        self._out_slot = 1 - out_slot
+        self._out_slot = (out_slot + 1) & 3
         mro = ModelRunnerOutput(
             req_ids=req_ids,
             req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
