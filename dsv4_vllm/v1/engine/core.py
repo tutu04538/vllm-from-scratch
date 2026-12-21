@@ -59,17 +59,14 @@ def _maybe_install_isolation_hook() -> None:
 
 
 def _select_dspark_k(active_reqs: int, max_candidates: int, adaptive_k: bool) -> int:
+    """Exact adaptive-K policy matching `DSparkProposer.select_num_candidates` (<=2 -> K=4, else K=3)."""
     if max_candidates <= 0:
         return 0
     if not adaptive_k:
         return max_candidates
-    if active_reqs <= 4:
-        return max_candidates
-    if active_reqs <= 12:
-        return min(max_candidates, 3)
-    if active_reqs <= 24:
-        return min(max_candidates, 2)
-    return 1
+    if active_reqs <= 2:
+        return min(max_candidates, 4)
+    return min(max_candidates, 3)
 
 
 class _WorkerGC:
@@ -148,7 +145,9 @@ class EngineCore:
 
         self.dspark_configured = spec_cfg.method == "dspark"
         self.dspark_max_candidates = (
-            spec_cfg.num_speculative_tokens if self.dspark_configured else 0
+            max(4, spec_cfg.num_speculative_tokens)
+            if (self.dspark_configured and spec_cfg.adaptive_k)
+            else (spec_cfg.num_speculative_tokens if self.dspark_configured else 0)
         )
         self.dspark_max_batch = (
             spec_cfg.max_batch_per_replica if self.dspark_configured else 0

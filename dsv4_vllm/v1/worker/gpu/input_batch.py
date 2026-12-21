@@ -122,19 +122,40 @@ class InputBuffers:
                     and last_sampled_gpu is not None
                     and draft_tokens_gpu is not None
                 )
+                # Vectorized batched GPU overlay: 2 bulk index ops instead of O(B) tiny kernels!
+                b_rows: list[int] = []
+                b_slots: list[int] = []
+                d_rows: list[int] = []
+                d_slots: list[int] = []
+                d_kidx: list[int] = []
+                p_rows: list[int] = []
+                p_slots: list[int] = []
+                p_offs: list[int] = []
                 for row_off, slot, k_spec in gpu_decode_entries:
-                    stride = 1 + k_spec
-                    self.input_ids[row_off] = last_sampled_gpu[slot]
-                    if k_spec > 0:
-                        self.input_ids[row_off + 1 : row_off + stride].copy_(
-                            draft_tokens_gpu[slot, :k_spec]
-                        )
-                    base_p = num_computed_gpu[slot]
-                    if stride == 1:
-                        self.positions[row_off] = base_p
-                    else:
-                        offs = torch.arange(stride, device=self.device, dtype=torch.int64)
-                        self.positions[row_off : row_off + stride].copy_(base_p + offs)
+                    b_rows.append(row_off)
+                    b_slots.append(slot)
+                    p_rows.append(row_off)
+                    p_slots.append(slot)
+                    p_offs.append(0)
+                    for j in range(1, 1 + k_spec):
+                        d_rows.append(row_off + j)
+                        d_slots.append(slot)
+                        d_kidx.append(j - 1)
+                        p_rows.append(row_off + j)
+                        p_slots.append(slot)
+                        p_offs.append(j)
+                br_t = torch.tensor(b_rows, dtype=torch.long, device=self.device)
+                bs_t = torch.tensor(b_slots, dtype=torch.long, device=self.device)
+                self.input_ids.index_copy_(0, br_t, last_sampled_gpu.index_select(0, bs_t))
+                if d_rows:
+                    dr_t = torch.tensor(d_rows, dtype=torch.long, device=self.device)
+                    ds_t = torch.tensor(d_slots, dtype=torch.long, device=self.device)
+                    dk_t = torch.tensor(d_kidx, dtype=torch.long, device=self.device)
+                    self.input_ids.index_copy_(0, dr_t, draft_tokens_gpu[ds_t, dk_t])
+                pr_t = torch.tensor(p_rows, dtype=torch.long, device=self.device)
+                ps_t = torch.tensor(p_slots, dtype=torch.long, device=self.device)
+                po_t = torch.tensor(p_offs, dtype=torch.int64, device=self.device)
+                self.positions.index_copy_(0, pr_t, num_computed_gpu.index_select(0, ps_t) + po_t)
 
             self.is_padding[:active].fill_(False)
 

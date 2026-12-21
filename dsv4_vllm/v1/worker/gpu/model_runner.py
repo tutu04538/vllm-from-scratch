@@ -91,7 +91,13 @@ class GPUModelRunner:
         self.c4_streams = C4AuxStreams(device) if self.comp_cfg.c4_aux_streams else None
 
         dspark_k = (
-            self.spec_cfg.num_speculative_tokens if self.spec_cfg.method == "dspark" else 0
+            (
+                max(4, self.spec_cfg.num_speculative_tokens)
+                if self.spec_cfg.adaptive_k
+                else self.spec_cfg.num_speculative_tokens
+            )
+            if self.spec_cfg.method == "dspark"
+            else 0
         )
         dspark_mb = (
             self.spec_cfg.max_batch_per_replica if self.spec_cfg.method == "dspark" else 0
@@ -411,22 +417,23 @@ class GPUModelRunner:
                         top_p=top_p_w,
                     )
         if self.proposer is not None and self.max_spec_tokens > 0:
-            k = self.max_spec_tokens
-            for b in (1, 16):
-                rows = b * (k + 1)
-                if rows <= self.local_logits.size(0):
-                    draft_w = torch.zeros((b, k), dtype=torch.long, device=self.device)
-                    for top_p_w in (1.0, 0.95):
-                        _ = tp_gumbel_onehot_rejection_from_local_logits(
-                            self.local_logits[:rows],
-                            draft_w,
-                            temperature=0.6,
-                            shard_start=shard_start,
-                            vocab_size=vocab_size,
-                            seed=5,
-                            tp_group=tp,
-                            top_p=top_p_w,
-                        )
+            k_list = sorted({3, self.max_spec_tokens})
+            for k in k_list:
+                for b in (1, 2, 16):
+                    rows = b * (k + 1)
+                    if rows <= self.local_logits.size(0):
+                        draft_w = torch.zeros((b, k), dtype=torch.long, device=self.device)
+                        for top_p_w in (1.0, 0.95):
+                            _ = tp_gumbel_onehot_rejection_from_local_logits(
+                                self.local_logits[:rows],
+                                draft_w,
+                                temperature=0.6,
+                                shard_start=shard_start,
+                                vocab_size=vocab_size,
+                                seed=5,
+                                tp_group=tp,
+                                top_p=top_p_w,
+                            )
         torch.cuda.synchronize(self.device)
 
     @torch.inference_mode()
@@ -970,8 +977,9 @@ class GPUModelRunner:
 
         # ---- Fast Path: Pure-Decode Uniform-K GPU Verify + Observe + Propose (ZERO CPU sync!) ----
         k_set = {sp.k_spec for sp in final_spans}
+        local_all_decode = all(sp.is_decode for sp in input_batch.spans)
         fast_uniform = (
-            batch_desc.decode_mode
+            local_all_decode
             and len(k_set) == 1
             and b == len(input_batch.spans)
             and input_batch.active_tokens <= draft.window
@@ -1114,6 +1122,7 @@ class GPUModelRunner:
             return out
 
         # ---- General Path: Final Prefill, Mixed Prefill+Decode, Heterogeneous K, or Seeded ----
+        # Batched: computes ALL stochastic logits in ONE lm_head GEMM + ONE tp.broadcast!
         max_stride = max((sp.k_spec + 1 for sp in final_spans), default=1)
         emitted_gpu = torch.zeros((b, max_stride), dtype=torch.long, device=device)
         n_emit_gpu = torch.ones(b, dtype=torch.long, device=device)
@@ -1121,63 +1130,62 @@ class GPUModelRunner:
         tp = get_tp_group()
         h_src = self.last_hidden(input_batch.active_tokens)
 
-        dec_obs_indices: list[torch.Tensor] = []
-        dec_obs_positions: list[torch.Tensor] = []
-        dec_obs_slots: list[torch.Tensor] = []
-        win = draft.window
-
+        # 1) Batched stochastic logits & rejection across ALL stochastic requests in one shot.
+        stoch_items: list[tuple[int, ReqSpan, SamplingParams, torch.Generator | None, int, int]] = []
+        stoch_row_indices: list[int] = []
         for i, sp in enumerate(final_spans):
             params = self.req_states.sampling_params[sp.req_id]
-            gen = self.req_states.generators[sp.req_id]
-            k_c = sp.k_spec
-            stride_i = k_c + 1
+            if not params.is_greedy:
+                gen = self.req_states.generators[sp.req_id]
+                if not sp.is_decode:
+                    r0 = sp.offset + sp.count - 1
+                    ln = 1
+                else:
+                    r0 = sp.offset
+                    ln = sp.k_spec + 1
+                stoch_items.append((i, sp, params, gen, len(stoch_row_indices), ln))
+                stoch_row_indices.extend(range(r0, r0 + ln))
 
-            if not sp.is_decode:
-                # Final prefill chunk: sample last row of chunk.
-                last_row = sp.offset + sp.count - 1
-                if params.is_greedy:
-                    tok = self.sampled[last_row]
-                else:
-                    logits_1 = self.model.compute_logits(h_src[last_row : last_row + 1])
-                    tok = self.sampler(logits_1, [params], [gen], tp_group=tp)[0]
-                emitted_gpu[i, 0] = tok
-                n_emit_gpu[i] = 1
-                new_pos_gpu[i] = sp.start_pos + sp.count
-            else:
-                # Decode / Spec request inside a mixed or heterogeneous batch.
-                row_slice = slice(sp.offset, sp.offset + stride_i)
-                draft_i = self.input_buffers.input_ids[sp.offset + 1 : sp.offset + stride_i].to(
-                    torch.long
+        if stoch_items:
+            n_sr = len(stoch_row_indices)
+            self._stoch_idx_pin[:n_sr].copy_(torch.tensor(stoch_row_indices, dtype=torch.long))
+            sr_gpu = self._stoch_idx_pin[:n_sr].to(device, non_blocking=True)
+            all_logits = self.model.compute_logits(h_src.index_select(0, sr_gpu))
+            buf = torch.zeros((len(stoch_items), max_stride + 1), dtype=torch.long, device=device)
+            if tp.is_first_rank:
+                p0 = stoch_items[0][2]
+                same_p = all(
+                    (it[2].temperature, it[2].top_k, it[2].top_p, it[2].min_p)
+                    == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
+                    for it in stoch_items
                 )
-                if params.is_greedy:
-                    t_vec = self.sampled[row_slice]
-                    if k_c > 0:
-                        m = (t_vec[:k_c] == draft_i).to(torch.long).cumprod(dim=0).sum()
+                all_probs = prepare_probs(all_logits, p0) if same_p else None
+                for idx_s, (_i, sp, params, gen, off_s, ln_s) in enumerate(stoch_items):
+                    p_slice = (
+                        all_probs[off_s : off_s + ln_s]
+                        if all_probs is not None
+                        else prepare_probs(all_logits[off_s : off_s + ln_s], params)
+                    )
+                    if not sp.is_decode or sp.k_spec == 0:
+                        tok = torch.multinomial(p_slice[-1:], 1, generator=gen).squeeze()
+                        buf[idx_s, 0] = 1
+                        buf[idx_s, 1] = tok
                     else:
-                        m = torch.zeros((), dtype=torch.long, device=device)
-                    n_e = m + 1
-                    emitted_gpu[i, :stride_i] = t_vec
-                    n_emit_gpu[i] = n_e
-                else:
-                    logits_i = self.model.compute_logits(h_src[row_slice])
-                    buf = torch.empty((1, stride_i + 1), dtype=torch.long, device=device)
-                    if tp.is_first_rank:
-                        probs_i = prepare_probs(logits_i, params)
-                        if k_c == 0:
-                            tok = torch.multinomial(probs_i[0:1], 1, generator=gen).squeeze()
-                            buf[0, 0] = 1
-                            buf[0, 1] = tok
-                        elif gen is None:
+                        k_c = sp.k_spec
+                        draft_i = self.input_buffers.input_ids[
+                            sp.offset + 1 : sp.offset + 1 + k_c
+                        ].to(torch.long)
+                        if gen is None:
                             n_e_1, em_1 = _onehot_rejection_gpu_uniform(
-                                probs_i.unsqueeze(0),
+                                p_slice.unsqueeze(0),
                                 draft_i.unsqueeze(0),
                                 torch.tensor([k_c], dtype=torch.long, device=device),
                             )
-                            buf[0, 0] = n_e_1[0]
-                            buf[0, 1:] = em_1[0]
+                            buf[idx_s, 0] = n_e_1[0]
+                            buf[idx_s, 1 : 1 + ln_s] = em_1[0]
                         else:
                             u = torch.rand(k_c, device=device, dtype=torch.float32, generator=gen)
-                            p_tok = probs_i[:k_c].gather(1, draft_i.unsqueeze(1)).squeeze(1)
+                            p_tok = p_slice[:k_c].gather(1, draft_i.unsqueeze(1)).squeeze(1)
                             acc_mask = (u < p_tok).tolist()
                             res: list[int] = []
                             rej = -1
@@ -1188,19 +1196,49 @@ class GPUModelRunner:
                                     rej = ci
                                     break
                             if rej >= 0:
-                                residual = probs_i[rej].clone()
+                                residual = p_slice[rej].clone()
                                 residual[draft_i[rej]] = 0.0
                                 r_sum = residual.sum()
-                                dist_v = residual / r_sum if float(r_sum.item()) > 1e-12 else probs_i[rej]
+                                dist_v = residual / r_sum if float(r_sum.item()) > 1e-12 else p_slice[rej]
                                 res.append(int(torch.multinomial(dist_v.unsqueeze(0), 1, generator=gen).item()))
                             else:
-                                res.append(int(torch.multinomial(probs_i[k_c : k_c + 1], 1, generator=gen).item()))
-                            buf[0, 0] = len(res)
-                            buf[0, 1 : 1 + len(res)] = torch.tensor(res, dtype=torch.long, device=device)
-                    if tp.world_size > 1:
-                        tp.broadcast(buf, src=0)
-                    n_emit_gpu[i] = buf[0, 0]
-                    emitted_gpu[i, :stride_i] = buf[0, 1:]
+                                res.append(int(torch.multinomial(p_slice[k_c : k_c + 1], 1, generator=gen).item()))
+                            buf[idx_s, 0] = len(res)
+                            buf[idx_s, 1 : 1 + len(res)] = torch.tensor(res, dtype=torch.long, device=device)
+            if tp.world_size > 1:
+                tp.broadcast(buf, src=0)
+            for idx_s, (i, _sp, _p, _g, _o, _l) in enumerate(stoch_items):
+                n_emit_gpu[i] = buf[idx_s, 0]
+                emitted_gpu[i] = buf[idx_s, 1:]
+
+        # 2) Fill greedy results + collect decode observe indices.
+        dec_obs_indices: list[torch.Tensor] = []
+        dec_obs_positions: list[torch.Tensor] = []
+        dec_obs_slots: list[torch.Tensor] = []
+        win = draft.window
+
+        for i, sp in enumerate(final_spans):
+            params = self.req_states.sampling_params[sp.req_id]
+            k_c = sp.k_spec
+            stride_i = k_c + 1
+
+            if not sp.is_decode:
+                if params.is_greedy:
+                    emitted_gpu[i, 0] = self.sampled[sp.offset + sp.count - 1]
+                    n_emit_gpu[i] = 1
+                new_pos_gpu[i] = sp.start_pos + sp.count
+            else:
+                if params.is_greedy:
+                    t_vec = self.sampled[sp.offset : sp.offset + stride_i]
+                    if k_c > 0:
+                        draft_i = self.input_buffers.input_ids[
+                            sp.offset + 1 : sp.offset + stride_i
+                        ].to(torch.long)
+                        m = (t_vec[:k_c] == draft_i).to(torch.long).cumprod(dim=0).sum()
+                    else:
+                        m = torch.zeros((), dtype=torch.long, device=device)
+                    emitted_gpu[i, :stride_i] = t_vec
+                    n_emit_gpu[i] = m + 1
 
                 base_p = self.input_buffers.positions[sp.offset]
                 new_pos_gpu[i] = base_p + n_emit_gpu[i]
