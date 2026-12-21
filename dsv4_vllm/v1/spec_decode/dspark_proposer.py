@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -31,7 +31,8 @@ from ..core.sched.output import SchedulerOutput
 from ..sample.rejection_sampler import RejectionSampler, greedy_prefix
 from ..sample.sampler import _fi_sampling, prepare_probs
 from ..worker.gpu.input_batch import InputBatch
-from ..worker.gpu.model_runner import GPUModelRunner
+if TYPE_CHECKING:
+    from ..worker.gpu.model_runner import GPUModelRunner
 from .dspark_model import DSparkDraftModel
 
 _GREEDY_PARAMS = SamplingParams()

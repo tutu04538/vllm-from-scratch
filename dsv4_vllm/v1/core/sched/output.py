@@ -39,6 +39,8 @@ class SchedulerOutput:
     scheduled_spec_decode_tokens: dict[str, list[int]] = field(default_factory=dict)
     finished_req_ids: set[str] = field(default_factory=set)
     preempted_req_ids: list[str] = field(default_factory=list)
+    num_spec_tokens_to_schedule: int = 0
+    dspark_active: bool = False
 
 
 @dataclass
@@ -48,3 +50,4 @@ class ModelRunnerOutput:
     req_ids: list[str]
     req_id_to_index: dict[str, int]
     sampled_token_ids: list[list[int]]
+    draft_token_ids: dict[str, list[int]] | None = None

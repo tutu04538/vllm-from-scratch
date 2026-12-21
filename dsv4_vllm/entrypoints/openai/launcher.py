@@ -113,27 +113,17 @@ def main(args: argparse.Namespace) -> None:
     coord_args.append("--async-scheduling" if args.async_scheduling else "--no-async-scheduling")
     coord_args.append("--numa-affinity" if args.numa_affinity else "--no-numa-affinity")
 
+    coord_args += ["--master-port", str(args.master_port)]
+    if args.isolated:
+        env["DSV4_ISOLATED"] = "1"
     coord_file = root / "dsv4_vllm" / "v1" / "engine" / "coordinator.py"
-    if args.single_gpu:
-        backend_cmd = (
-            [sys.executable, str(isolated_script), str(coord_file), *coord_args]
-            if args.isolated
-            else [sys.executable, "-m", "dsv4_vllm.v1.engine.coordinator", *coord_args]
-        )
-    else:
-        entry = (
-            [str(isolated_script), str(coord_file)]
-            if args.isolated
-            else ["-m", "dsv4_vllm.v1.engine.coordinator"]
-        )
-        backend_cmd = [
-            sys.executable, "-m", "torch.distributed.run",
-            "--standalone",
-            "--nproc_per_node=8",
-            f"--master_port={args.master_port}",
-            *entry,
-            *coord_args,
-        ]
+    # Master-Worker topology: DPCoordinator spawns DP=2 DPEngineCoreProcs,
+    # each owning a MultiprocExecutor over TP=4 GPU WorkerProcs (no torchrun!).
+    backend_cmd = (
+        [sys.executable, str(isolated_script), str(coord_file), *coord_args]
+        if args.isolated
+        else [sys.executable, "-m", "dsv4_vllm.v1.engine.coordinator", *coord_args]
+    )
 
     api_file = root / "dsv4_vllm" / "entrypoints" / "openai" / "api_server.py"
     api_args = [
@@ -151,7 +141,7 @@ def main(args: argparse.Namespace) -> None:
         else [sys.executable, "-m", "dsv4_vllm.entrypoints.openai.api_server", *api_args]
     )
 
-    backend_proc = subprocess.Popen(backend_cmd, env=env)
+    backend_proc = subprocess.Popen(backend_cmd, env=env, start_new_session=True)
     frontend_env = env.copy()
     frontend_env["CUDA_VISIBLE_DEVICES"] = ""
     frontend_preexec = None
@@ -174,9 +164,13 @@ def main(args: argparse.Namespace) -> None:
         if stopping:
             return
         stopping = True
-        for proc in (frontend_proc, backend_proc):
-            if proc.poll() is None:
-                proc.terminate()
+        if frontend_proc.poll() is None:
+            frontend_proc.terminate()
+        if backend_proc.poll() is None:
+            try:
+                os.killpg(backend_proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
     signal.signal(signal.SIGTERM, _terminate)
     signal.signal(signal.SIGINT, _terminate)
@@ -195,7 +189,13 @@ def main(args: argparse.Namespace) -> None:
                 try:
                     proc.wait(timeout=15)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    if proc is backend_proc:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        proc.kill()
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 

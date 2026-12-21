@@ -1,13 +1,15 @@
-"""V1 unified token-budget Scheduler and AsyncScheduler mirroring `vllm/v1/core/sched/`."""
+"""vLLM V1 Scheduler & AsyncScheduler."""
 
+from .async_scheduler import AsyncScheduler
 from .output import CachedRequestData, ModelRunnerOutput, NewRequestData, SchedulerOutput
-from .scheduler import AsyncScheduler, Scheduler
+from .scheduler import RequestOutputDelta, Scheduler
 
 __all__ = [
     "AsyncScheduler",
     "CachedRequestData",
     "ModelRunnerOutput",
     "NewRequestData",
+    "RequestOutputDelta",
     "Scheduler",
     "SchedulerOutput",
 ]

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import os
+
 import torch
 
 from ....config.vllm import VllmConfig
@@ -11,30 +15,42 @@ from ....distributed.parallel_state import (
     initialize_model_parallel,
 )
 from ....model_executor.models.deepseek_v4 import DeepseekV4ForCausalLM
+from ...core.sched.output import ModelRunnerOutput, SchedulerOutput
+from ...spec_decode import DSparkDraftModel, DSparkProposer
+from .async_utils import AsyncOutput
 from .memory_profiler import determine_available_kv_blocks, memory_snapshot
 from .model_runner import GPUModelRunner
 
 
 class GPUWorker:
-    """Owns device init, model loading, KV cache sizing, and MRV2 `GPUModelRunner`."""
+    """Owns device init, model & DSpark draft loading, KV sizing, and MRV2 `GPUModelRunner`."""
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         local_rank: int = 0,
         *,
+        global_rank: int = -1,
+        world_size: int = -1,
+        distributed_init_method: str | None = None,
         distributed: bool = True,
         layer_indices: list[int] | None = None,
     ) -> None:
         self.vllm_config = vllm_config
         self.local_rank = local_rank
+        self.global_rank = global_rank
+        self.world_size = world_size
+        self.distributed_init_method = distributed_init_method
         self.distributed = distributed
+        if layer_indices is None and os.environ.get("DSV4_TEST_LAYER_INDICES"):
+            layer_indices = [int(x) for x in os.environ["DSV4_TEST_LAYER_INDICES"].split(",") if x.strip()]
         self.layer_indices = layer_indices
         self.device = torch.device("cuda", local_rank)
         self.initial_memory: dict[str, int] = {}
         self.model: DeepseekV4ForCausalLM | None = None
+        self.proposer: DSparkProposer | None = None
         self.model_runner: GPUModelRunner | None = None
-        self.memory_ledger: dict = {}
+        self.memory_ledger: dict[str, Any] = {}
         self.num_blocks: int = 0
 
     def init_device(self) -> None:
@@ -42,7 +58,12 @@ class GPUWorker:
         self.initial_memory = memory_snapshot(self.device)
         pc = self.vllm_config.parallel_config
         if self.distributed and pc.world_size > 1:
-            init_distributed_environment(local_rank=self.local_rank)
+            init_distributed_environment(
+                world_size=self.world_size,
+                rank=self.global_rank,
+                local_rank=self.local_rank,
+                init_method=self.distributed_init_method,
+            )
             initialize_model_parallel(
                 tensor_model_parallel_size=pc.tensor_parallel_size,
                 data_parallel_size=pc.data_parallel_size,
@@ -63,6 +84,18 @@ class GPUWorker:
             self.vllm_config, self.device, layer_indices=self.layer_indices
         )
         self.model.load_weights()
+        if self.vllm_config.speculative_config.method == "dspark":
+            spec = self.vllm_config.speculative_config
+            draft = DSparkDraftModel(
+                self.model,
+                self.vllm_config,
+                candidates=spec.num_speculative_tokens,
+                max_batch=spec.max_batch_per_replica,
+                verifier=spec.verifier,
+            )
+            sc = self.vllm_config.scheduler_config
+            draft.bind(max(sc.max_num_batched_tokens, sc.max_num_seqs))
+            self.proposer = DSparkProposer(draft, spec)
         return self.model
 
     def determine_num_available_blocks(self) -> int:
@@ -80,6 +113,9 @@ class GPUWorker:
         self.memory_ledger = ledger
         return num_blocks
 
+    def get_memory_ledger(self) -> dict[str, Any]:
+        return dict(self.memory_ledger)
+
     def initialize_cache(self, num_blocks: int | None = None) -> int:
         assert self.model is not None
         sc = self.vllm_config.scheduler_config
@@ -88,12 +124,36 @@ class GPUWorker:
         self.num_blocks = num_blocks
         width = max(sc.max_num_batched_tokens, sc.max_num_seqs)
         self.model.allocate_kv_caches(num_blocks, max_batch_tokens=width)
-        self.model_runner = GPUModelRunner(self.vllm_config, self.model, self.device)
+        self.model_runner = GPUModelRunner(
+            self.vllm_config,
+            self.model,
+            self.device,
+            proposer=self.proposer,
+        )
         return num_blocks
 
     def capture_model(self, sizes: tuple[int, ...] | None = None) -> None:
         assert self.model_runner is not None
         self.model_runner.capture_model(sizes=sizes)
+
+    def execute_model(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput | None:
+        assert self.model_runner is not None
+        return self.model_runner.execute_model(
+            scheduler_output,
+            allow_graph=self.vllm_config.compilation_config.use_cudagraph,
+        )
+
+    def sample_tokens(
+        self, grammar_output: Any = None
+    ) -> AsyncOutput | ModelRunnerOutput:
+        assert self.model_runner is not None
+        return self.model_runner.sample_tokens(grammar_output)
+
+    def execute_dummy_batch(self) -> None:
+        assert self.model_runner is not None
+        self.model_runner.execute_dummy_batch()
 
     def close(self) -> None:
         if self.model_runner is not None:

@@ -170,19 +170,23 @@ def init_distributed_environment(
     rank: int = -1,
     local_rank: int = 0,
     backend: str = "nccl",
+    init_method: str | None = None,
     timeout_minutes: int = 10,
 ) -> GroupCoordinator:
     global _WORLD
     device = torch.device("cuda", local_rank)
     torch.cuda.set_device(device)
     if not dist.is_initialized():
-        dist.init_process_group(
+        kwargs: dict = dict(
             backend=backend,
             world_size=world_size,
             rank=rank,
             device_id=device,
             timeout=timedelta(minutes=timeout_minutes),
         )
+        if init_method is not None:
+            kwargs["init_method"] = init_method
+        dist.init_process_group(**kwargs)
     ws = dist.get_world_size()
     r = dist.get_rank()
     _WORLD = GroupCoordinator(
@@ -239,19 +243,29 @@ def initialize_model_parallel(
     )
 
     # Create DP groups (matching TP shard index across replicas): [0, 4], [1, 5], ...
+    # Mirror vLLM: create both device_group (NCCL) and cpu_group (Gloo) for fast
+    # 2-rank DP padding/CG synchronization in `v1/worker/gpu/dp_utils.py`.
     my_dp_group = None
+    my_dp_cpu_group = None
     my_dp_ranks: list[int] = []
     for tp_idx in range(tensor_model_parallel_size):
         ranks = [tp_idx + dp_idx * tensor_model_parallel_size for dp_idx in range(data_parallel_size)]
         pg = dist.new_group(ranks=ranks) if data_parallel_size > 1 else None
+        cpu_pg = (
+            dist.new_group(ranks=ranks, backend="gloo")
+            if data_parallel_size > 1
+            else None
+        )
         if rank in ranks:
             my_dp_group = pg
+            my_dp_cpu_group = cpu_pg
             my_dp_ranks = ranks
     _DP = GroupCoordinator(
         ranks=my_dp_ranks,
         local_rank=local_rank,
         global_rank=rank,
         device_group=my_dp_group,
+        cpu_group=my_dp_cpu_group,
         group_name="dp",
     )
 

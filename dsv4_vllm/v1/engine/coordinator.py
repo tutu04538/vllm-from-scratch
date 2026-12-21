@@ -1,66 +1,56 @@
-"""DPCoordinator & ZMQ IPC 8-GPU EngineCore backend server.
+"""DPCoordinator & ZMQ IPC Master-Worker backend mirroring `vllm/v1/engine/coordinator.py`.
 
-Mirrors vLLM V1's `DPCoordinator` + ZMQ `EngineCoreProc`:
-- Runs under `torchrun --nproc_per_node=8` (TP4 x DP2, EP8) or `--single-gpu`
-  for single-GPU debugging, completely isolated from upstream `vllm`.
-- Rank 0 binds `ipc://<ipc_dir>/req.ipc` (PULL) and `ipc://<ipc_dir>/res.ipc` (PUSH).
-- Least-loaded DP2 routing assigns incoming requests to replica 0 (ranks 0..3)
-  or replica 1 (ranks 4..7); rank 4 forwards token events to rank 0 via P2P
-  `send_object_list`/`recv_object_list`.
-- Once weights load and CUDA graphs finish capturing, rank 0 atomically writes
-  `<ipc_dir>/ready.json` and emits `("ready", metadata)` on `res.ipc`.
+Process Topology (8x5090 TP4 x DP2 + EP8 — 1:1 with real vLLM 0.28.0):
+  AsyncLLM (FastAPI) <--ZMQ req.ipc/res.ipc--> DPCoordinator (this process)
+      |-- ZMQ dp_in_0 / dp_out --> DPEngineCoreProc(DP0) --SHM MessageQueue--> WorkerProc(GPU 0..3)
+      `-- ZMQ dp_in_1 / dp_out --> DPEngineCoreProc(DP1) --SHM MessageQueue--> WorkerProc(GPU 4..7)
+
+Key features:
+- Zero per-step 8-rank Gloo TCP `broadcast_object_list` / `gather_object`!
+- Dedicated CPU `DPEngineCoreProc` processes overlap `AsyncScheduler` with GPU `WorkerProc`s.
+- Load-balanced routing (`_pick_replica` using `active` + `prefill_rem`) + DP2 long-prompt
+  idle-start coalescing (`<=15ms`) + race-free wave wakeup (`start_wave` / `wave_complete`).
+- Single-GPU (`--single-gpu`) mode runs `EngineCore` + `UniProcExecutor` in-process.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import pickle
 import signal
+import sys
 import time
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-import torch
-import torch.distributed as dist
 import zmq
 
-from dsv4_vllm.config.cache import CacheConfig
-from dsv4_vllm.config.compilation import CompilationConfig
-from dsv4_vllm.config.kernel import KernelConfig
-from dsv4_vllm.config.model import ModelConfig
-from dsv4_vllm.config.parallel import ParallelConfig
-from dsv4_vllm.config.scheduler import SchedulerConfig
-from dsv4_vllm.config.speculative import SpeculativeConfig
-from dsv4_vllm.config.vllm import VllmConfig
-from dsv4_vllm.distributed.numa import bind_rank_to_gpu_numa
-from dsv4_vllm.distributed.parallel_state import (
-    destroy_model_parallel,
-    get_dp_group,
-    get_tp_group,
-    init_distributed_environment,
-    init_single_gpu_parallel,
-    initialize_model_parallel,
+from dsv4_vllm.config import (
+    CacheConfig,
+    CompilationConfig,
+    KernelConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+    VllmConfig,
 )
 from dsv4_vllm.sampling_params import SamplingParams
-from dsv4_vllm.v1.spec_decode.dspark_model import DSparkDraftModel
-from dsv4_vllm.v1.spec_decode.dspark_proposer import DSparkProposer
-from dsv4_vllm.v1.worker.gpu.memory_profiler import memory_snapshot
-from dsv4_vllm.v1.worker.gpu.worker import GPUWorker
-from dsv4_vllm.v1.engine.core import EngineCore
+from dsv4_vllm.v1.engine.core import EngineCore, EngineCoreProc
 
 
 class ZmqEndpoint:
-    """Rank-0 IPC bridge using ZMQ PULL (requests) and PUSH (responses)."""
+    """ZMQ PULL/PUSH IPC bridge to `AsyncLLM` / `MPClient`."""
 
     def __init__(self, ipc_dir: Path) -> None:
         self.ipc_dir = ipc_dir
         self.ipc_dir.mkdir(parents=True, exist_ok=True)
-        self.req_path = self.ipc_dir / "req.ipc"
-        self.res_path = self.ipc_dir / "res.ipc"
-        self.ready_path = self.ipc_dir / "ready.json"
+        self.req_path = ipc_dir / "req.ipc"
+        self.res_path = ipc_dir / "res.ipc"
+        self.ready_path = ipc_dir / "ready.json"
         for p in (self.req_path, self.res_path, self.ready_path):
             if p.exists():
                 p.unlink()
@@ -75,7 +65,6 @@ class ZmqEndpoint:
         self.res_sock.setsockopt(zmq.SNDHWM, 0)
         self.res_sock.setsockopt(zmq.LINGER, 0)
         self.res_sock.bind(f"ipc://{self.res_path}")
-
         self.poller = zmq.Poller()
         self.poller.register(self.req_sock, zmq.POLLIN)
         self.stop_requested = False
@@ -93,21 +82,20 @@ class ZmqEndpoint:
             pass
 
     def poll(self, block: bool) -> list[tuple]:
-        out: list[tuple] = []
+        cmds: list[tuple] = []
         if block:
             while not self.stop_requested:
-                ready = dict(self.poller.poll(timeout=100))
-                if self.req_sock in ready:
+                if self.poller.poll(timeout=50):
                     break
             if self.stop_requested:
-                out.append(("stop",))
+                return [("stop",)]
         while True:
             try:
                 raw = self.req_sock.recv(flags=zmq.NOBLOCK)
             except zmq.Again:
                 break
-            out.append(pickle.loads(raw))
-        return out
+            cmds.append(pickle.loads(raw))
+        return cmds
 
     def publish_events(self, events: list[tuple]) -> None:
         if events:
@@ -117,79 +105,70 @@ class ZmqEndpoint:
         self.res_sock.send(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
 
     def close(self) -> None:
-        try:
-            self.req_sock.close(linger=0)
-            self.res_sock.close(linger=0)
-            self.ctx.term()
-        finally:
-            for p in (self.req_path, self.res_path, self.ready_path):
-                try:
-                    if p.exists():
-                        p.unlink()
-                except OSError:
-                    pass
+        self.req_sock.close(linger=0)
+        self.res_sock.close(linger=0)
+        self.ctx.term()
+        for p in (self.req_path, self.res_path, self.ready_path):
+            try:
+                p.unlink()
+            except OSError:
+                pass
 
 
 def _pick_replica(
-    active_counts: list[int],
-    serial: int,
-    prefill_rem: list[int] | None = None,
+    counts: list[int], serial: int, prefill_rem: list[int] | None = None
 ) -> int:
-    if len(active_counts) == 1:
+    if len(counts) == 1:
         return 0
-    if active_counts[0] < active_counts[1]:
-        return 0
-    if active_counts[1] < active_counts[0]:
-        return 1
     if prefill_rem is not None:
-        if prefill_rem[0] < prefill_rem[1]:
-            return 0
-        if prefill_rem[1] < prefill_rem[0]:
-            return 1
-    return serial % len(active_counts)
+        best_score = min((counts[i], prefill_rem[i]) for i in range(len(counts)))
+        cands = [
+            i for i in range(len(counts)) if (counts[i], prefill_rem[i]) == best_score
+        ]
+        if len(cands) == 1:
+            return cands[0]
+        return cands[serial % len(cands)]
+    lo = min(counts)
+    cands = [i for i, c in enumerate(counts) if c == lo]
+    return cands[serial % len(cands)]
 
 
 def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
-    model_cfg = ModelConfig(
-        model=str(args.model),
-        max_model_len=args.max_model_len,
-        served_model_name=args.served_model_name,
-    )
-    parallel_cfg = ParallelConfig(
-        tensor_parallel_size=1 if args.single_gpu else 4,
-        data_parallel_size=1 if args.single_gpu else 2,
-        enable_expert_parallel=not args.single_gpu,
-        sequence_parallel=False if args.single_gpu else args.sequence_parallel,
-        ep_reduce_dtype=args.ep_reduce_dtype,
-        tp_reduce_dtype=args.tp_reduce_dtype,
+    single = args.single_gpu
+    tp = 1 if single else 4
+    dp = 1 if single else 2
+    ep = not single
+    mc = ModelConfig(args.model, max_model_len=args.max_model_len)
+    pc = ParallelConfig(
+        tensor_parallel_size=tp,
+        data_parallel_size=dp,
+        enable_expert_parallel=ep,
+        sequence_parallel=(not single and args.sequence_parallel),
         enable_tbo=args.enable_tbo,
         tbo_decode_token_threshold=args.tbo_threshold,
         enable_fp8_comm=args.enable_fp8_comm,
         enable_prefill_a2a=args.enable_prefill_a2a,
+        ep_reduce_dtype=args.ep_reduce_dtype,
+        tp_reduce_dtype=args.tp_reduce_dtype,
     )
-    cache_cfg = CacheConfig(
+    cc = CacheConfig(
         gpu_memory_utilization=args.gpu_memory_utilization,
         num_gpu_blocks=args.blocks,
-        memory_budget_gib=args.memory_budget_gib,
     )
-    sched_cfg = SchedulerConfig(
+    sc = SchedulerConfig(
         max_num_seqs=args.max_requests,
         max_num_batched_tokens=args.prefill_token_budget,
         async_scheduling=args.async_scheduling,
-        reserve_full_isl=args.reserve_full_isl,
     )
-    comp_cfg = CompilationConfig(
-        use_cudagraph=not args.enforce_eager,
-        c4_aux_streams=args.c4_aux_streams,
-    )
-    spec_cfg = SpeculativeConfig(
+    spec = SpeculativeConfig(
         method="dspark" if args.dspark else None,
         num_speculative_tokens=args.dspark_tokens,
-        max_batch_per_replica=args.dspark_max_batch,
         verifier=args.dspark_verifier,
+        max_batch_per_replica=args.dspark_max_batch,
         adaptive_k=args.adaptive_k,
     )
-    kernel_cfg = KernelConfig(
+    comp = CompilationConfig(use_cudagraph=not args.enforce_eager)
+    kc = KernelConfig(
         moe_backend=args.moe_backend,
         mhc_backend=args.mhc_backend,
         compress_backend=args.compress_backend,
@@ -197,188 +176,213 @@ def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
         fuse_mhc_fp8=args.fuse_mhc_fp8,
     )
     return VllmConfig(
-        model_config=model_cfg,
-        parallel_config=parallel_cfg,
-        cache_config=cache_cfg,
-        scheduler_config=sched_cfg,
-        compilation_config=comp_cfg,
-        speculative_config=spec_cfg,
-        kernel_config=kernel_cfg,
+        model_config=mc,
+        parallel_config=pc,
+        cache_config=cc,
+        scheduler_config=sc,
+        speculative_config=spec,
+        compilation_config=comp,
+        kernel_config=kc,
     )
 
 
-@torch.inference_mode()
-def main(args: argparse.Namespace) -> None:
-    single = args.single_gpu
-    local = 0 if single else int(os.environ.get("LOCAL_RANK", "0"))
-    device = torch.device("cuda", local)
-    torch.cuda.set_device(device)
-    numa_info = bind_rank_to_gpu_numa(local) if args.numa_affinity else {"bound": False, "numa_node": -1}
-    initial_mem = memory_snapshot(device)
+def _ready_metadata(args: argparse.Namespace, vllm_cfg: VllmConfig, num_blocks: int) -> dict[str, Any]:
+    return {
+        "status": "ready",
+        "max_model_len": vllm_cfg.model_config.max_model_len,
+        "vocab_size": vllm_cfg.model_config.vocab_size,
+        "blocks": num_blocks,
+        "dspark": args.dspark,
+        "adaptive_k": args.adaptive_k,
+        "moe_backend": args.moe_backend,
+        "mhc_backend": args.mhc_backend,
+        "compress_backend": args.compress_backend,
+        "enable_tbo": args.enable_tbo,
+        "enable_fp8_comm": args.enable_fp8_comm,
+        "enable_prefill_a2a": args.enable_prefill_a2a,
+        "marlin_5090_tuned": args.marlin_5090_tuned,
+        "fuse_mhc_fp8": args.fuse_mhc_fp8,
+    }
 
-    if not single:
-        init_distributed_environment(
-            world_size=int(os.environ.get("WORLD_SIZE", "8")),
-            rank=int(os.environ.get("RANK", str(local))),
-            local_rank=local,
-            backend="nccl",
-            timeout_minutes=10,
-        )
 
-    bridge: ZmqEndpoint | None = None
-    engine: EngineCore | None = None
-    control_group = None
-    coord_gloo = None
+def _run_single_gpu(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
+    from dsv4_vllm.v1.executor import UniProcExecutor
+
+    executor = UniProcExecutor(vllm_cfg, local_rank=0, distributed=False)
+    engine = EngineCore(vllm_cfg, executor, freeze_gc=args.freeze_gc)
+    bridge = ZmqEndpoint(args.ipc_dir)
+
+    def _handle_sig(_signum, _frame):
+        bridge.stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+    bridge.mark_ready(_ready_metadata(args, vllm_cfg, engine.num_gpu_blocks))
+
+    stop = False
     try:
-        vllm_cfg = build_vllm_config(args)
-        if single:
-            init_single_gpu_parallel(
-                ep_reduce_dtype=args.ep_reduce_dtype,
-                tp_reduce_dtype=args.tp_reduce_dtype,
-            )
-            world_rank = 0
-            dp_size = 1
-            replica = 0
-            tp_shard = 0
-        else:
-            initialize_model_parallel(
-                tensor_model_parallel_size=4,
-                data_parallel_size=2,
-                enable_expert_parallel=True,
-                sequence_parallel=args.sequence_parallel,
-                ep_reduce_dtype=args.ep_reduce_dtype,
-                tp_reduce_dtype=args.tp_reduce_dtype,
-            )
-            world_rank = dist.get_rank()
-            dp_size = get_dp_group().world_size
-            replica = get_dp_group().rank_in_group
-            tp_shard = get_tp_group().rank_in_group
-            # Dedicated Gloo groups for coordinator control-plane & rank 0<->4 P2P events
-            # (strictly isolated from NCCL WORLD data-plane so P2P never collides with all_reduce!).
-            coord_gloo = dist.new_group(backend="gloo")
-            # Always use CPU Gloo for scalar control-plane sync (zero GPU NCCL stalls for both decode & DSpark!).
-            control_group = coord_gloo
+        while True:
+            cmds = bridge.poll(block=(not engine.has_work() and not stop))
+            for cmd in cmds:
+                kind = cmd[0]
+                if kind == "add":
+                    _, req_id, token_ids, max_tokens, skw = cmd
+                    engine.add_request(req_id, token_ids, SamplingParams(max_tokens=max_tokens, **skw))
+                elif kind == "cancel":
+                    _, req_id = cmd
+                    engine.abort_request(req_id)
+                elif kind == "stop":
+                    stop = True
+            if not engine.has_work():
+                if stop:
+                    break
+                continue
+            events, _stats = engine.step()
+            bridge.publish_events(events)
+    finally:
+        bridge.close()
+        engine.close()
 
-        worker = GPUWorker(vllm_cfg, local, distributed=not single)
-        worker.initial_memory = initial_mem
-        if world_rank == 0:
-            print(f"[dsv4_vllm] loading weights (moe={args.moe_backend}, tbo={args.enable_tbo}, fp8_comm={args.enable_fp8_comm}, dspark={args.dspark}, numa={numa_info.get('numa_node')})...", flush=True)
-        worker.load_model()
-        if world_rank == 0:
-            print("[dsv4_vllm] weights loaded", flush=True)
 
-        proposer: DSparkProposer | None = None
-        if args.dspark:
-            draft = DSparkDraftModel(
-                worker.model,
-                vllm_cfg,
-                candidates=args.dspark_tokens,
-                max_batch=args.dspark_max_batch,
-                verifier=args.dspark_verifier,
+def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
+    """Spawn DP=2 `DPEngineCoreProc`s (each managing TP=4 `WorkerProc`s via SHM) and route ZMQ."""
+    # Propagate isolated mode into spawned DPEngineCoreProc and WorkerProc children.
+    for finder in sys.meta_path:
+        if type(finder).__name__ == "NoUpstream":
+            os.environ["DSV4_ISOLATED"] = "1"
+            break
+
+    dp_size = vllm_cfg.parallel_config.data_parallel_size
+    ipc_dir = args.ipc_dir
+    ipc_dir.mkdir(parents=True, exist_ok=True)
+
+    ctx = zmq.Context()
+    dp_in_addrs = [f"ipc://{ipc_dir / f'dp_in_{r}.ipc'}" for r in range(dp_size)]
+    dp_out_addr = f"ipc://{ipc_dir / 'dp_out.ipc'}"
+
+    for p in [ipc_dir / f"dp_in_{r}.ipc" for r in range(dp_size)] + [ipc_dir / "dp_out.ipc"]:
+        if p.exists():
+            p.unlink()
+
+    dp_in_socks = []
+    for addr in dp_in_addrs:
+        s = ctx.socket(zmq.PUSH)
+        s.setsockopt(zmq.SNDHWM, 0)
+        s.setsockopt(zmq.LINGER, 0)
+        s.bind(addr)
+        dp_in_socks.append(s)
+
+    dp_out_sock = ctx.socket(zmq.PULL)
+    dp_out_sock.setsockopt(zmq.RCVHWM, 0)
+    dp_out_sock.setsockopt(zmq.LINGER, 0)
+    dp_out_sock.bind(dp_out_addr)
+
+    bridge = ZmqEndpoint(ipc_dir)
+    stop = False
+
+    def _handle_sig(_signum, _frame):
+        nonlocal stop
+        stop = True
+        bridge.stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    master_port = int(args.master_port)
+    dist_init = f"tcp://127.0.0.1:{master_port}"
+    dp_coord_init = f"tcp://127.0.0.1:{master_port + 1}"
+
+    mp_ctx = multiprocessing.get_context("spawn")
+    procs: list[multiprocessing.Process] = []
+    try:
+        for dp_rank in range(dp_size):
+            p = mp_ctx.Process(
+                target=EngineCoreProc.run_engine_core,
+                kwargs=dict(
+                    cls_name="DPEngineCoreProc",
+                    vllm_config=vllm_cfg,
+                    dp_rank=dp_rank,
+                    input_addr=dp_in_addrs[dp_rank],
+                    output_addr=dp_out_addr,
+                    distributed_init_method=dist_init,
+                    dp_coord_init_method=dp_coord_init,
+                    numa_affinity=args.numa_affinity,
+                    freeze_gc=args.freeze_gc,
+                ),
+                name=f"EngineCore_DP{dp_rank}",
             )
-            draft.bind(vllm_cfg.scheduler_config.max_num_batched_tokens)
-            proposer = DSparkProposer(draft, vllm_cfg.speculative_config)
+            p.start()
+            procs.append(p)
 
-        num_blocks = worker.determine_num_available_blocks()
-        if dp_size > 1:
-            blk_t = torch.tensor([num_blocks], dtype=torch.int64, device=device)
-            dist.all_reduce(blk_t, op=dist.ReduceOp.MIN)
-            num_blocks = int(blk_t.item())
-        if world_rank == 0:
-            l = worker.memory_ledger; print(f"[dsv4_vllm] Unified KV blocks={num_blocks} (mode={l.get('mode')}, peak_act={l.get('peak_activation_gib', 0):.2f}GiB, kv={l.get('available_kv_gib', 0):.2f}GiB)", flush=True)
-        worker.initialize_cache(num_blocks)
-        if proposer is not None:
-            worker.model_runner.defer_retirement = True
-            worker.model_runner.draft_hook = proposer.draft.make_target_hook()
-        if world_rank == 0:
-            print("[dsv4_vllm] capturing CUDA graphs...", flush=True)
-        worker.capture_model()
-        if world_rank == 0:
-            print("[dsv4_vllm] CUDA graphs ready!", flush=True)
-        if proposer is not None and vllm_cfg.compilation_config.use_cudagraph:
-            proposer.draft.capture_graphs(
-                pool=worker.model_runner.cudagraph.pool,
-                shared_expert_stream=worker.model_runner.shared_expert_stream,
-            )
+        # Wait until all DPEngineCoreProcs report READY.
+        ready_ranks: dict[int, tuple[int, dict[str, Any]]] = {}
+        ready_poller = zmq.Poller()
+        ready_poller.register(dp_out_sock, zmq.POLLIN)
+        while len(ready_ranks) < dp_size and not stop:
+            if not all(p.is_alive() for p in procs):
+                raise RuntimeError("A DPEngineCoreProc exited prematurely during startup!")
+            if ready_poller.poll(timeout=200):
+                msg = pickle.loads(dp_out_sock.recv())
+                if msg[0] == "ready":
+                    _, r_idx, n_blks, ledger = msg
+                    ready_ranks[r_idx] = (n_blks, ledger)
 
-        engine = EngineCore(
-            vllm_cfg,
-            worker,
-            proposer=proposer,
-            control_group=control_group,
-            freeze_gc=args.freeze_gc,
+        if stop:
+            return
+
+        num_blocks, ledger0 = ready_ranks[0]
+        print(
+            f"[dsv4_vllm] Master-Worker ready (DP={dp_size}xTP={vllm_cfg.parallel_config.tensor_parallel_size}, "
+            f"blocks={num_blocks}, peak_act={ledger0.get('peak_activation_gib', 0):.2f}GiB, "
+            f"kv={ledger0.get('available_kv_gib', 0):.2f}GiB)",
+            flush=True,
         )
+        bridge.mark_ready(_ready_metadata(args, vllm_cfg, num_blocks))
 
-        if world_rank == 0:
-            bridge = ZmqEndpoint(args.ipc_dir)
-
-            def _handle_sig(_signum, _frame):
-                assert bridge is not None
-                bridge.stop_requested = True
-
-            signal.signal(signal.SIGTERM, _handle_sig)
-            signal.signal(signal.SIGINT, _handle_sig)
-            bridge.mark_ready(
-                {
-                    "status": "ready",
-                    "max_model_len": vllm_cfg.model_config.max_model_len,
-                    "vocab_size": vllm_cfg.model_config.vocab_size,
-                    "blocks": num_blocks,
-                    "dspark": args.dspark,
-                    "adaptive_k": args.adaptive_k,
-                    "moe_backend": args.moe_backend,
-                    "mhc_backend": args.mhc_backend,
-                    "compress_backend": args.compress_backend,
-                    "enable_tbo": args.enable_tbo,
-                    "enable_fp8_comm": args.enable_fp8_comm,
-                    "enable_prefill_a2a": args.enable_prefill_a2a,
-                    "marlin_5090_tuned": args.marlin_5090_tuned,
-                    "fuse_mhc_fp8": args.fuse_mhc_fp8,
-                }
-            )
+        # Main ZMQ event loop (0% CPU when idle, <10 us wakeup!).
+        poller = zmq.Poller()
+        poller.register(bridge.req_sock, zmq.POLLIN)
+        poller.register(dp_out_sock, zmq.POLLIN)
 
         r0_active = [0] * dp_size
         r0_prefill_rem = [0] * dp_size
         r0_req_prefill: dict[str, int] = {}
         r0_owners: dict[str, int] = {}
         serial = 0
-        stop = False
-        peer_rank = 4  # rank 0 of replica 1 in TP4xDP2
+        wave_active = False
+        current_wave = 0
 
-        while True:
-            local_has_work = engine.has_work()
-            if dp_size > 1:
-                work_t = torch.tensor([int(local_has_work)], dtype=torch.int64)
-                dist.all_reduce(work_t, op=dist.ReduceOp.MAX, group=coord_gloo)
-                any_work = bool(work_t.item())
-            else:
-                any_work = local_has_work
+        def _send_dp(rank: int, payload: tuple) -> None:
+            dp_in_socks[rank].send(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
 
-            cmds: list[tuple] = []
-            if world_rank == 0:
-                assert bridge is not None
-                raw_cmds = bridge.poll(block=(not any_work and not stop))
+        while not stop:
+            if not all(p.is_alive() for p in procs):
+                raise RuntimeError("A DPEngineCoreProc exited unexpectedly!")
+            polled = dict(poller.poll(timeout=50))
+
+            # 1) Drain incoming client commands from AsyncLLM.
+            if bridge.req_sock in polled:
+                raw_cmds = bridge.poll(block=False)
+                # Preserve DP2 long-prompt idle-start coalescing (<=15ms) so Wave 1
+                # starts in symmetric lockstep (2048, 2048) instead of step-0 solo.
                 if (
                     dp_size > 1
-                    and not any_work
-                    and not stop
+                    and not wave_active
                     and len(raw_cmds) == 1
                     and raw_cmds[0][0] == "add"
                     and len(raw_cmds[0][2]) >= 1024
                 ):
-                    # Briefly coalesce concurrent long-prompt idle-start bursts (<=15ms) so
-                    # DP2 starts Wave 1 in lockstep (2048, 2048) instead of running step 0 solo.
-                    # Short prompts (<1024, e.g. c=1 latency tests) bypass with zero delay.
                     deadline = time.perf_counter() + 0.015
                     while len(raw_cmds) < dp_size and time.perf_counter() < deadline:
                         time.sleep(0.0005)
                         more = bridge.poll(block=False)
                         if more:
                             raw_cmds.extend(more)
+
                 for cmd in raw_cmds:
                     kind = cmd[0]
                     if kind == "add":
-                        _, req_id, token_ids, max_tokens, sampling_kwargs = cmd
+                        _, req_id, token_ids, max_tokens, skw = cmd
                         target_rep = _pick_replica(r0_active, serial, r0_prefill_rem)
                         serial += 1
                         r0_active[target_rep] += 1
@@ -386,9 +390,13 @@ def main(args: argparse.Namespace) -> None:
                         r0_prefill_rem[target_rep] += plen
                         r0_req_prefill[req_id] = plen
                         r0_owners[req_id] = target_rep
-                        cmds.append(
-                            ("add", target_rep, req_id, token_ids, max_tokens, sampling_kwargs)
-                        )
+                        _send_dp(target_rep, ("add", req_id, token_ids, max_tokens, skw))
+                        # Wake peer DP replica if idle (race-free via wave ID).
+                        if not wave_active or any(c == 0 for c in r0_active):
+                            wave_active = True
+                            for other in range(dp_size):
+                                if other != target_rep:
+                                    _send_dp(other, ("start_wave", current_wave))
                     elif kind == "cancel":
                         _, req_id = cmd
                         target_rep = r0_owners.pop(req_id, None)
@@ -397,117 +405,102 @@ def main(args: argparse.Namespace) -> None:
                             rem_p = r0_req_prefill.pop(req_id, 0)
                             if rem_p:
                                 r0_prefill_rem[target_rep] = max(0, r0_prefill_rem[target_rep] - rem_p)
-                            cmds.append(("cancel", target_rep, req_id))
+                            _send_dp(target_rep, ("cancel", req_id))
                     elif kind == "stop":
                         stop = True
-                        cmds.append(("stop",))
 
-            if dp_size > 1 or (not single):
-                box = [cmds]
-                dist.broadcast_object_list(box, src=0, group=coord_gloo)
-                cmds = box[0]
-
-            for cmd in cmds:
-                kind = cmd[0]
-                if kind == "add":
-                    _, target_rep, req_id, token_ids, max_tokens, skw = cmd
-                    if target_rep == replica:
-                        sp = SamplingParams(max_tokens=max_tokens, **skw)
-                        engine.add_request(req_id, token_ids, sp)
-                elif kind == "cancel":
-                    _, target_rep, req_id = cmd
-                    if target_rep == replica:
-                        engine.abort_request(req_id)
-                elif kind == "stop":
-                    stop = True
-
-            local_has_work = engine.has_work()
-            if dp_size > 1:
-                work_t = torch.tensor([int(local_has_work)], dtype=torch.int64)
-                dist.all_reduce(work_t, op=dist.ReduceOp.MAX, group=coord_gloo)
-                any_work = bool(work_t.item())
-            else:
-                any_work = local_has_work
-
-            if not any_work:
-                if stop:
-                    break
-                continue
-
-            events, _stats = engine.step(allow_graph=not args.enforce_eager)
-
-            if dp_size == 1:
-                if world_rank == 0 and events:
-                    assert bridge is not None
-                    for req_id, _toks, reason in events:
-                        rem_p = r0_req_prefill.pop(req_id, 0)
-                        if rem_p:
-                            rep_p = r0_owners.get(req_id)
-                            if rep_p is not None:
-                                r0_prefill_rem[rep_p] = max(0, r0_prefill_rem[rep_p] - rem_p)
-                        if reason is not None:
-                            rep = r0_owners.pop(req_id, None)
-                            if rep is not None:
-                                r0_active[rep] = max(0, r0_active[rep] - 1)
-                    bridge.publish_events(events)
-            else:
-                gathered = [None] * dist.get_world_size() if world_rank == 0 else None
-                dist.gather_object(
-                    events if world_rank in (0, peer_rank) else None,
-                    gathered,
-                    dst=0,
-                    group=coord_gloo,
-                )
-                if world_rank == 0:
-                    assert bridge is not None and gathered is not None
-                    merged = (gathered[0] or []) + (gathered[peer_rank] or [])
-                    for req_id, _toks, reason in merged:
-                        rem_p = r0_req_prefill.pop(req_id, 0)
-                        if rem_p:
-                            rep_p = r0_owners.get(req_id)
-                            if rep_p is not None:
-                                r0_prefill_rem[rep_p] = max(0, r0_prefill_rem[rep_p] - rem_p)
-                        if reason is not None:
-                            rep = r0_owners.pop(req_id, None)
-                            if rep is not None:
-                                r0_active[rep] = max(0, r0_active[rep] - 1)
-                    bridge.publish_events(merged)
-
-        if not single:
-            dist.barrier()
+            # 2) Drain token events & wave completions from DPEngineCoreProcs.
+            if dp_out_sock in polled:
+                while True:
+                    try:
+                        raw = dp_out_sock.recv(flags=zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
+                    msg = pickle.loads(raw)
+                    kind = msg[0]
+                    if kind == "events":
+                        _, _rep, events = msg
+                        for req_id, _toks, reason in events:
+                            rem_p = r0_req_prefill.pop(req_id, 0)
+                            if rem_p:
+                                rep_p = r0_owners.get(req_id)
+                                if rep_p is not None:
+                                    r0_prefill_rem[rep_p] = max(0, r0_prefill_rem[rep_p] - rem_p)
+                            if reason is not None:
+                                rep = r0_owners.pop(req_id, None)
+                                if rep is not None:
+                                    r0_active[rep] = max(0, r0_active[rep] - 1)
+                        bridge.publish_events(events)
+                    elif kind == "wave_complete":
+                        _, w_id = msg
+                        if w_id == current_wave:
+                            current_wave += 1
+                            if sum(r0_active) > 0:
+                                # Race guard: a request arrived just before wave_complete!
+                                # Immediately start the next wave on all DP ranks.
+                                wave_active = True
+                                for r in range(dp_size):
+                                    _send_dp(r, ("start_wave", current_wave))
+                            else:
+                                wave_active = False
     finally:
-        if bridge is not None:
-            bridge.close()
-        if engine is not None:
-            engine.close()
-        if coord_gloo is not None:
-            dist.destroy_process_group(coord_gloo)
-        if control_group is not None and control_group not in (dist.group.WORLD, coord_gloo):
-            dist.destroy_process_group(control_group)
-        destroy_model_parallel()
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        for s in dp_in_socks:
+            try:
+                s.send(pickle.dumps(("stop",), protocol=pickle.HIGHEST_PROTOCOL), flags=zmq.NOBLOCK)
+            except Exception:
+                pass
+        for p in procs:
+            p.join(timeout=10.0)
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            if p.is_alive():
+                p.join(timeout=3.0)
+            if p.is_alive():
+                p.kill()
+        bridge.close()
+        for s in dp_in_socks:
+            s.close(linger=0)
+        dp_out_sock.close(linger=0)
+        ctx.term()
+        for p in [ipc_dir / f"dp_in_{r}.ipc" for r in range(dp_size)] + [ipc_dir / "dp_out.ipc"]:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def main(args: argparse.Namespace) -> None:
+    vllm_cfg = build_vllm_config(args)
+    if args.single_gpu:
+        _run_single_gpu(args, vllm_cfg)
+    else:
+        _run_dp_coordinator(args, vllm_cfg)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="dsv4_vllm ZMQ EngineCore DPCoordinator")
+    p = argparse.ArgumentParser(description="dsv4_vllm vLLM-V1 Master-Worker DPCoordinator")
     p.add_argument("model", type=Path)
     p.add_argument("--ipc-dir", type=Path, required=True)
     p.add_argument("--served-model-name", type=str, default="dsv4")
+    p.add_argument("--master-port", type=int, default=29500)
     p.add_argument("--single-gpu", action="store_true")
     p.add_argument("--max-model-len", type=int, default=9216)
     p.add_argument("--max-requests", type=int, default=128)
     p.add_argument("--prefill-token-budget", type=int, default=2048)
     p.add_argument("--blocks", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.94)
-    p.add_argument("--memory-budget-gib", type=float, default=None)
     p.add_argument("--enforce-eager", action="store_true")
     p.add_argument("--dspark", action="store_true")
     p.add_argument("--dspark-verifier", choices=("block", "serial"), default="block")
     p.add_argument("--dspark-tokens", type=int, default=3)
     p.add_argument("--dspark-max-batch", type=int, default=16)
     p.add_argument("--adaptive-k", action="store_true")
-    p.add_argument("--moe-backend", choices=("marlin", "deep_gemm", "deep_gemm_masked", "hybrid", "sm120_fp4"), default="marlin")
+    p.add_argument(
+        "--moe-backend",
+        choices=("marlin", "deep_gemm", "deep_gemm_masked", "hybrid", "sm120_fp4"),
+        default="marlin",
+    )
     p.add_argument("--mhc-backend", choices=("triton", "tilelang"), default="triton")
     p.add_argument("--compress-backend", choices=("triton", "cute"), default="triton")
     p.add_argument("--marlin-5090-tuned", action=argparse.BooleanOptionalAction, default=True)
@@ -520,8 +513,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ep-reduce-dtype", choices=("fp32", "bf16"), default="fp32")
     p.add_argument("--tp-reduce-dtype", choices=("fp32", "bf16"), default="fp32")
     p.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--reserve-full-isl", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--c4-aux-streams", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--freeze-gc", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--numa-affinity", action=argparse.BooleanOptionalAction, default=True)
     return p
