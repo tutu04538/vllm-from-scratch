@@ -29,15 +29,25 @@ Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC
 
 ## Paired 8×RTX 5090 Benchmarks vs `vLLM 0.28.0`
 
-All measurements collected on the same 8×RTX 5090 host (`TP4 × DP2 × EP8`, `--prefill-token-budget 2048`, `failed = 0` across all 22 cases) via `vllm bench serve`. Throughput values are aggregate **Output Throughput (tok/s)**.
+All measurements collected on the same 8×RTX 5090 host under identical parallel topology (`TP4 × DP2 × EP8`, FP8 KV cache, `block_size=256`, `max_model_len=9216`, `max_num_seqs=128`, `--prefill-token-budget 2048`, identical 19 CUDA Graph sizes, `failed = 0`). Chat benchmarks (`ShareGPT` and `GSM8K`) are verified to produce **0-token prompt difference** across both engines under identical DeepSeek-V4 chat template & thinking mode settings.
 
 ### DSpark Speculative Decoding (`dsv4-vllm-sm120fp4-dspark` vs `vllm-dp4-deepgemm-dspark`)
 
+#### Real Conversation (`ShareGPT`, `T=0.6, top_p=0.95`, `thinking=True, reasoning_effort="high"`)
+
+| Workload | `vLLM 0.28.0` Out tok/s (TTFT / TPOT) | **`dsv4_vllm`** Out tok/s (TTFT / TPOT) | Gain |
+|---|---:|---:|---:|
+| **QPS=4** (`N=100`, arrival-bound) | `653.6` (`299.6 / 23.3 ms`) | **`714.1`** (**`157.7 / 12.6 ms`**) | **-47.4% TTFT / -45.8% TPOT** |
+| **QPS=8** (`N=100`, arrival-bound) | `958.7` (`379.3 / 32.8 ms`) | **`1,071.0`** (**`185.6 / 19.4 ms`**) | **-51.1% TTFT / -41.0% TPOT** |
+| **QPS=16** (`N=100`, arrival-bound) | `1,210.6` (`458.2 / 42.8 ms`) | **`1,319.7`** (**`284.2 / 33.0 ms`**) | **-38.0% TTFT / -22.8% TPOT** |
+| **Closed-Loop `c=64`** (`N=300`) | `1,367.7` (`573.3 / 44.9 ms`) | **`1,784.4`** (**`412.4 / 36.2 ms`**) | **1.30×** (`-28.1% TTFT`) |
+| **High-Load `QPS=32`** (`N=300`) | `1,389.6` (`2,641.6 / 131.0 ms`) | **`2,508.7`** (**`399.9 / 71.6 ms`**) | **1.81×** (`-84.9% TTFT`) |
+| **Burst `QPS=64`** (`N=300`) | `1,651.1` (`2,011.3 / 90.8 ms`) | **`2,777.9`** (**`800.9 / 80.9 ms`**) | **1.68×** (`-60.2% TTFT`) |
+
+#### Synthetic Throughput & Long-Context (`Random`, `/v1/completions`, `--ignore-eos`)
+
 | Dataset / Case | `vLLM 0.28.0` Out tok/s (TPOT) | **`dsv4_vllm`** Out tok/s (TPOT) | Throughput Gain |
 |---|---:|---:|---:|
-| **ShareGPT `QPS=4`** (`T=0.6, top_p=0.95`) | `669.6` (`25.1 ms`) | **`716.9`** (**`14.1 ms`**) | **+7.1%** (`-43.9% TPOT`) |
-| **ShareGPT `QPS=8`** (`T=0.6, top_p=0.95`) | `992.4` (`29.2 ms`) | **`1,156.6`** (**`19.9 ms`**) | **+16.5%** (`-31.7% TPOT`) |
-| **ShareGPT `QPS=16`** (`T=0.6, top_p=0.95`) | `1,196.5` (`43.6 ms`) | **`1,436.6`** (**`30.2 ms`**) | **+20.1%** (`-30.7% TPOT`) |
 | **Random `c=1`** (`in512/out256, T=0`) | `150.9` (`5.58 ms`) | **`267.7`** (**`3.27 ms`**) | **+77.3%** (`-41.4% TPOT`) |
 | **Random `c=16`** (`in512/out256, T=0`) | `1,010.5` (`12.78 ms`) | **`1,229.0`** (**`10.30 ms`**) | **+21.6%** (`-19.4% TPOT`) |
 | **Random `c=64`** (`in512/out256, T=0`) | `1,886.1` (`26.03 ms`) | **`2,541.7`** (**`18.18 ms`**) | **+34.8%** (`-30.2% TPOT`) |
@@ -45,21 +55,22 @@ All measurements collected on the same 8×RTX 5090 host (`TP4 × DP2 × EP8`, `-
 | **Random LongCtx `c=32`** (`in4096/out256`) | `649.9` (`34.38 ms`) | **`778.3`** (**`27.80 ms`**) | **+19.8%** (`-19.1% TPOT`) |
 | **Random Stochastic `c=16`** (`T=0.6, in512/out256`) | `865.2` (`14.97 ms`) | **`1,188.0`** (**`11.48 ms`**) | **+37.3%** (`-23.3% TPOT`) |
 
-### Non-Speculative (`dsv4-vllm-sm120fp4` vs `vllm-dp4-deepgemm`)
+### Non-Speculative (`dsv4-vllm-sm120fp4` vs `vllm-dp4-deepgemm`, `/v1/completions`)
 
 | Dataset / Case | `vLLM 0.28.0` Out tok/s (TPOT) | **`dsv4_vllm`** Out tok/s (TPOT) | Throughput Gain |
 |---|---:|---:|---:|
-| **ShareGPT `QPS=4 / 8 / 16`** (`T=0.6, top_p=0.95`) | `544.2 / 768.9 / 957.2` | **`637.7 / 881.3 / 1,097.3`** | **+17.2% / +14.6% / +14.6%** |
-| **Random `c=1 / 16 / 128`** (`in512/out256, T=0`) | `78.0 / 729.6 / 2,683.8` | **`92.4 / 1,001.3 / 3,099.4`** | **+18.5% / +37.2% / +15.5%** |
+| **Random `c=1 / 16 / 64 / 128`** (`in512/out256, T=0`) | `78.0 / 729.6 / 1,802.1 / 2,683.8` | **`92.4 / 1,001.3 / 2,062.4 / 3,099.4`** | **+18.5% / +37.2% / +14.4% / +15.5%** |
 | **Random LongCtx `c=32`** (`in4096/out256`) | `611.3` (`39.41 ms`) | **`709.6`** (**`34.36 ms`**) | **+16.1%** (`-12.8% TPOT`) |
+| **Random Stochastic `c=16`** (`T=0.6, in512/out256`) | `779.2` (`18.24 ms`) | **`983.2`** (**`14.66 ms`**) | **+26.2%** (`-19.6% TPOT`) |
 
-### Full GSM8K Accuracy Parity (`N = 1,319`, Greedy)
+### Full GSM8K Accuracy & Throughput Parity (`N = 1,319`, `TP4 × DP2 × EP8`, `DSpark=ON`, `c=64`, Greedy)
 
-| Engine | Strict Match | Flexible Extract | End-to-End Throughput | Speedup |
-|---|---:|---:|---:|---:|
-| `vLLM 0.28.0` (`vllm-dp4-deepgemm`, `c=64`) | `96.59%` | `97.12%` | `820.5 tok/s` (`207.9 s`) | `1.00×` |
-| **`dsv4_vllm`** (`sm120fp4`, `c=64`) | **`96.82%`** | **`96.97%`** | **`1,522.7 tok/s`** (`117.4 s`) | **`1.86×`** |
-| **`dsv4_vllm + DSpark`** (`sm120fp4-dspark`, `c=32`) | **`96.66%`** | **`96.82%`** | **`1,613.6 tok/s`** (`111.7 s`) | **`1.97×`** |
+| Mode | Engine | Prompt Tokens | Strict Match | Flexible Extract | End-to-End Throughput | Speedup |
+|---|---|---:|---:|---:|---:|---:|
+| **Thinking** (`effort=high`, `max=2048`) | `vLLM 0.28.0` (DSpark) | `231,734` | `94.69%` | `95.07%` | `1,687.7 tok/s` (`345.5 s`) | `1.00×` |
+| **Thinking** (`effort=high`, `max=2048`) | **`dsv4_vllm`** (DSpark) | **`231,734`** | **`94.39%`** | **`94.84%`** | **`3,361.1 tok/s`** (`176.0 s`) | **`1.99×`** |
+| **Non-Thinking** (`thinking=False`, `max=512`) | `vLLM 0.28.0` (DSpark) | `127,533` | `96.82%` | `96.89%` | `1,404.2 tok/s` (`126.5 s`) | `1.00×` |
+| **Non-Thinking** (`thinking=False`, `max=512`) | **`dsv4_vllm`** (DSpark) | **`127,533`** | **`96.66%`** | **`96.82%`** | **`2,710.4 tok/s`** (`65.3 s`) | **`1.93×`** |
 
 ---
 

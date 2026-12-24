@@ -63,8 +63,8 @@ class Scheduler:
         return bool(self.requests)
 
     def has_requests(self) -> bool:
-        """True if any unfinished request OR pending worker cleanup (`finished_req_ids`) exists."""
-        return bool(self.requests or self.finished_req_ids)
+        """True if any unfinished request OR pending worker cleanup exists."""
+        return bool(self.requests or self.finished_req_ids or self._deferred_kv_free)
 
     def add_request(self, request: Request) -> None:
         if request.request_id in self.requests:
@@ -216,6 +216,12 @@ class Scheduler:
             break
 
         # 2) Admit WAITING requests if no preemption happened and capacity allows.
+        # Account for Worker-resident slots still occupied by `_deferred_kv_free`
+        # (async step-in-flight frees) and `PREEMPTED` requests awaiting resume,
+        # so Worker `RequestState` / `BlockTables` slot pools can never exhaust.
+        preempted_waiting = sum(
+            1 for r in self.waiting if r.status == RequestStatus.PREEMPTED
+        )
         while (
             admit_waiting
             and self.waiting
@@ -224,6 +230,13 @@ class Scheduler:
             and not preempted_ids
         ):
             req = self.waiting[0]
+            was_preempted = req.status == RequestStatus.PREEMPTED
+            if (
+                not was_preempted
+                and (len(self.running) + len(self._deferred_kv_free) + preempted_waiting)
+                >= self.max_num_seqs
+            ):
+                break
             count = self._compute_base_tokens(req, token_budget)
             if count <= 0:
                 break
@@ -234,7 +247,8 @@ class Scheduler:
                 is None
             ):
                 break
-            was_preempted = req.status == RequestStatus.PREEMPTED
+            if was_preempted:
+                preempted_waiting -= 1
             self.waiting.popleft()
             req.status = RequestStatus.RUNNING
             self.running.append(req)

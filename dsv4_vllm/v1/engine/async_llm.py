@@ -207,10 +207,34 @@ class AsyncLLM:
                 )
             norm_messages.append({**m, "content": content})
         kwargs = dict(chat_template_kwargs or {})
-        thinking = bool(kwargs.get("thinking", False))
+        # Match vLLM DeepseekV4Tokenizer defaults: thinking=True and
+        # reasoning_effort="high" unless explicitly overridden via kwargs.
+        thinking = kwargs.get("thinking")
+        enable_thinking = kwargs.get("enable_thinking")
+        thinking_enabled = bool(thinking) or bool(enable_thinking)
+        if "thinking" not in kwargs and "enable_thinking" not in kwargs:
+            thinking_enabled = True
+        thinking_mode = "thinking" if thinking_enabled else "chat"
+
+        reasoning_effort = kwargs.get("reasoning_effort")
+        if not isinstance(reasoning_effort, str):
+            reasoning_effort = "high" if thinking_enabled else None
+        elif reasoning_effort == "none":
+            thinking_mode = "chat"
+            reasoning_effort = None
+        elif reasoning_effort == "max":
+            reasoning_effort = "max"
+        elif reasoning_effort in ("low", "minimal", "medium"):
+            reasoning_effort = "low"
+        else:
+            reasoning_effort = "high"
+
         if self.encoding is not None and hasattr(self.encoding, "encode_messages"):
             rendered = self.encoding.encode_messages(
-                norm_messages, thinking_mode="thinking" if thinking else "chat"
+                norm_messages,
+                thinking_mode=thinking_mode,
+                drop_thinking=bool(kwargs.get("drop_thinking", True)),
+                reasoning_effort=reasoning_effort,
             )
             return list(self.tokenizer.encode(rendered, add_special_tokens=False).ids)
         # Fallback formatting if encoding_dsv4.py is absent
