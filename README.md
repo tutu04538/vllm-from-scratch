@@ -1,6 +1,6 @@
-# `dsv4_vllm` — Lightweight Inference Engine for DeepSeek-V4 on 8×RTX 5090
+# `dsv4_vllm` — Lightweight Inference Engine for DeepSeek-V4-Flash-0731 on 8×RTX 5090
 
-A standalone inference engine for **DeepSeek-V4-Flash** (43 hybrid SWA / C4+Indexer / C128 attention layers + 256-expert MoE + 3-stage DSpark speculative drafter) targeting consumer multi-GPU clusters without NVLink (**8×RTX 5090, 32 GiB GDDR7, SM120 / Blackwell, dual-socket PCIe Gen5**, `TP4 × DP2 × EP8 + SP`).
+A standalone inference engine for **DeepSeek-V4-Flash-0731** (43 hybrid SWA / C4+Indexer / C128 attention layers + 256-expert MoE + 3-stage DSpark speculative drafter) targeting consumer multi-GPU clusters without NVLink (**8×RTX 5090, 32 GiB GDDR7, SM120 / Blackwell, dual-socket PCIe Gen5**, `TP4 × DP2 × EP8 + SP`).
 
 Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC, `AsyncScheduler`, pure-GPU `ModelRunner V2` with UVA pools & `StagedWriteTensor`, unified shared hybrid `BlockPool`), with zero runtime `vllm` imports (`benchmarks/isolated.py` verified).
 
@@ -29,7 +29,7 @@ Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC
 
 ## Paired 8×RTX 5090 Benchmarks vs `vLLM 0.28.0`
 
-All measurements collected on the same 8×RTX 5090 host under identical parallel topology (`TP4 × DP2 × EP8`, FP8 KV cache, `block_size=256`, `max_model_len=9216`, `max_num_seqs=128`, `--prefill-token-budget 2048`, identical 19 CUDA Graph sizes, `failed = 0`). Chat benchmarks (`ShareGPT` and `GSM8K`) are verified to produce **0-token prompt difference** across both engines under identical DeepSeek-V4 chat template & thinking mode settings.
+All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Flash-0731** under identical parallel topology (`TP4 × DP2 × EP8`, FP8 KV cache, `block_size=256`, `max_model_len=9216`, `max_num_seqs=128`, `--prefill-token-budget 2048`, identical 19 CUDA Graph sizes, `failed = 0`). Chat benchmarks (`ShareGPT` and `GSM8K`) are verified to produce **0-token prompt difference** across both engines under identical DeepSeek-V4 chat template & thinking mode settings.
 
 ### DSpark Speculative Decoding (`dsv4-vllm-sm120fp4-dspark` vs `vllm-dp4-deepgemm-dspark`)
 
