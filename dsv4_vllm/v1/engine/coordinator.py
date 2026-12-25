@@ -116,10 +116,18 @@ class ZmqEndpoint:
 
 
 def _pick_replica(
-    counts: list[int], serial: int, prefill_rem: list[int] | None = None
+    counts: list[int],
+    serial: int,
+    prefill_rem: list[int] | None = None,
+    *,
+    preferred_rank: int | None = None,
+    max_imbalance: int = 4,
 ) -> int:
     if len(counts) == 1:
         return 0
+    if preferred_rank is not None and 0 <= preferred_rank < len(counts):
+        if counts[preferred_rank] <= min(counts) + max_imbalance:
+            return preferred_rank
     if prefill_rem is not None:
         best_score = min((counts[i], prefill_rem[i]) for i in range(len(counts)))
         cands = [
@@ -154,6 +162,7 @@ def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
     cc = CacheConfig(
         gpu_memory_utilization=args.gpu_memory_utilization,
         num_gpu_blocks=args.blocks,
+        enable_prefix_caching=args.enable_prefix_caching,
     )
     sc = SchedulerConfig(
         max_num_seqs=args.max_requests,
@@ -383,7 +392,16 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                     kind = cmd[0]
                     if kind == "add":
                         _, req_id, token_ids, max_tokens, skw = cmd
-                        target_rep = _pick_replica(r0_active, serial, r0_prefill_rem)
+                        pref_rank = None
+                        if (
+                            vllm_cfg.cache_config.enable_prefix_caching
+                            and dp_size > 1
+                            and len(token_ids) >= 256
+                        ):
+                            pref_rank = hash(tuple(token_ids[:256])) % dp_size
+                        target_rep = _pick_replica(
+                            r0_active, serial, r0_prefill_rem, preferred_rank=pref_rank
+                        )
                         serial += 1
                         r0_active[target_rep] += 1
                         plen = len(token_ids)
@@ -490,6 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prefill-token-budget", type=int, default=2048)
     p.add_argument("--blocks", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.94)
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enforce-eager", action="store_true")
     p.add_argument("--dspark", action="store_true")
     p.add_argument("--dspark-verifier", choices=("block", "serial"), default="block")

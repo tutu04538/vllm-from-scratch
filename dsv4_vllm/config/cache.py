@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 @dataclass
 class CacheConfig:
-    """KV cache block sizing and GPU memory budget."""
+    """KV cache block sizing, prefix caching, and GPU memory budget."""
 
     block_size: int = 64
     history_block_size: int = 256
@@ -15,6 +15,7 @@ class CacheConfig:
     gpu_memory_utilization: float = 0.94
     num_gpu_blocks: int | None = None
     memory_budget_gib: float | None = None
+    enable_prefix_caching: bool = False
 
     def __post_init__(self) -> None:
         if self.block_size != 64:

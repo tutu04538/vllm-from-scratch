@@ -237,15 +237,34 @@ class Scheduler:
                 >= self.max_num_seqs
             ):
                 break
+            computed_blocks = None
+            num_hit_tokens = 0
+            if self.kv_cache_manager.enable_caching and req.num_computed_tokens == 0:
+                # When DSpark is enabled, keep >=128 trailing prompt tokens uncached so
+                # the 128-token ring draft KV cache is 100% populated by the delta prefill.
+                min_uncached = 128 if self.num_spec_tokens > 0 else 1
+                computed_blocks, num_hit_tokens = self.kv_cache_manager.get_computed_blocks(
+                    req, max_hit_tokens=max(0, req.num_tokens - min_uncached)
+                )
+                if num_hit_tokens > 0:
+                    req.num_computed_tokens = num_hit_tokens
+
             count = self._compute_base_tokens(req, token_budget)
             if count <= 0:
+                if num_hit_tokens > 0:
+                    req.num_computed_tokens = 0
                 break
             if (
                 self.kv_cache_manager.allocate_slots(
-                    req, count, reserve_full_history=self.reserve_full_isl
+                    req,
+                    count,
+                    new_computed_blocks=computed_blocks,
+                    reserve_full_history=self.reserve_full_isl,
                 )
                 is None
             ):
+                if num_hit_tokens > 0:
+                    req.num_computed_tokens = 0
                 break
             if was_preempted:
                 preempted_waiting -= 1
@@ -344,6 +363,10 @@ class Scheduler:
         deltas: list[RequestOutputDelta] = []
         to_finish: list[tuple[str, RequestStatus]] = []
 
+        step_starts = dict(scheduler_output.scheduled_cached_reqs.num_computed_tokens)
+        for nr in scheduler_output.scheduled_new_reqs:
+            step_starts[nr.req_id] = nr.num_computed_tokens
+
         for req_id, tokens in zip(
             model_runner_output.req_ids, model_runner_output.sampled_token_ids
         ):
@@ -361,6 +384,16 @@ class Scheduler:
                 req, tokens, num_spec, is_stale=is_stale
             )
 
+            # Register completed 256-token prefix blocks BEFORE sliding-window eviction or free!
+            if not is_stale and self.kv_cache_manager.enable_caching:
+                s_pos = step_starts.get(req_id, 0)
+                s_cnt = scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                if s_pos < req.num_prompt_tokens:
+                    gpu_valid_pos = s_pos + s_cnt
+                else:
+                    gpu_valid_pos = s_pos + len(tokens)
+                self.kv_cache_manager.cache_blocks(req, gpu_valid_pos)
+
             # Immediately recycle out-of-window sliding blocks once committed_pos is finalized.
             # `req.num_output_placeholders` automatically equals the exact in-flight token
             # window (0 in sync, 1 in async non-DSpark, 1+K in async DSpark).
@@ -375,19 +408,19 @@ class Scheduler:
             if finish_status is not None:
                 to_finish.append((req_id, finish_status))
 
-        # Recycle sliding-window blocks right after non-final chunked prefill chunks.
-        for req_id in scheduler_output.num_scheduled_tokens:
+        # Cache & recycle sliding-window blocks right after non-final chunked prefill chunks.
+        for req_id, s_cnt in scheduler_output.num_scheduled_tokens.items():
             if req_id in model_runner_output.req_id_to_index:
                 continue
             req = self.requests.get(req_id)
-            if (
-                req is not None
-                and req.status == RequestStatus.RUNNING
-                and self.kv_cache_manager.remove_skipped_blocks(
+            if req is not None and req.status == RequestStatus.RUNNING:
+                if self.kv_cache_manager.enable_caching:
+                    gpu_valid_pos = step_starts.get(req_id, 0) + s_cnt
+                    self.kv_cache_manager.cache_blocks(req, gpu_valid_pos)
+                if self.kv_cache_manager.remove_skipped_blocks(
                     req_id, max(0, req.num_computed_tokens - req.num_output_placeholders)
-                )
-            ):
-                self._last_block_ids.pop(req_id, None)
+                ):
+                    self._last_block_ids.pop(req_id, None)
 
         if not self.async_scheduling and model_runner_output.draft_token_ids:
             self.update_draft_token_ids(model_runner_output.draft_token_ids)

@@ -133,7 +133,11 @@ class EngineCore:
         self.kv_cache_config = KVCacheConfig(
             self.num_gpu_blocks, groups, bpb, n_main, n_aux, n_c128, split_idx
         )
-        self.kv_manager = KVCacheManager(self.num_gpu_blocks, self.kv_cache_config)
+        self.kv_manager = KVCacheManager(
+            self.num_gpu_blocks,
+            self.kv_cache_config,
+            enable_caching=vllm_config.cache_config.enable_prefix_caching,
+        )
 
         self.max_len = mc.max_model_len
         self.async_scheduling = bool(sc.async_scheduling)

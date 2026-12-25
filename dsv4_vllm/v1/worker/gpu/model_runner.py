@@ -503,11 +503,12 @@ class GPUModelRunner:
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         cached = scheduler_output.scheduled_cached_reqs
+        new_starts = {nr.req_id: nr.num_computed_tokens for nr in scheduler_output.scheduled_new_reqs}
         for req_id in cached.resumed_from_preemption:
             if req_id in self.req_states.req_id_to_slot:
                 slot = self.req_states.get_slot(req_id)
                 self.req_states.has_gpu_decode_state[req_id] = False
-                self.req_states.num_computed_tokens_gpu[slot].zero_()
+                self.req_states.num_computed_tokens_gpu[slot].fill_(new_starts.get(req_id, 0))
         for req_id, block_ids in cached.new_block_ids.items():
             slot = self.req_states.get_slot(req_id)
             self.block_tables.stage_groups(

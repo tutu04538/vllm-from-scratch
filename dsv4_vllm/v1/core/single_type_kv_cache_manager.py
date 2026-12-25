@@ -2,7 +2,7 @@
 
 Each hybrid KV group owns one manager (`FullAttentionManager` or `SlidingWindowManager`),
 all allocating from and immediately returning evicted sliding-window blocks to the SAME
-shared `BlockPool`.
+shared `BlockPool` (with LRU prefix cache retention when `BlockPool.enable_caching=True`).
 """
 
 from __future__ import annotations
@@ -39,15 +39,34 @@ class SingleTypeKVCacheManager:
             return ()
         return tuple(b.block_id for b in blocks)
 
+    def attach_computed_blocks(
+        self,
+        request_id: str,
+        blocks: list[KVCacheBlock],
+        *,
+        first_retained_idx: int = 0,
+    ) -> None:
+        del first_retained_idx
+        self.req_to_blocks[request_id] = list(blocks)
+
     def get_num_blocks_needed(
-        self, request_id: str, end_pos: int, *, fit_pos: int | None = None
+        self,
+        request_id: str,
+        end_pos: int,
+        *,
+        fit_pos: int | None = None,
+        existing_len_override: int | None = None,
     ) -> int:
         if not self.active or end_pos <= 0:
             return 0
-        existing = self.req_to_blocks.get(request_id, [])
+        existing_len = (
+            existing_len_override
+            if existing_len_override is not None
+            else len(self.req_to_blocks.get(request_id, []))
+        )
         target = max(end_pos, fit_pos) if fit_pos is not None else end_pos
         needed = ceil(target / self.block_size)
-        return max(0, needed - len(existing))
+        return max(0, needed - existing_len)
 
     def allocate_new_blocks(self, request_id: str, end_pos: int) -> list[KVCacheBlock]:
         if not self.active or end_pos <= 0:
@@ -93,17 +112,31 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         self.retain_from_fn = retain_from_fn
         self._first_retained_idx: dict[str, int] = {}
 
+    def attach_computed_blocks(
+        self,
+        request_id: str,
+        blocks: list[KVCacheBlock],
+        *,
+        first_retained_idx: int = 0,
+    ) -> None:
+        self.req_to_blocks[request_id] = list(blocks)
+        self._first_retained_idx[request_id] = first_retained_idx
+
     def get_num_blocks_needed(
-        self, request_id: str, end_pos: int, *, fit_pos: int | None = None
+        self,
+        request_id: str,
+        end_pos: int,
+        *,
+        fit_pos: int | None = None,
+        existing_len_override: int | None = None,
     ) -> int:
         if not self.active or end_pos <= 0:
             return 0
         existing = self.req_to_blocks.get(request_id, [])
+        existing_len = existing_len_override if existing_len_override is not None else len(existing)
         needed_now = ceil(end_pos / self.block_size)
-        add_now = max(0, needed_now - len(existing))
+        add_now = max(0, needed_now - existing_len)
         if fit_pos is not None and fit_pos > end_pos:
-            # Sliding-window groups only ever hold at most window_blocks simultaneously,
-            # never full prompt history!
             window_blocks = ceil(self.sliding_window / self.block_size) + 2
             live_now = sum(1 for b in existing if b.block_id != 0)
             return max(add_now, max(0, window_blocks - live_now))

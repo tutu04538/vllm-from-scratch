@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prefill-token-budget", type=int, default=2048)
     p.add_argument("--blocks", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.94)
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enforce-eager", action="store_true")
     p.add_argument("--dspark", action="store_true")
     p.add_argument("--dspark-verifier", choices=("block", "serial"), default="block")
@@ -111,6 +112,7 @@ def main(args: argparse.Namespace) -> None:
     coord_args.append("--enable-prefill-a2a" if args.enable_prefill_a2a else "--no-enable-prefill-a2a")
     coord_args.append("--sequence-parallel" if args.sequence_parallel else "--no-sequence-parallel")
     coord_args.append("--async-scheduling" if args.async_scheduling else "--no-async-scheduling")
+    coord_args.append("--enable-prefix-caching" if args.enable_prefix_caching else "--no-enable-prefix-caching")
     coord_args.append("--numa-affinity" if args.numa_affinity else "--no-numa-affinity")
 
     coord_args += ["--master-port", str(args.master_port)]
