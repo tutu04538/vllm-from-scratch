@@ -2,7 +2,7 @@
 
 A standalone inference engine for **DeepSeek-V4-Flash-0731** (43 hybrid SWA / C4+Indexer / C128 attention layers + 256-expert MoE + 3-stage DSpark speculative drafter) targeting consumer multi-GPU clusters without NVLink (**8×RTX 5090, 32 GiB GDDR7, SM120 / Blackwell, dual-socket PCIe Gen5**, `TP4 × DP2 × EP8 + SP`).
 
-Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC, `AsyncScheduler`, pure-GPU `ModelRunner V2` with UVA pools & `StagedWriteTensor`, unified shared hybrid `BlockPool`), with zero runtime `vllm` imports (`benchmarks/isolated.py` verified).
+Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC, `AsyncScheduler`, pure-GPU `ModelRunner V2` with UVA pools & `StagedWriteTensor`, unified shared hybrid `BlockPool` with Automatic Prefix Caching), with zero runtime `vllm` imports (`benchmarks/isolated.py` verified).
 
 ---
 
@@ -24,6 +24,9 @@ Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC
 5. **Master-Worker Async Pipeline & Pure MRV2 (`v1/engine/`, `v1/executor/`, `v1/worker/gpu/`)**
    - `DPCoordinator` + 2× CPU-only `DPEngineCoreProc` + 8× `WorkerProc` communicating via lock-free POSIX SHM (`ShmRingBuffer` + `SpinCondition`).
    - `WorkerAsyncOutputCopy` background thread on a dedicated `output_copy_stream`, 2-deep `batch_queue` + async idle-DP dummy lockstep (`_pending_dummy`), persistent GPU `RequestState`, multi-buffered `UvaBufferPool`, stream-ordered `StagedWriteTensor` / `FusedStagedWriter`, and a unified Triton `_prepare_inputs_kernel`.
+6. **5-Group Hybrid Automatic Prefix Caching & Stateful LRU DP Routing (`v1/core/`, `v1/engine/coordinator.py`)**
+   - Unified prefix hashing across DeepSeek-V4's 5 hybrid KV groups (`swa_lo`, `swa_hi`, `full_history`, `c4_state`, `c128_state`) with DSpark 128-token uncached tail invariant and a 2-tier `BlockPool` (draining transient uncached scratch blocks before evicting cached LRU blocks).
+   - Stateful LRU `prefix_to_ranks` DP coordinator with `max_imbalance` and `dspark_max_batch` cliff protection: pins recurring sessions to warm replicas while balancing unseen prompts strictly evenly across DP ranks.
 
 ---
 
@@ -43,6 +46,24 @@ All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Fl
 | **Closed-Loop `c=64`** (`N=300`) | `1,367.7` (`573.3 / 44.9 ms`) | **`1,784.4`** (**`412.4 / 36.2 ms`**) | **1.30×** (`-28.1% TTFT`) |
 | **High-Load `QPS=32`** (`N=300`) | `1,389.6` (`2,641.6 / 131.0 ms`) | **`2,508.7`** (**`399.9 / 71.6 ms`**) | **1.81×** (`-84.9% TTFT`) |
 | **Burst `QPS=64`** (`N=300`) | `1,651.1` (`2,011.3 / 90.8 ms`) | **`2,777.9`** (**`800.9 / 80.9 ms`**) | **1.68×** (`-60.2% TTFT`) |
+
+#### Industrial Workload Profiles (`APC=ON`, `T=0.6, top_p=0.95`, `/v1/completions`, `--ignore-eos`)
+
+| Profile & Concurrency | `vLLM 0.28.0` Out tok/s (User tok/s / TTFT) | **`dsv4_vllm`** Out tok/s (User tok/s / TTFT) | Gain |
+|---|---:|---:|---:|
+| **Chat `1K/1K` `c=1`** | `189.8` (`198.2 / 231 ms`) | **`268.7`** (**`291.6 / 301 ms`**) | **1.42×** |
+| **Chat `1K/1K` `c=16`** | `1,261.6` (`101.6 / 638 ms`) | **`1,431.4`** (**`108.0 / 585 ms`**) | **1.13×** |
+| **Chat `1K/1K` `c=32`** | `2,042.7` (`80.3 / 778 ms`) | **`2,364.6`** (**`88.9 / 509 ms`**) | **1.16×** (`-34.5% TTFT`) |
+| **Chat `1K/1K` `c=64`** | `2,386.9` (`46.0 / 1,856 ms`) | **`3,501.5`** (**`68.6 / 797 ms`**) | **1.47×** (`-57.1% TTFT`) |
+| **Reasoning `1K/4K` `c=1`** | `250.8` (`254.2 / 217 ms`) | **`357.8`** (**`363.0 / 166 ms`**) | **1.43×** |
+| **Reasoning `1K/4K` `c=16`** | `1,898.6` (`128.4 / 677 ms`) | **`1,927.0`** (**`129.2 / 644 ms`**) | **1.01×** |
+| **Reasoning `1K/4K` `c=32`** | `2,843.3` (`99.5 / 995 ms`) | **`3,101.1`** (**`111.7 / 630 ms`**) | **1.09×** (`-36.7% TTFT`) |
+| **Reasoning `1K/4K` `c=64` (`N=128`)** | `2,858.6` (`52.9 / 1,729 ms`) | **`3,266.2`** (**`75.9 / 1,588 ms`**) | **1.14×** (`+43.5% user tok/s`) |
+| **Coding Agent `7K+1K/512` `c=1`** | `177.0` (`237.0 / 737 ms`) | **`208.8`** (**`279.3 / 622 ms`**) | **1.18×** (`-15.6% TTFT`) |
+| **Coding Agent `7K+1K/512` `c=16`** | `935.6` (`77.6 / 1,411 ms`) | `697.8` (`55.0 / 1,963 ms`) | `0.75×` (prefill-bound) |
+| **Coding Agent `7K+1K/512` `c=32`** | `1,362.7` (`62.7 / 2,699 ms`) | `1,170.2` (`51.7 / 3,023 ms`) | `0.86×` (prefill-bound) |
+
+> On Coding Agent (`87.5%` prefix reuse, `16:1` input/output ratio), enabling 5-group Hybrid APC speeds up `dsv4_vllm` `c=32` by **2.26×–2.37×** vs APC OFF (`516.7 → 1,170–1,227 tok/s`), while high-concurrency `c=16/32` remains prefill-step-bound (`~395 ms` vs vLLM `~280 ms` per 8K-context chunked prefill step) due to `--no-enable-tbo`, `m <= 1024` SM120-kernel fallback on 1K delta prefills, and per-layer A2A metadata sync under CPU load.
 
 #### Synthetic Throughput & Long-Context (`Random`, `/v1/completions`, `--ignore-eos`)
 
@@ -65,12 +86,14 @@ All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Fl
 
 ### Full GSM8K Accuracy & Throughput Parity (`N = 1,319`, `TP4 × DP2 × EP8`, `DSpark=ON`, `c=64`, Greedy)
 
-| Mode | Engine | Prompt Tokens | Strict Match | Flexible Extract | End-to-End Throughput | Speedup |
-|---|---|---:|---:|---:|---:|---:|
-| **Thinking** (`effort=high`, `max=2048`) | `vLLM 0.28.0` (DSpark) | `231,734` | `94.69%` | `95.07%` | `1,687.7 tok/s` (`345.5 s`) | `1.00×` |
-| **Thinking** (`effort=high`, `max=2048`) | **`dsv4_vllm`** (DSpark) | **`231,734`** | **`94.39%`** | **`94.84%`** | **`3,361.1 tok/s`** (`176.0 s`) | **`1.99×`** |
-| **Non-Thinking** (`thinking=False`, `max=512`) | `vLLM 0.28.0` (DSpark) | `127,533` | `96.82%` | `96.89%` | `1,404.2 tok/s` (`126.5 s`) | `1.00×` |
-| **Non-Thinking** (`thinking=False`, `max=512`) | **`dsv4_vllm`** (DSpark) | **`127,533`** | **`96.66%`** | **`96.82%`** | **`2,710.4 tok/s`** (`65.3 s`) | **`1.93×`** |
+| Mode | Engine | Prompt Tokens | Strict Match | Flexible Extract | Agreement | End-to-End Throughput | Speedup |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Thinking** (`effort=high`, `max=8192`) | `vLLM 0.28.0` (DSpark) | `231,734` | `96.13%` | `96.36%` | — | `1,765.4 tok/s` (`511.4 s`) | `1.00×` |
+| **Thinking** (`effort=high`, `max=8192`) | **`dsv4_vllm`** (DSpark) | **`231,734`** | **`96.21%`** (`97.68%` non-trunc) | **`96.29%`** | **`97.80%`** | **`2,658.0 tok/s`** (`330.7 s`) | **`1.51×`** |
+| **Thinking** (`effort=high`, `max=2048`) | `vLLM 0.28.0` (DSpark) | `231,734` | `94.69%` | `95.07%` | — | `1,687.7 tok/s` (`345.5 s`) | `1.00×` |
+| **Thinking** (`effort=high`, `max=2048`) | **`dsv4_vllm`** (DSpark) | **`231,734`** | **`94.39%`** | **`94.84%`** | **`96.44%`** | **`3,361.1 tok/s`** (`176.0 s`) | **`1.99×`** |
+| **Non-Thinking** (`thinking=False`, `max=512`) | `vLLM 0.28.0` (DSpark) | `127,533` | `96.82%` | `96.89%` | — | `1,404.2 tok/s` (`126.5 s`) | `1.00×` |
+| **Non-Thinking** (`thinking=False`, `max=512`) | **`dsv4_vllm`** (DSpark) | **`127,533`** | **`96.66%`** | **`96.82%`** | **`98.71%`** | **`2,710.4 tok/s`** (`65.3 s`) | **`1.93×`** |
 
 ---
 
@@ -88,8 +111,8 @@ dsv4_vllm/
 │   ├── layers/fused_moe/     # Orthogonal FusedMoEModularKernel (prepare_finalize/ + experts/)
 │   └── models/deepseek_v4/   # 43-layer hybrid attention (SWA / C4+Indexer / C128) + mHC + SP
 └── v1/
-    ├── core/                 # Unified hybrid BlockPool, KVCacheCoordinator, Scheduler, AsyncScheduler
-    ├── engine/               # DPCoordinator, EngineCore, DPEngineCoreProc (2-deep batch_queue)
+    ├── core/                 # Unified hybrid BlockPool (2-tier APC), KVCacheCoordinator, Scheduler, AsyncScheduler
+    ├── engine/               # Stateful LRU DPCoordinator, EngineCore, DPEngineCoreProc (2-deep batch_queue)
     ├── executor/             # MultiprocExecutor, WorkerProc, WorkerAsyncOutputCopy, FutureWrapper
     ├── sample/               # Sampler & lossless RejectionSampler
     ├── spec_decode/          # DSparkDraftModel (dual CUDA Graphs) & DSparkProposer
@@ -103,6 +126,7 @@ dsv4_vllm/
 ```bash
 # Isolated unit & integration tests (zero upstream vllm imports)
 PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 python3 benchmarks/isolated.py tests/phase1/test_phase1_config_and_parallel.py
+PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 python3 benchmarks/isolated.py tests/phase2/test_prefix_caching.py
 PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 python3 benchmarks/isolated.py tests/phase3/test_phase3_engine_and_openai.py
 
 # 4-GPU TP2xDP2xEP4 Master-Worker + POSIX SHM + Async lockstep test
@@ -114,3 +138,4 @@ PYTHONPATH=. python3 benchmarks/run_vllm_compare.py --suite all \
             vllm-dp4-deepgemm-dspark dsv4-vllm-sm120fp4-dspark \
   --output-dir benchmarks/results/full_8x5090_compare
 ```
+
