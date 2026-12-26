@@ -33,16 +33,14 @@ Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC
 
 ## Paired 8×RTX 5090 Benchmarks vs `vLLM 0.28.0`
 
-All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Flash-0731** under identical parallel topology (`TP4 × DP2 × EP8`, FP8 KV cache, `block_size=256`, `max_model_len=9216`, `max_num_seqs=128`, `--prefill-token-budget 2048`, identical 19 CUDA Graph sizes, `failed = 0`). Chat benchmarks (`ShareGPT` and `GSM8K`) are verified to produce **0-token prompt difference** across both engines under identical DeepSeek-V4 chat template & thinking mode settings.
+All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Flash-0731** with DSpark speculative decoding (`dsv4-vllm-sm120fp4-dspark` vs `vllm-dp4-deepgemm-dspark`) under identical parallel topology (`TP4 × DP2 × EP8`, FP8 KV cache, `block_size=256`, `max_model_len=9216`, `max_num_seqs=128`, `--prefill-token-budget 2048`, identical 19 CUDA Graph sizes, `vllm_compile=False`, `failed = 0`). Chat benchmarks (`ShareGPT` and `GSM8K`) are verified to produce **0-token prompt difference** across both engines under identical DeepSeek-V4 chat template & thinking mode settings.
 
 > **Benchmark Provenance**:
-> - **ShareGPT**, **Synthetic Random (DSpark & Non-Spec)**, and **GSM8K (`max=2048` / Non-Thinking)** were measured on commit **`07898ab`** (APC OFF, `vllm_compile=False`).
-> - **Industrial Workload Profiles (APC ON)** and **GSM8K Thinking (`max=8192`)** were measured on commit **`df61759`** (5-group Hybrid APC + Stateful LRU DP routing, `vllm_compile=False`).
-> - The subsequent fill-efficiency MoE dispatch upgrade (`local_pairs / total_padded`) is verified by isolated unit tests (`tests/phase4/test_moe_fill_efficiency_dispatch.py`); the tables below reflect the exact measured `07898ab` / `df61759` runs prior to that patch.
+> - **ShareGPT** and **GSM8K (`max=2048` / Non-Thinking)** were measured on commit **`07898ab`** (APC OFF).
+> - **GSM8K Thinking (`max=8192`)** and **Industrial Workload Profiles (APC ON)** were measured on commit **`df61759`** (5-group Hybrid APC + Stateful LRU DP routing).
+> - Commit **`33b5e0c`** adds fill-efficiency MoE kernel dispatch (`local_pairs / total_padded`), verified via isolated unit tests (`tests/phase4/test_moe_fill_efficiency_dispatch.py`); the tables below reflect the exact measured `07898ab` / `df61759` runs prior to that patch.
 
-### DSpark Speculative Decoding (`dsv4-vllm-sm120fp4-dspark` vs `vllm-dp4-deepgemm-dspark`)
-
-#### Real Conversation (`ShareGPT`, `T=0.6, top_p=0.95`, `thinking=True, reasoning_effort="high"`, commit `07898ab`)
+### 1. Real Conversation (`ShareGPT`, `T=0.6, top_p=0.95`, `thinking=True, reasoning_effort="high"`, commit `07898ab`)
 
 | Workload | `vLLM 0.28.0` Out tok/s (TTFT / TPOT) | **`dsv4_vllm`** Out tok/s (TTFT / TPOT) | Gain |
 |---|---:|---:|---:|
@@ -53,44 +51,7 @@ All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Fl
 | **High-Load `QPS=32`** (`N=300`) | `1,389.6` (`2,641.6 / 131.0 ms`) | **`2,508.7`** (**`399.9 / 71.6 ms`**) | **1.81×** (`-84.9% TTFT`) |
 | **Burst `QPS=64`** (`N=300`) | `1,651.1` (`2,011.3 / 90.8 ms`) | **`2,777.9`** (**`800.9 / 80.9 ms`**) | **1.68×** (`-60.2% TTFT`) |
 
-#### Industrial Workload Profiles (`APC=ON`, `T=0.6, top_p=0.95`, `/v1/completions`, `--ignore-eos`, commit `df61759`)
-
-| Profile & Concurrency | `vLLM 0.28.0` Out tok/s (User tok/s / TTFT) | **`dsv4_vllm`** Out tok/s (User tok/s / TTFT) | Gain |
-|---|---:|---:|---:|
-| **Chat `1K/1K` `c=1`** | `189.8` (`198.2 / 231 ms`) | **`268.7`** (**`291.6 / 301 ms`**) | **1.42×** |
-| **Chat `1K/1K` `c=16`** | `1,261.6` (`101.6 / 638 ms`) | **`1,431.4`** (**`108.0 / 585 ms`**) | **1.13×** |
-| **Chat `1K/1K` `c=32`** | `2,042.7` (`80.3 / 778 ms`) | **`2,364.6`** (**`88.9 / 509 ms`**) | **1.16×** (`-34.5% TTFT`) |
-| **Chat `1K/1K` `c=64`** | `2,386.9` (`46.0 / 1,856 ms`) | **`3,501.5`** (**`68.6 / 797 ms`**) | **1.47×** (`-57.1% TTFT`) |
-| **Reasoning `1K/4K` `c=1`** | `250.8` (`254.2 / 217 ms`) | **`357.8`** (**`363.0 / 166 ms`**) | **1.43×** |
-| **Reasoning `1K/4K` `c=16`** | `1,898.6` (`128.4 / 677 ms`) | **`1,927.0`** (**`129.2 / 644 ms`**) | **1.01×** |
-| **Reasoning `1K/4K` `c=32`** | `2,843.3` (`99.5 / 995 ms`) | **`3,101.1`** (**`111.7 / 630 ms`**) | **1.09×** (`-36.7% TTFT`) |
-| **Reasoning `1K/4K` `c=64` (`N=128`)** | `2,858.6` (`52.9 / 1,729 ms`) | **`3,266.2`** (**`75.9 / 1,588 ms`**) | **1.14×** (`+43.5% user tok/s`) |
-| **Coding Agent `7K+1K/512` `c=1`** | `177.0` (`237.0 / 737 ms`) | **`208.8`** (**`279.3 / 622 ms`**) | **1.18×** (`-15.6% TTFT`) |
-| **Coding Agent `7K+1K/512` `c=16`** | `935.6` (`77.6 / 1,411 ms`) | `697.8` (`55.0 / 1,963 ms`) | `0.75×` (prefill-bound) |
-| **Coding Agent `7K+1K/512` `c=32`** | `1,362.7` (`62.7 / 2,699 ms`) | `1,170.2` (`51.7 / 3,023 ms`) | `0.86×` (prefill-bound) |
-
-> On Coding Agent (`87.5%` prefix reuse, `16:1` input/output ratio), enabling 5-group Hybrid APC speeds up `dsv4_vllm` `c=32` by **2.26×–2.37×** vs APC OFF (`516.7 → 1,170–1,227 tok/s`), while high-concurrency `c=16/32` remains prefill-step-bound (`~395 ms` vs vLLM `~280 ms` per 8K-context chunked prefill step) due to `--no-enable-tbo`, `m <= 1024` SM120-kernel fallback on 1K delta prefills, and per-layer A2A metadata sync under CPU load.
-
-#### Synthetic Throughput & Long-Context (`Random`, `/v1/completions`, `--ignore-eos`, commit `07898ab`)
-
-| Dataset / Case | `vLLM 0.28.0` Out tok/s (TPOT) | **`dsv4_vllm`** Out tok/s (TPOT) | Throughput Gain |
-|---|---:|---:|---:|
-| **Random `c=1`** (`in512/out256, T=0`) | `150.9` (`5.58 ms`) | **`267.7`** (**`3.27 ms`**) | **+77.3%** (`-41.4% TPOT`) |
-| **Random `c=16`** (`in512/out256, T=0`) | `1,010.5` (`12.78 ms`) | **`1,229.0`** (**`10.30 ms`**) | **+21.6%** (`-19.4% TPOT`) |
-| **Random `c=64`** (`in512/out256, T=0`) | `1,886.1` (`26.03 ms`) | **`2,541.7`** (**`18.18 ms`**) | **+34.8%** (`-30.2% TPOT`) |
-| **Random `c=128`** (`in512/out256, T=0`) | `1,882.8` (`54.77 ms`) | **`2,926.2`** (**`37.71 ms`**) | **+55.4%** (`-31.1% TPOT`) |
-| **Random LongCtx `c=32`** (`in4096/out256`) | `649.9` (`34.38 ms`) | **`778.3`** (**`27.80 ms`**) | **+19.8%** (`-19.1% TPOT`) |
-| **Random Stochastic `c=16`** (`T=0.6, in512/out256`) | `865.2` (`14.97 ms`) | **`1,188.0`** (**`11.48 ms`**) | **+37.3%** (`-23.3% TPOT`) |
-
-### Non-Speculative (`dsv4-vllm-sm120fp4` vs `vllm-dp4-deepgemm`, `/v1/completions`, commit `07898ab`)
-
-| Dataset / Case | `vLLM 0.28.0` Out tok/s (TPOT) | **`dsv4_vllm`** Out tok/s (TPOT) | Throughput Gain |
-|---|---:|---:|---:|
-| **Random `c=1 / 16 / 64 / 128`** (`in512/out256, T=0`) | `78.0 / 729.6 / 1,802.1 / 2,683.8` | **`92.4 / 1,001.3 / 2,062.4 / 3,099.4`** | **+18.5% / +37.2% / +14.4% / +15.5%** |
-| **Random LongCtx `c=32`** (`in4096/out256`) | `611.3` (`39.41 ms`) | **`709.6`** (**`34.36 ms`**) | **+16.1%** (`-12.8% TPOT`) |
-| **Random Stochastic `c=16`** (`T=0.6, in512/out256`) | `779.2` (`18.24 ms`) | **`983.2`** (**`14.66 ms`**) | **+26.2%** (`-19.6% TPOT`) |
-
-### Full GSM8K Accuracy & Throughput Parity (`N = 1,319`, `TP4 × DP2 × EP8`, `DSpark=ON`, `c=64`, Greedy)
+### 2. Full GSM8K Accuracy & Throughput Parity (`N = 1,319`, `TP4 × DP2 × EP8`, `DSpark=ON`, `c=64`, Greedy)
 
 | Mode | Engine | Prompt Tokens | Strict Match | Flexible Extract | Agreement | End-to-End Throughput | Speedup |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -100,6 +61,24 @@ All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Fl
 | **Thinking** (`effort=high`, `max=2048`, `07898ab`) | **`dsv4_vllm`** (DSpark) | **`231,734`** | **`94.39%`** | **`94.84%`** | **`96.44%`** | **`3,361.1 tok/s`** (`176.0 s`) | **`1.99×`** |
 | **Non-Thinking** (`thinking=False`, `max=512`, `07898ab`) | `vLLM 0.28.0` (DSpark) | `127,533` | `96.82%` | `96.89%` | — | `1,404.2 tok/s` (`126.5 s`) | `1.00×` |
 | **Non-Thinking** (`thinking=False`, `max=512`, `07898ab`) | **`dsv4_vllm`** (DSpark) | **`127,533`** | **`96.66%`** | **`96.82%`** | **`98.71%`** | **`2,710.4 tok/s`** (`65.3 s`) | **`1.93×`** |
+
+### 3. Industrial Workload Profiles (`APC=ON`, `T=0.6, top_p=0.95`, `/v1/completions`, `--ignore-eos`, commit `df61759`)
+
+| Profile & Concurrency | `vLLM 0.28.0` Out tok/s (User tok/s / TTFT) | **`dsv4_vllm`** Out tok/s (User tok/s / TTFT) | Gain |
+|---|---:|---:|---:|
+| **Chat `1K/1K` `c=1`** (`N=4`) | `189.8` (`198.2 / 231 ms`) | **`268.7`** (**`291.6 / 301 ms`**) | **1.42×** |
+| **Chat `1K/1K` `c=16`** (`N=32`) | `1,261.6` (`101.6 / 638 ms`) | **`1,431.4`** (**`108.0 / 585 ms`**) | **1.13×** |
+| **Chat `1K/1K` `c=32`** (`N=64`) | `2,042.7` (`80.3 / 778 ms`) | **`2,364.6`** (**`88.9 / 509 ms`**) | **1.16×** (`-34.5% TTFT`) |
+| **Chat `1K/1K` `c=64`** (`N=128`) | `2,386.9` (`46.0 / 1,856 ms`) | **`3,501.5`** (**`68.6 / 797 ms`**) | **1.47×** (`-57.1% TTFT`) |
+| **Reasoning `1K/4K` `c=1`** (`N=2`) | `250.8` (`254.2 / 217 ms`) | **`357.8`** (**`363.0 / 166 ms`**) | **1.43×** |
+| **Reasoning `1K/4K` `c=16`** (`N=32`) | `1,898.6` (`128.4 / 677 ms`) | **`1,927.0`** (**`129.2 / 644 ms`**) | **1.01×** |
+| **Reasoning `1K/4K` `c=32`** (`N=64`) | `2,843.3` (`99.5 / 995 ms`) | **`3,101.1`** (**`111.7 / 630 ms`**) | **1.09×** (`-36.7% TTFT`) |
+| **Reasoning `1K/4K` `c=64`** (`N=128`) | `2,858.6` (`52.9 / 1,729 ms`) | **`3,266.2`** (**`75.9 / 1,588 ms`**) | **1.14×** (`+43.5% user tok/s`) |
+| **Coding Agent `7K+1K/512` `c=1`** (`N=8`) | `177.0` (`237.0 / 737 ms`) | **`208.8`** (**`279.3 / 622 ms`**) | **1.18×** (`-15.6% TTFT`) |
+| **Coding Agent `7K+1K/512` `c=16`** (`N=48`) | `935.6` (`77.6 / 1,411 ms`) | `697.8` (`55.0 / 1,963 ms`) | `0.75×` (prefill-bound) |
+| **Coding Agent `7K+1K/512` `c=32`** (`N=64`) | `1,362.7` (`62.7 / 2,699 ms`) | `1,170.2` (`51.7 / 3,023 ms`) | `0.86×` (prefill-bound) |
+
+> On Coding Agent (`87.5%` prefix reuse, `16:1` input/output ratio), enabling 5-group Hybrid APC speeds up `dsv4_vllm` `c=32` by **2.26×–2.37×** vs APC OFF (`516.7 → 1,170–1,227 tok/s`), while high-concurrency `c=16/32` remains prefill-step-bound (`~395 ms` vs vLLM `~280 ms` per 8K-context chunked prefill step) due to `--no-enable-tbo`, the pre-`33b5e0c` `m <= 1024` SM120-kernel fallback on 1K delta prefills, and per-layer A2A metadata sync under CPU load.
 
 ---
 
@@ -141,8 +120,7 @@ PYTHONPATH=. CUDA_VISIBLE_DEVICES=0,1,2,3 python3 benchmarks/isolated.py tests/p
 
 # Paired 8xRTX 5090 benchmark against vLLM 0.28.0
 PYTHONPATH=. python3 benchmarks/run_vllm_compare.py --suite all \
-  --targets vllm-dp4-deepgemm dsv4-vllm-sm120fp4 \
-            vllm-dp4-deepgemm-dspark dsv4-vllm-sm120fp4-dspark \
+  --targets vllm-dp4-deepgemm-dspark dsv4-vllm-sm120fp4-dspark \
   --output-dir benchmarks/results/full_8x5090_compare
 ```
 
