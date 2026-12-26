@@ -15,6 +15,8 @@ Key features:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import argparse
 import json
 import multiprocessing
@@ -120,14 +122,28 @@ def _pick_replica(
     serial: int,
     prefill_rem: list[int] | None = None,
     *,
-    preferred_rank: int | None = None,
+    warm_ranks: set[int] | None = None,
     max_imbalance: int = 4,
+    dspark_max_batch: int = 0,
 ) -> int:
     if len(counts) == 1:
         return 0
-    if preferred_rank is not None and 0 <= preferred_rank < len(counts):
-        if counts[preferred_rank] <= min(counts) + max_imbalance:
-            return preferred_rank
+    lo_count = min(counts)
+    if warm_ranks:
+        eligible = [
+            r for r in warm_ranks
+            if 0 <= r < len(counts)
+            and counts[r] <= lo_count + max_imbalance
+            and not (
+                dspark_max_batch > 0
+                and counts[r] >= dspark_max_batch
+                and lo_count < dspark_max_batch
+            )
+        ]
+        if eligible:
+            if prefill_rem is not None:
+                return min(eligible, key=lambda r: (counts[r], prefill_rem[r], r))
+            return min(eligible, key=lambda r: (counts[r], r))
     if prefill_rem is not None:
         best_score = min((counts[i], prefill_rem[i]) for i in range(len(counts)))
         cands = [
@@ -136,8 +152,7 @@ def _pick_replica(
         if len(cands) == 1:
             return cands[0]
         return cands[serial % len(cands)]
-    lo = min(counts)
-    cands = [i for i, c in enumerate(counts) if c == lo]
+    cands = [i for i, c in enumerate(counts) if c == lo_count]
     return cands[serial % len(cands)]
 
 
@@ -355,6 +370,16 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
 
         r0_active = [0] * dp_size
         r0_prefill_rem = [0] * dp_size
+        # Stateful LRU prefix-affinity table: 256-token prefix -> set of DP ranks holding it.
+        # Unseen prefixes use strict least-loaded balance; seen prefixes prefer warm ranks
+        # without crossing `max_imbalance` or `dspark_max_batch` cliffs.
+        prefix_to_ranks: OrderedDict[tuple[int, ...], set[int]] = OrderedDict()
+        max_tracked_prefixes = 4096
+        dspark_mb = (
+            vllm_cfg.speculative_config.max_batch_per_replica
+            if vllm_cfg.speculative_config.method == "dspark"
+            else 0
+        )
         r0_req_prefill: dict[str, int] = {}
         r0_owners: dict[str, int] = {}
         serial = 0
@@ -392,16 +417,32 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                     kind = cmd[0]
                     if kind == "add":
                         _, req_id, token_ids, max_tokens, skw = cmd
-                        pref_rank = None
+                        prefix_key = None
+                        warm_ranks = None
                         if (
                             vllm_cfg.cache_config.enable_prefix_caching
                             and dp_size > 1
                             and len(token_ids) >= 256
                         ):
-                            pref_rank = hash(tuple(token_ids[:256])) % dp_size
+                            prefix_key = tuple(token_ids[:256])
+                            warm_ranks = prefix_to_ranks.get(prefix_key)
+                            if warm_ranks is not None:
+                                prefix_to_ranks.move_to_end(prefix_key)
                         target_rep = _pick_replica(
-                            r0_active, serial, r0_prefill_rem, preferred_rank=pref_rank
+                            r0_active,
+                            serial,
+                            r0_prefill_rem,
+                            warm_ranks=warm_ranks,
+                            dspark_max_batch=dspark_mb,
                         )
+                        if prefix_key is not None:
+                            ranks = prefix_to_ranks.get(prefix_key)
+                            if ranks is None:
+                                if len(prefix_to_ranks) >= max_tracked_prefixes:
+                                    prefix_to_ranks.popitem(last=False)
+                                prefix_to_ranks[prefix_key] = {target_rep}
+                            else:
+                                ranks.add(target_rep)
                         serial += 1
                         r0_active[target_rep] += 1
                         plen = len(token_ids)
