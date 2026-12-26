@@ -77,6 +77,7 @@ class FusedMoEModularKernel:
                 prep.topk_ids,
                 out_dtype=prep.out_dtype,
                 precomputed_total_padded=prep.precomputed_total_padded,
+                precomputed_local_pairs=prep.precomputed_local_pairs,
             )
         else:
             assert prep.hidden_states is not None

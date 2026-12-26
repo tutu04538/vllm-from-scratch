@@ -20,6 +20,7 @@ class PrepareResult:
     out_dtype: torch.dtype
     combine_ctx: Any = None
     precomputed_total_padded: int | None = None
+    precomputed_local_pairs: int | None = None
 
 
 class FusedMoEPrepareAndFinalize(ABC):

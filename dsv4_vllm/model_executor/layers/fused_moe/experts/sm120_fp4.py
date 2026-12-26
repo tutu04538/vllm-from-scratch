@@ -309,6 +309,34 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         ops.dg_unpermute_bf16(mm2, sorted_ids, topk_weights, out, total_padded, r, k)
         return out
 
+    def _should_use_prefill_deepgemm(
+        self,
+        m: int,
+        k: int,
+        *,
+        precomputed_total_padded: int | None = None,
+        precomputed_local_pairs: int | None = None,
+        is_capturing: bool = False,
+    ) -> bool:
+        """Select DeepGEMM (M=128) vs SM120 (M=16) by physical 128-row fill efficiency.
+
+        - Inside CUDA Graph capture: always use static-shape SM120 M=16 kernel.
+        - Filtered All2All path (exact `local_pairs` & `total_padded` available at 0 extra sync):
+          use DeepGEMM when total local work >= 512 routed pairs AND true 128-row fill ratio
+          `local_pairs / total_padded >= 0.25` (avg >= 32 valid rows per active expert).
+        - Unfiltered AgRs / single-GPU fallback: use DeepGEMM when expected rows/expert
+          `m * k / num_experts > 32` (equivalent to `m > 1024` for 256 experts, top_k=8).
+        """
+        if is_capturing or m == 0:
+            return False
+        if precomputed_local_pairs is not None and precomputed_total_padded is not None:
+            return (
+                precomputed_total_padded > 0
+                and precomputed_local_pairs >= 512
+                and (precomputed_local_pairs / precomputed_total_padded) >= 0.25
+            )
+        return (m * k) > (32 * self.moe_config.num_experts)
+
     def apply_fp8(
         self,
         a_q: torch.Tensor,
@@ -318,13 +346,21 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         *,
         out_dtype: torch.dtype = torch.bfloat16,
         precomputed_total_padded: int | None = None,
+        precomputed_local_pairs: int | None = None,
     ) -> torch.Tensor:
         m = a_q.size(0)
         if m == 0:
             return torch.empty((0, a_q.size(1)), dtype=out_dtype, device=self.device)
+        if precomputed_total_padded == 0:
+            return torch.zeros((m, a_q.size(1)), dtype=out_dtype, device=self.device)
         out = torch.empty((m, a_q.size(1)), dtype=out_dtype, device=self.device)
-        # Use DeepGEMM only in Prefill (M > 1024 and outside CUDA Graph capture)
-        if m > 1024 and not torch.cuda.is_current_stream_capturing():
+        if self._should_use_prefill_deepgemm(
+            m,
+            topk_ids.size(1),
+            precomputed_total_padded=precomputed_total_padded,
+            precomputed_local_pairs=precomputed_local_pairs,
+            is_capturing=torch.cuda.is_current_stream_capturing(),
+        ):
             return self._apply_prefill_deepgemm(
                 a_q,
                 a_sf,

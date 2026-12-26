@@ -91,14 +91,17 @@ class PrefillFP8All2AllPrepareFinalize(FusedMoEPrepareAndFinalize):
         s_tot = sum(send_splits)
         r_tot = sum(recv_splits)
 
-        # Exact 128-aligned total_padded for DeepGEMM precomputed on CPU -> eliminates num_padded_t.item()!
+        # Exact 128-aligned total_padded & valid local_pairs for DeepGEMM precomputed on CPU
+        # -> eliminates num_padded_t.item() AND enables exact fill-efficiency kernel dispatch!
         total_padded = 0
+        local_pairs = 0
         for le in range(experts_per_rank):
             c_e = 0
             off = 1 + le
             for r in range(ep_size):
                 c_e += recv_flat[r * meta_cols + off]
             if c_e > 0:
+                local_pairs += c_e
                 total_padded += ((c_e + 127) // 128) * 128
 
         # 3) Fused gather-pack directly into send_buf (eliminates intermediate packed_loc copy!)
@@ -140,6 +143,7 @@ class PrefillFP8All2AllPrepareFinalize(FusedMoEPrepareAndFinalize):
             out_dtype=x.dtype,
             combine_ctx=(m_loc, h, s_tot, send_splits, recv_splits, send_tok_idx.clone(), x.dtype),
             precomputed_total_padded=total_padded,
+            precomputed_local_pairs=local_pairs,
         )
 
     def finalize(self, local_out: torch.Tensor, combine_ctx: Any) -> torch.Tensor:
