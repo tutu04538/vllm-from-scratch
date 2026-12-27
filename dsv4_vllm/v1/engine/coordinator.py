@@ -156,6 +156,25 @@ def _pick_replica(
     return cands[serial % len(cands)]
 
 
+def _ranks_to_wake_after_batch(
+    dp_size: int,
+    added_ranks: set[int],
+    wave_active: bool,
+    r0_active: list[int],
+) -> tuple[bool, list[int]]:
+    """Return `(new_wave_active, wake_ranks)` after dispatching all `add`s in a batch.
+
+    Calling this AFTER the `for cmd in raw_cmds:` loop guarantees that coalesced Step-0
+    requests (e.g. `[req0 -> DP0, req1 -> DP1]`) wake both replicas via real `add`
+    commands instead of racing a `start_wave` ahead of `req1`.
+    """
+    if not added_ranks:
+        return wave_active, []
+    if not wave_active or any(c == 0 for c in r0_active):
+        return True, [r for r in range(dp_size) if r not in added_ranks]
+    return wave_active, []
+
+
 def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
     single = args.single_gpu
     tp = 1 if single else 4
@@ -413,6 +432,7 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                         if more:
                             raw_cmds.extend(more)
 
+                added_ranks: set[int] = set()
                 for cmd in raw_cmds:
                     kind = cmd[0]
                     if kind == "add":
@@ -450,12 +470,7 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                         r0_req_prefill[req_id] = plen
                         r0_owners[req_id] = target_rep
                         _send_dp(target_rep, ("add", req_id, token_ids, max_tokens, skw))
-                        # Wake peer DP replica if idle (race-free via wave ID).
-                        if not wave_active or any(c == 0 for c in r0_active):
-                            wave_active = True
-                            for other in range(dp_size):
-                                if other != target_rep:
-                                    _send_dp(other, ("start_wave", current_wave))
+                        added_ranks.add(target_rep)
                     elif kind == "cancel":
                         _, req_id = cmd
                         target_rep = r0_owners.pop(req_id, None)
@@ -467,6 +482,14 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                             _send_dp(target_rep, ("cancel", req_id))
                     elif kind == "stop":
                         stop = True
+
+                # Wake still-idle peer DP replicas AFTER dispatching all `add` commands
+                # in this batch so Step 0 never races `start_wave` ahead of a coalesced `add`.
+                wave_active, wake_ranks = _ranks_to_wake_after_batch(
+                    dp_size, added_ranks, wave_active, r0_active
+                )
+                for other in wake_ranks:
+                    _send_dp(other, ("start_wave", current_wave))
 
             # 2) Drain token events & wave completions from DPEngineCoreProcs.
             if dp_out_sock in polled:
