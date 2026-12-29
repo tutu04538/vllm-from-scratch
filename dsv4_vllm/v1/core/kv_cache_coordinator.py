@@ -279,11 +279,13 @@ class HybridKVCacheCoordinator:
         request: Request,
         num_new_tokens: int,
         *,
+        num_new_computed_tokens: int = 0,
         new_computed_blocks: KVCacheBlocks | None = None,
         reserve_full_history: bool = False,
     ) -> KVCacheBlocks | None:
         req_id = request.request_id
-        end_pos = request.num_computed_tokens + num_new_tokens
+        total_computed = request.num_computed_tokens + num_new_computed_tokens
+        end_pos = total_computed + num_new_tokens
         fit_pos = max(end_pos, request.num_tokens) if reserve_full_history else None
 
         # Mirror upstream vLLM `KVCacheManager.allocate_slots`:
@@ -293,7 +295,7 @@ class HybridKVCacheCoordinator:
         # prematurely evicted.
         self.remove_skipped_blocks(
             req_id,
-            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+            max(0, total_computed - request.num_in_flight_tokens),
         )
 
         if new_computed_blocks is not None:
@@ -319,7 +321,7 @@ class HybridKVCacheCoordinator:
 
             # CRITICAL: touch() cached blocks FIRST so `get_new_blocks()` cannot evict them!
             self.block_pool.touch(to_touch)
-            hit_m = request.num_computed_tokens // FULL_HISTORY_BLOCK_SIZE
+            hit_m = total_computed // FULL_HISTORY_BLOCK_SIZE
             first_retained_by_gid = (
                 max(0, 4 * hit_m - 2),   # swa_lo
                 max(0, 4 * hit_m - 2),   # swa_hi
@@ -439,12 +441,14 @@ class KVCacheManager:
         request: Request,
         num_new_tokens: int,
         *,
+        num_new_computed_tokens: int = 0,
         new_computed_blocks: KVCacheBlocks | None = None,
         reserve_full_history: bool = False,
     ) -> KVCacheBlocks | None:
         return self.coordinator.allocate_slots(
             request,
             num_new_tokens,
+            num_new_computed_tokens=num_new_computed_tokens,
             new_computed_blocks=new_computed_blocks,
             reserve_full_history=reserve_full_history,
         )

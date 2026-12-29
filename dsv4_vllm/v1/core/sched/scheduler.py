@@ -57,14 +57,13 @@ class Scheduler:
         self.finished_req_ids: set[str] = set()
         self.num_preemptions = 0
         self._last_block_ids: dict[str, tuple[tuple[int, ...], ...]] = {}
-        self._deferred_kv_free: list[str] = []
 
     def has_unfinished_requests(self) -> bool:
         return bool(self.requests)
 
     def has_requests(self) -> bool:
         """True if any unfinished request OR pending worker cleanup exists."""
-        return bool(self.requests or self.finished_req_ids or self._deferred_kv_free)
+        return bool(self.requests or self.finished_req_ids)
 
     def add_request(self, request: Request) -> None:
         if request.request_id in self.requests:
@@ -77,8 +76,6 @@ class Scheduler:
         self,
         request_ids: list[str],
         status: RequestStatus,
-        *,
-        defer_kv_free: bool = False,
     ) -> list[str]:
         removed: list[str] = []
         for req_id in request_ids:
@@ -91,26 +88,14 @@ class Scheduler:
                 self.running.remove(req)
             elif req in self.waiting:
                 self.waiting.remove(req)
-            # Mirror upstream vLLM: notify Worker immediately via `finished_req_ids`
-            # so Worker `RequestState` slots stay in exact 1:1 lockstep with `self.running`
-            # (stream-ordered on `main_stream`), decoupled from delayed KV block freeing.
+            # Single-stream FIFO on `main_stream` orders any in-flight step strictly
+            # ahead of future steps reusing these KV blocks or Worker slots (exact
+            # mirror of upstream vLLM with `defer_block_free=False`).
+            self.kv_cache_manager.free(req_id)
             self._last_block_ids.pop(req_id, None)
             self.finished_req_ids.add(req_id)
-            if defer_kv_free:
-                self._deferred_kv_free.append(req_id)
-            else:
-                self.kv_cache_manager.free(req_id)
             removed.append(req_id)
         return removed
-
-    def flush_deferred_kv_free(self) -> list[str]:
-        if not self._deferred_kv_free:
-            return []
-        freed = list(self._deferred_kv_free)
-        self._deferred_kv_free.clear()
-        for rid in freed:
-            self.kv_cache_manager.free(rid)
-        return freed
 
     def update_draft_token_ids(self, draft_token_ids: dict[str, list[int]]) -> None:
         """Populate concrete draft tokens in sync mode (async mode uses [-1]*K placeholders)."""
@@ -127,8 +112,10 @@ class Scheduler:
             )
             req.spec_token_ids = list(drafts[:limit])
 
-    def _compute_base_tokens(self, req: Request, token_budget: int) -> int:
-        start = req.num_computed_tokens
+    def _compute_base_tokens(
+        self, req: Request, token_budget: int, *, num_new_computed_tokens: int = 0
+    ) -> int:
+        start = req.num_computed_tokens + num_new_computed_tokens
         pending = req.num_tokens + req.num_output_placeholders - start
         return min(pending, token_budget, self.max_model_len - 1 - start)
 
@@ -246,26 +233,24 @@ class Scheduler:
                 computed_blocks, num_hit_tokens = self.kv_cache_manager.get_computed_blocks(
                     req, max_hit_tokens=max(0, req.num_tokens - min_uncached)
                 )
-                if num_hit_tokens > 0:
-                    req.num_computed_tokens = num_hit_tokens
-
-            count = self._compute_base_tokens(req, token_budget)
+            count = self._compute_base_tokens(
+                req, token_budget, num_new_computed_tokens=num_hit_tokens
+            )
             if count <= 0:
-                if num_hit_tokens > 0:
-                    req.num_computed_tokens = 0
                 break
             if (
                 self.kv_cache_manager.allocate_slots(
                     req,
                     count,
+                    num_new_computed_tokens=num_hit_tokens,
                     new_computed_blocks=computed_blocks,
                     reserve_full_history=self.reserve_full_isl,
                 )
                 is None
             ):
-                if num_hit_tokens > 0:
-                    req.num_computed_tokens = 0
                 break
+            if num_hit_tokens > 0:
+                req.num_computed_tokens = num_hit_tokens
             self.waiting.popleft()
             req.status = RequestStatus.RUNNING
             self.running.append(req)
@@ -316,17 +301,13 @@ class Scheduler:
 
         Exact 1:1 mirror of upstream `vllm/v1/core/sched/scheduler.py`.
         """
-        spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         for req_id, count in scheduler_output.num_scheduled_tokens.items():
             req = self.requests[req_id]
             req.num_computed_tokens += count
             req.num_in_flight_tokens += count
-            target = (
-                req.num_tokens
-                + req.num_output_placeholders
-                + len(spec_decode_tokens.get(req_id, ()))
+            req.is_prefill_chunk = req.num_computed_tokens < (
+                req.num_tokens + req.num_output_placeholders
             )
-            req.is_prefill_chunk = req.num_computed_tokens < target
 
     def _update_request_with_output(
         self,
@@ -371,8 +352,6 @@ class Scheduler:
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
-        *,
-        defer_kv_free: bool = False,
     ) -> list[RequestOutputDelta]:
         deltas: list[RequestOutputDelta] = []
         to_finish: list[tuple[str, RequestStatus]] = []
@@ -420,5 +399,5 @@ class Scheduler:
             self.update_draft_token_ids(model_runner_output.draft_token_ids)
 
         for req_id, status in to_finish:
-            self.finish_requests([req_id], status, defer_kv_free=defer_kv_free)
+            self.finish_requests([req_id], status)
         return deltas

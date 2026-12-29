@@ -196,11 +196,7 @@ class EngineCore:
         self.scheduler.add_request(req)
 
     def abort_request(self, req_id: str) -> None:
-        self.scheduler.finish_requests(
-            [req_id],
-            RequestStatus.FINISHED_ABORTED,
-            defer_kv_free=bool(self.batch_queue),
-        )
+        self.scheduler.finish_requests([req_id], RequestStatus.FINISHED_ABORTED)
 
     def _deltas_to_events(
         self, deltas: list[RequestOutputDelta]
@@ -303,14 +299,7 @@ class EngineCore:
         if hasattr(model_output, "get_output"):
             model_output = model_output.get_output()
 
-        # Any deferred KV frees from the prior step are now safe to release,
-        # while newly finished reqs defer KV free by 1 step if another batch is in flight.
-        self.scheduler.flush_deferred_kv_free()
-        deltas = self.scheduler.update_from_output(
-            scheduler_output, model_output, defer_kv_free=bool(batch_queue)
-        )
-        if not batch_queue:
-            self.scheduler.flush_deferred_kv_free()
+        deltas = self.scheduler.update_from_output(scheduler_output, model_output)
         return self._deltas_to_events(deltas), worker_synced
 
     def step(
@@ -339,12 +328,8 @@ class EngineCore:
                 raise RuntimeError("sample_tokens returned None during drain")
             if hasattr(model_output, "get_output"):
                 model_output = model_output.get_output()
-            self.scheduler.flush_deferred_kv_free()
-            deltas = self.scheduler.update_from_output(
-                scheduler_output, model_output, defer_kv_free=bool(self.batch_queue)
-            )
+            deltas = self.scheduler.update_from_output(scheduler_output, model_output)
             events.extend(self._deltas_to_events(deltas))
-        self.scheduler.flush_deferred_kv_free()
         return events
 
     def execute_dummy_batch(self, non_block: bool = False) -> Any:
@@ -723,7 +708,6 @@ class DPEngineCoreProc(EngineCoreProc):
                 if self._pending_dummy is not None:
                     self._pending_dummy.result()
                     self._pending_dummy = None
-                self.scheduler.flush_deferred_kv_free()
                 if self.dp_rank == 0:
                     self._send_output(("wave_complete", self.current_wave))
                 self.current_wave += 1
