@@ -289,9 +289,29 @@ def test_async_preemption_stale_drain_and_decode_boundary_cache() -> None:
     r.reset_for_preemption()
     sched.waiting.appendleft(r)
     assert r.num_in_flight_tokens == 1 and r.num_stale_output_tokens == 1
+
+    # Resume gate: while stale output is still in flight, `r_dec` MUST NOT be resumed,
+    # while an unrelated waiting request behind it can still be admitted cleanly!
+    r_other = Request("r_other", [11, 12, 13, 14], SamplingParams(max_tokens=2, ignore_eos=True))
+    sched.add_request(r_other)
+    o_gated = sched.schedule()
+    assert "r_dec" not in o_gated.num_scheduled_tokens, "Resume gate failed: resumed while stale > 0!"
+    assert "r_other" in o_gated.num_scheduled_tokens
+    assert r.status == RequestStatus.PREEMPTED and sched.waiting[0] is r
+    sched.update_from_output(o_gated, ModelRunnerOutput(["r_other"], {"r_other": 0}, [[88]]))
+    sched.finish_requests(["r_other"], RequestStatus.FINISHED_ABORTED)
+
+    # Drain stale output: delivers token 703 to all_token_ids and opens the resume gate!
     sched.update_from_output(o4, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[703]]))
     assert r.num_in_flight_tokens == 0 and r.num_stale_output_tokens == 0
     assert r.num_computed_tokens == 0 and r.num_output_placeholders == 0
+    assert r.all_token_ids[-1] == 703
+
+    # Now `r_dec` resumes cleanly on the next schedule() with the delivered token 703 included!
+    o_resumed = sched.schedule()
+    assert "r_dec" in o_resumed.num_scheduled_tokens
+    assert "r_dec" in o_resumed.scheduled_cached_reqs.resumed_from_preemption
+    sched.update_from_output(o_resumed, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[704]]))
     sched.finish_requests(["r_dec"], RequestStatus.FINISHED_ABORTED)
     assert kv.num_free_blocks() == 1999
     print("[PASS] test_async_preemption_stale_drain_and_decode_boundary_cache")

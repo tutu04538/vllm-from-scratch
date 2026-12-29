@@ -222,6 +222,7 @@ class Scheduler:
         preempted_waiting = sum(
             1 for r in self.waiting if r.status == RequestStatus.PREEMPTED
         )
+        skipped_waiting: list[Request] = []
         while (
             admit_waiting
             and self.waiting
@@ -230,6 +231,13 @@ class Scheduler:
             and not preempted_ids
         ):
             req = self.waiting[0]
+            # Mirror upstream vLLM `Scheduler.schedule()` resume gate (deliver mode):
+            # Do not resume a preempted request while deliverable stale outputs are
+            # still in flight on GPU, or we would resample a position those outputs
+            # will later deliver.
+            if req.num_stale_output_tokens > 0:
+                skipped_waiting.append(self.waiting.popleft())
+                continue
             was_preempted = req.status == RequestStatus.PREEMPTED
             if (
                 not was_preempted
@@ -287,6 +295,10 @@ class Scheduler:
             )
             num_scheduled_tokens[req_id] = count
             token_budget -= count
+
+        if skipped_waiting:
+            for skipped_req in reversed(skipped_waiting):
+                self.waiting.appendleft(skipped_req)
 
         finished = self.finished_req_ids
         self.finished_req_ids = set()
