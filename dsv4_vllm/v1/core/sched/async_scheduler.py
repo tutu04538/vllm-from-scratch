@@ -59,6 +59,7 @@ class AsyncScheduler(Scheduler):
         *,
         is_stale: bool = False,
     ) -> tuple[list[int], RequestStatus | None]:
+        status_before_update = req.status
         committed, finish_status = super()._update_request_with_output(
             req, new_token_ids, num_spec, is_stale=is_stale
         )
@@ -67,4 +68,16 @@ class AsyncScheduler(Scheduler):
             # (accepted tokens appended + rejected tokens subtracted from num_computed_tokens).
             resolved = self.num_sampled_tokens_per_step + num_spec
             req.num_output_placeholders = max(0, req.num_output_placeholders - resolved)
+            assert req.num_output_placeholders >= 0
+
+        # Mirror upstream vLLM `AsyncScheduler._update_request_with_output`:
+        # Cache newly finalized decode blocks once real tokens replace placeholders.
+        if (
+            not is_stale
+            and status_before_update == RequestStatus.RUNNING
+            and self.kv_cache_manager.enable_caching
+        ):
+            self.kv_cache_manager.cache_blocks(
+                req, max(0, req.num_computed_tokens - req.num_output_placeholders)
+            )
         return committed, finish_status

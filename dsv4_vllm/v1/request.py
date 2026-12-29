@@ -46,6 +46,8 @@ class Request:
 
         self.status = RequestStatus.WAITING
         self.num_computed_tokens = 0
+        self.num_in_flight_tokens = 0
+        self.num_stale_output_tokens = 0
         self.num_output_placeholders = 0
         self.is_prefill_chunk = False
         self.spec_token_ids: list[int] = []
@@ -95,5 +97,8 @@ class Request:
         self.status = RequestStatus.PREEMPTED
         self.num_computed_tokens = 0
         self.num_output_placeholders = 0
+        # Mirror upstream vLLM `Scheduler._preempt_request`: preserve `num_in_flight_tokens`
+        # so in-flight GPU steps drain both counters in lockstep inside `update_from_output`.
+        self.num_stale_output_tokens = self.num_in_flight_tokens
         self.is_prefill_chunk = False
         self.spec_token_ids = []

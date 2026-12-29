@@ -286,6 +286,16 @@ class HybridKVCacheCoordinator:
         end_pos = request.num_computed_tokens + num_new_tokens
         fit_pos = max(end_pos, request.num_tokens) if reserve_full_history else None
 
+        # Mirror upstream vLLM `KVCacheManager.allocate_slots`:
+        # Recycle out-of-window blocks on the strictly processed-token basis BEFORE
+        # checking free capacity and allocating new blocks, so blocks read by any
+        # in-flight step (including chunked prefill chunks or spec tokens) are never
+        # prematurely evicted.
+        self.remove_skipped_blocks(
+            req_id,
+            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+        )
+
         if new_computed_blocks is not None:
             evictable_ids: set[int] = set()
             to_touch: list[KVCacheBlock] = []
@@ -334,6 +344,14 @@ class HybridKVCacheCoordinator:
 
         for m in self.single_type_managers:
             m.allocate_new_blocks(req_id, end_pos)
+
+        # Mirror upstream vLLM `KVCacheManager.allocate_slots`:
+        # Register completed prefix blocks immediately upon allocation, capped at
+        # `request.num_tokens` so speculative placeholders / unverified drafts are
+        # never cached before verification.
+        if self.block_pool.enable_caching:
+            self.cache_blocks(request, min(end_pos, request.num_tokens))
+
         return self.get_blocks(req_id)
 
     def remove_skipped_blocks(self, request_id: str, committed_pos: int) -> bool:

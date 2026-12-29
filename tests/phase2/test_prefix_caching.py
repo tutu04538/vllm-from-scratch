@@ -174,8 +174,133 @@ def test_hybrid_apc_lru_eviction_and_evictable_hit_guard() -> None:
     print("[PASS] test_hybrid_apc_lru_eviction_and_evictable_hit_guard")
 
 
+def test_async_2deep_chunked_prefill_7k_agent_hit_and_in_flight_safety() -> None:
+    """Exact 2-deep AsyncScheduler pipeline on 7,168+1,024 Coding Agent prompt (budget=2048).
+
+    Verifies upstream-aligned `num_in_flight_tokens` + `allocate_slots` eviction/caching:
+    - In-flight chunk's SWA/C4 blocks are NEVER prematurely evicted before that chunk retires.
+    - All 256-token boundaries—including non-2048-aligned `H=7168` (m=28)—are cached intact.
+    - A follow-up `7168+1024` request hits ALL 7,168 tokens (delta = 1,024, not 2,048!).
+    - `num_in_flight_tokens` returns cleanly to 0 with zero block leaks.
+    """
+    kv = KVCacheManager(
+        num_gpu_blocks=3000,
+        max_model_len=9216,
+        max_num_seqs=16,
+        max_num_batched_tokens=2048,
+        enable_caching=True,
+    )
+    sched = AsyncScheduler(
+        SchedulerConfig(max_num_seqs=16, max_num_batched_tokens=2048, async_scheduling=True),
+        kv,
+        max_model_len=9216,
+    )
+
+    prefix = [100 + (i % 997) for i in range(7168)]
+    r1 = Request("r1", prefix + [5000 + i for i in range(1024)], SamplingParams(max_tokens=4, ignore_eos=True))
+    sched.add_request(r1)
+
+    pending: list[tuple] = []
+    # 4 prefill chunks (0..8192) + 3 decode steps under 2-deep async overlap
+    for step in range(7):
+        so = sched.schedule()
+        has_sample = [rid for rid in so.num_scheduled_tokens if not sched.requests[rid].is_prefill_chunk]
+        # Verify Step 2 (Chunk 1: 2048..4095) still holds all Chunk-0 SWA blocks while Chunk 0 is in flight!
+        if step == 1:
+            assert r1.num_in_flight_tokens == 4096
+            blks_step2 = kv.get_block_ids("r1")
+            assert blks_step2[0][0] != 0, "Chunk 0 SWA block evicted while Chunk 0 still in flight!"
+        pending.append((so, has_sample))
+        if len(pending) == 2:
+            prev_so, prev_sample = pending.pop(0)
+            mro = ModelRunnerOutput(
+                req_ids=prev_sample,
+                req_id_to_index={r: i for i, r in enumerate(prev_sample)},
+                sampled_token_ids=[[42] for _ in prev_sample],
+            )
+            sched.update_from_output(prev_so, mro, defer_kv_free=bool(pending))
+            sched.flush_deferred_kv_free()
+
+    while pending:
+        prev_so, prev_sample = pending.pop(0)
+        mro = ModelRunnerOutput(
+            req_ids=prev_sample,
+            req_id_to_index={r: i for i, r in enumerate(prev_sample)},
+            sampled_token_ids=[[42] for _ in prev_sample],
+        )
+        sched.update_from_output(prev_so, mro)
+    sched.flush_deferred_kv_free()
+
+    assert r1.status.is_finished()
+    assert r1.num_in_flight_tokens == 0
+    assert kv.num_free_blocks() == 2999
+
+    # Follow-up Coding Agent request MUST hit ALL 7,168 shared tokens!
+    r2 = Request("r2", prefix + [9000 + i for i in range(1024)], SamplingParams(max_tokens=2, ignore_eos=True))
+    sched.add_request(r2)
+    so2 = sched.schedule()
+    assert so2.scheduled_new_reqs[0].num_computed_tokens == 7168, (
+        f"Expected 7168 prefix cache hit, got {so2.scheduled_new_reqs[0].num_computed_tokens}"
+    )
+    assert so2.num_scheduled_tokens["r2"] == 1024
+    sched.update_from_output(so2, ModelRunnerOutput(["r2"], {"r2": 0}, [[43]]))
+    sched.finish_requests(["r2"], RequestStatus.FINISHED_ABORTED)
+    assert kv.num_free_blocks() == 2999
+    print("[PASS] test_async_2deep_chunked_prefill_7k_agent_hit_and_in_flight_safety")
+
+
+def test_async_preemption_stale_drain_and_decode_boundary_cache() -> None:
+    """Verify upstream-aligned stale in-flight draining across preemption & decode 256-block caching."""
+    kv = KVCacheManager(
+        num_gpu_blocks=2000,
+        max_model_len=2048,
+        max_num_seqs=16,
+        max_num_batched_tokens=512,
+        enable_caching=True,
+    )
+    sched = AsyncScheduler(
+        SchedulerConfig(max_num_seqs=16, max_num_batched_tokens=512, async_scheduling=True),
+        kv,
+        max_model_len=2048,
+    )
+    # Prompt = 254 tokens; generating 2 tokens crosses the 256-token boundary during async decode!
+    p = [200 + (i % 89) for i in range(254)]
+    r = Request("r_dec", p, SamplingParams(max_tokens=6, ignore_eos=True))
+    sched.add_request(r)
+
+    o1 = sched.schedule()  # prefill 254
+    o2 = sched.schedule()  # async decode step 1 (in flight while o1 retires)
+    sched.update_from_output(o1, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[700]]))  # num_tokens=255
+    o3 = sched.schedule()  # async decode step 2
+    sched.update_from_output(o2, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[701]]))  # num_tokens=256 -> MUST cache m=1!
+    sched.update_from_output(o3, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[702]]))  # num_tokens=257
+
+    assert r.num_in_flight_tokens == 0 and r.num_output_placeholders == 0
+    # A new request matching `p + [700, 701]` MUST hit the 256-token block generated during decode!
+    r_probe = Request("r_probe", p + [700, 701, 999, 998], SamplingParams(max_tokens=2))
+    _, hit = kv.get_computed_blocks(r_probe)
+    assert hit == 256, f"Expected 256 decode-boundary cache hit, got {hit}"
+
+    # Preempt r while an async step is in flight; stale delivery must drain counters without corrupting state.
+    o4 = sched.schedule()
+    assert r.num_in_flight_tokens == 1
+    kv.free("r_dec")
+    sched.running.remove(r)
+    r.reset_for_preemption()
+    sched.waiting.appendleft(r)
+    assert r.num_in_flight_tokens == 1 and r.num_stale_output_tokens == 1
+    sched.update_from_output(o4, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[703]]))
+    assert r.num_in_flight_tokens == 0 and r.num_stale_output_tokens == 0
+    assert r.num_computed_tokens == 0 and r.num_output_placeholders == 0
+    sched.finish_requests(["r_dec"], RequestStatus.FINISHED_ABORTED)
+    assert kv.num_free_blocks() == 1999
+    print("[PASS] test_async_preemption_stale_drain_and_decode_boundary_cache")
+
+
 if __name__ == "__main__":
     test_hybrid_apc_hit_sliding_window_and_refcount()
     test_hybrid_apc_dspark_min_uncached_and_concurrent_sharing()
     test_hybrid_apc_lru_eviction_and_evictable_hit_guard()
+    test_async_2deep_chunked_prefill_7k_agent_hit_and_in_flight_safety()
+    test_async_preemption_stale_drain_and_decode_boundary_cache()
     print("ALL HYBRID PREFIX CACHING UNIT TESTS PASSED!")

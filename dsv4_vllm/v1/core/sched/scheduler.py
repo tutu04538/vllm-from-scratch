@@ -310,11 +310,15 @@ class Scheduler:
         return scheduler_output
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
-        """Advance `num_computed_tokens` and `is_prefill_chunk` (overridden by `AsyncScheduler`)."""
+        """Advance `num_computed_tokens`, `num_in_flight_tokens`, and `is_prefill_chunk`.
+
+        Exact 1:1 mirror of upstream `vllm/v1/core/sched/scheduler.py`.
+        """
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         for req_id, count in scheduler_output.num_scheduled_tokens.items():
             req = self.requests[req_id]
             req.num_computed_tokens += count
+            req.num_in_flight_tokens += count
             target = (
                 req.num_tokens
                 + req.num_output_placeholders
@@ -330,6 +334,7 @@ class Scheduler:
         *,
         is_stale: bool = False,
     ) -> tuple[list[int], RequestStatus | None]:
+        status_before_update = req.status
         committed: list[int] = []
         finish_status: RequestStatus | None = None
         for tok in new_token_ids:
@@ -350,6 +355,14 @@ class Scheduler:
             if rejected > 0:
                 req.num_computed_tokens = max(0, req.num_computed_tokens - rejected)
 
+        if (
+            not self.async_scheduling
+            and not is_stale
+            and status_before_update == RequestStatus.RUNNING
+            and self.kv_cache_manager.enable_caching
+        ):
+            self.kv_cache_manager.cache_blocks(req, req.num_computed_tokens)
+
         return committed, finish_status
 
     def update_from_output(
@@ -357,15 +370,27 @@ class Scheduler:
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
         *,
-        in_flight_window: int = 0,
         defer_kv_free: bool = False,
     ) -> list[RequestOutputDelta]:
         deltas: list[RequestOutputDelta] = []
         to_finish: list[tuple[str, RequestStatus]] = []
 
-        step_starts = dict(scheduler_output.scheduled_cached_reqs.num_computed_tokens)
-        for nr in scheduler_output.scheduled_new_reqs:
-            step_starts[nr.req_id] = nr.num_computed_tokens
+        # Mirror upstream vLLM `Scheduler.update_from_output`:
+        # Drain `num_in_flight_tokens` (and any preempted stale share) for EVERY
+        # scheduled request—including non-final chunked prefill chunks.
+        stale_req_ids: set[str] = set()
+        for req_id, num_tokens_scheduled in scheduler_output.num_scheduled_tokens.items():
+            req = self.requests.get(req_id)
+            if req is None:
+                continue
+            req.num_in_flight_tokens = max(
+                0, req.num_in_flight_tokens - num_tokens_scheduled
+            )
+            if req.num_stale_output_tokens > 0:
+                stale_req_ids.add(req_id)
+                req.num_stale_output_tokens = max(
+                    0, req.num_stale_output_tokens - num_tokens_scheduled
+                )
 
         for req_id, tokens in zip(
             model_runner_output.req_ids, model_runner_output.sampled_token_ids
@@ -376,7 +401,7 @@ class Scheduler:
             if not tokens:
                 continue
 
-            is_stale = req.status != RequestStatus.RUNNING
+            is_stale = (req.status != RequestStatus.RUNNING) or (req_id in stale_req_ids)
             num_spec = len(
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())
             )
@@ -384,43 +409,10 @@ class Scheduler:
                 req, tokens, num_spec, is_stale=is_stale
             )
 
-            # Register completed 256-token prefix blocks BEFORE sliding-window eviction or free!
-            if not is_stale and self.kv_cache_manager.enable_caching:
-                s_pos = step_starts.get(req_id, 0)
-                s_cnt = scheduler_output.num_scheduled_tokens.get(req_id, 0)
-                if s_pos < req.num_prompt_tokens:
-                    gpu_valid_pos = s_pos + s_cnt
-                else:
-                    gpu_valid_pos = s_pos + len(tokens)
-                self.kv_cache_manager.cache_blocks(req, gpu_valid_pos)
-
-            # Immediately recycle out-of-window sliding blocks once committed_pos is finalized.
-            # `req.num_output_placeholders` automatically equals the exact in-flight token
-            # window (0 in sync, 1 in async non-DSpark, 1+K in async DSpark).
-            if finish_status is None and not is_stale:
-                guard = max(in_flight_window, req.num_output_placeholders)
-                safe_pos = max(0, req.num_computed_tokens - guard)
-                if self.kv_cache_manager.remove_skipped_blocks(req_id, safe_pos):
-                    self._last_block_ids.pop(req_id, None)
-
             reason = None if finish_status is None else finish_status.value
             deltas.append(RequestOutputDelta(req_id, committed, reason))
             if finish_status is not None:
                 to_finish.append((req_id, finish_status))
-
-        # Cache & recycle sliding-window blocks right after non-final chunked prefill chunks.
-        for req_id, s_cnt in scheduler_output.num_scheduled_tokens.items():
-            if req_id in model_runner_output.req_id_to_index:
-                continue
-            req = self.requests.get(req_id)
-            if req is not None and req.status == RequestStatus.RUNNING:
-                if self.kv_cache_manager.enable_caching:
-                    gpu_valid_pos = step_starts.get(req_id, 0) + s_cnt
-                    self.kv_cache_manager.cache_blocks(req, gpu_valid_pos)
-                if self.kv_cache_manager.remove_skipped_blocks(
-                    req_id, max(0, req.num_computed_tokens - req.num_output_placeholders)
-                ):
-                    self._last_block_ids.pop(req_id, None)
 
         if not self.async_scheduling and model_runner_output.draft_token_ids:
             self.update_draft_token_ids(model_runner_output.draft_token_ids)
