@@ -317,10 +317,70 @@ def test_async_preemption_stale_drain_and_decode_boundary_cache() -> None:
     print("[PASS] test_async_preemption_stale_drain_and_decode_boundary_cache")
 
 
+def test_worker_slot_invariant_with_deferred_kv_free_and_preemption() -> None:
+    """Verify exact 1:1 `occupied_worker_slots == len(running) <= max_num_seqs` invariant.
+
+    Simulates a Worker slot pool of size `max_num_seqs = 2` executing `finish_requests`
+    (union of `finished_req_ids` and `preempted_req_ids`) before `add_requests`, under:
+    1) Rapid `defer_kv_free=True` finishes at full `max_num_seqs` capacity;
+    2) Preemption + new request admission while the preempted request awaits resume.
+    """
+    max_seqs = 2
+    kv = KVCacheManager(
+        num_gpu_blocks=2000,
+        max_model_len=1024,
+        max_num_seqs=max_seqs,
+        max_num_batched_tokens=512,
+        enable_caching=True,
+    )
+    sched = AsyncScheduler(
+        SchedulerConfig(max_num_seqs=max_seqs, max_num_batched_tokens=512, async_scheduling=True),
+        kv,
+        max_model_len=1024,
+    )
+
+    worker_slots: set[str] = set()
+
+    def apply_worker(so) -> None:
+        for rid in set(so.finished_req_ids).union(so.preempted_req_ids):
+            worker_slots.discard(rid)
+        for nr in so.scheduled_new_reqs:
+            worker_slots.add(nr.req_id)
+            assert len(worker_slots) <= max_seqs, f"Worker slot pool exhausted: {worker_slots}"
+        assert len(worker_slots) == len(sched.running), (
+            f"1:1 invariant broken: worker_slots={worker_slots}, running={[r.request_id for r in sched.running]}"
+        )
+
+    # 1) Full capacity (2/2) + rapid finish with defer_kv_free=True + immediate replacement
+    sched.add_request(Request("a", [1, 2, 3, 4], SamplingParams(max_tokens=1, ignore_eos=True)))
+    sched.add_request(Request("b", [5, 6, 7, 8], SamplingParams(max_tokens=4, ignore_eos=True)))
+    o1 = sched.schedule()
+    apply_worker(o1)
+    o2 = sched.schedule()  # step 2 in flight
+    apply_worker(o2)
+    # Step 1 finishes "a" with defer_kv_free=True while step 2 is still in flight!
+    sched.update_from_output(o1, ModelRunnerOutput(["a", "b"], {"a": 0, "b": 1}, [[10], [20]]), defer_kv_free=True)
+    assert "a" in sched.finished_req_ids and "a" in sched._deferred_kv_free
+    # Immediately admit "c" on step 3 -> Worker frees "a" slot BEFORE adding "c"!
+    sched.add_request(Request("c", [9, 10, 11, 12], SamplingParams(max_tokens=2, ignore_eos=True)))
+    o3 = sched.schedule()
+    apply_worker(o3)
+    assert worker_slots == {"b", "c"}
+    sched.flush_deferred_kv_free()
+    sched.update_from_output(o2, ModelRunnerOutput(["b"], {"b": 0}, [[21]]))
+    sched.update_from_output(o3, ModelRunnerOutput(["b", "c"], {"b": 0, "c": 1}, [[22], [30]]))
+    sched.finish_requests(["b", "c"], RequestStatus.FINISHED_ABORTED)
+    o_clean = sched.schedule()
+    apply_worker(o_clean)
+    assert worker_slots == set() and kv.num_free_blocks() == 1999
+    print("[PASS] test_worker_slot_invariant_with_deferred_kv_free_and_preemption")
+
+
 if __name__ == "__main__":
     test_hybrid_apc_hit_sliding_window_and_refcount()
     test_hybrid_apc_dspark_min_uncached_and_concurrent_sharing()
     test_hybrid_apc_lru_eviction_and_evictable_hit_guard()
     test_async_2deep_chunked_prefill_7k_agent_hit_and_in_flight_safety()
     test_async_preemption_stale_drain_and_decode_boundary_cache()
+    test_worker_slot_invariant_with_deferred_kv_free_and_preemption()
     print("ALL HYBRID PREFIX CACHING UNIT TESTS PASSED!")

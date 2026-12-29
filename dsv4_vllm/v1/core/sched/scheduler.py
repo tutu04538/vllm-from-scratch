@@ -91,12 +91,15 @@ class Scheduler:
                 self.running.remove(req)
             elif req in self.waiting:
                 self.waiting.remove(req)
+            # Mirror upstream vLLM: notify Worker immediately via `finished_req_ids`
+            # so Worker `RequestState` slots stay in exact 1:1 lockstep with `self.running`
+            # (stream-ordered on `main_stream`), decoupled from delayed KV block freeing.
+            self._last_block_ids.pop(req_id, None)
+            self.finished_req_ids.add(req_id)
             if defer_kv_free:
                 self._deferred_kv_free.append(req_id)
             else:
                 self.kv_cache_manager.free(req_id)
-                self._last_block_ids.pop(req_id, None)
-                self.finished_req_ids.add(req_id)
             removed.append(req_id)
         return removed
 
@@ -107,8 +110,6 @@ class Scheduler:
         self._deferred_kv_free.clear()
         for rid in freed:
             self.kv_cache_manager.free(rid)
-            self._last_block_ids.pop(rid, None)
-            self.finished_req_ids.add(rid)
         return freed
 
     def update_draft_token_ids(self, draft_token_ids: dict[str, list[int]]) -> None:
@@ -216,12 +217,9 @@ class Scheduler:
             break
 
         # 2) Admit WAITING requests if no preemption happened and capacity allows.
-        # Account for Worker-resident slots still occupied by `_deferred_kv_free`
-        # (async step-in-flight frees) and `PREEMPTED` requests awaiting resume,
-        # so Worker `RequestState` / `BlockTables` slot pools can never exhaust.
-        preempted_waiting = sum(
-            1 for r in self.waiting if r.status == RequestStatus.PREEMPTED
-        )
+        # Mirror upstream vLLM: Worker frees slots for both `finished_req_ids` and
+        # `preempted_req_ids` before `add_requests()`, so `len(self.running)` is
+        # always the exact count of occupied Worker `RequestState` slots.
         skipped_waiting: list[Request] = []
         while (
             admit_waiting
@@ -239,12 +237,6 @@ class Scheduler:
                 skipped_waiting.append(self.waiting.popleft())
                 continue
             was_preempted = req.status == RequestStatus.PREEMPTED
-            if (
-                not was_preempted
-                and (len(self.running) + len(self._deferred_kv_free) + preempted_waiting)
-                >= self.max_num_seqs
-            ):
-                break
             computed_blocks = None
             num_hit_tokens = 0
             if self.kv_cache_manager.enable_caching and req.num_computed_tokens == 0:
@@ -274,8 +266,6 @@ class Scheduler:
                 if num_hit_tokens > 0:
                     req.num_computed_tokens = 0
                 break
-            if was_preempted:
-                preempted_waiting -= 1
             self.waiting.popleft()
             req.status = RequestStatus.RUNNING
             self.running.append(req)

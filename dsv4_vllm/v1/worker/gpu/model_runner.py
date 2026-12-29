@@ -484,7 +484,13 @@ class GPUModelRunner:
     # ------------------------------------------------------------------
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
-        for req_id in scheduler_output.finished_req_ids:
+        # Mirror upstream vLLM `GPUModelRunner.finish_requests`:
+        # Release Worker `RequestState` slots for both finished AND preempted requests
+        # before `add_requests()`, preserving the exact 1:1 `active_slots == len(running)` invariant.
+        to_remove = scheduler_output.finished_req_ids
+        if scheduler_output.preempted_req_ids:
+            to_remove = to_remove.union(scheduler_output.preempted_req_ids)
+        for req_id in to_remove:
             slot = self.req_states.remove_request(req_id)
             if slot is not None:
                 self.block_tables.release_owner(slot)
