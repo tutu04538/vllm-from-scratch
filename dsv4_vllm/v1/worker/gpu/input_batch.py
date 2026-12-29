@@ -221,7 +221,6 @@ class InputBatch:
     active_tokens: int
     padded_tokens: int
     uniform_k_spec: int | None
-    sample_rows: list[int] | None  # None when every active row needs logits (pure decode/DSpark)
     has_prefill: bool
     max_pos_hint: int = 2052
 

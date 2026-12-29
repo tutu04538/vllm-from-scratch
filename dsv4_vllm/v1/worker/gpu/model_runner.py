@@ -145,6 +145,7 @@ class GPUModelRunner:
             dtype=torch.bfloat16,
         )
         self._last_local_logits: torch.Tensor | None = None
+        self._local_logits_valid: bool = False
         self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
 
         # 4-slot pinned host ring for zero-malloc AsyncOutput D2H (safe for batch_queue_size=2).
@@ -230,7 +231,6 @@ class GPUModelRunner:
         self,
         n: int,
         long_index: bool,
-        sample_rows: list[int] | None = None,
         *,
         decode: bool = True,
         force_prefill_a2a: bool = False,
@@ -298,8 +298,9 @@ class GPUModelRunner:
         else:
             self._last_hidden = hidden
 
-        if sample_rows is None:
-            if decode and n <= self.local_logits.size(0):
+        if decode:
+            self._local_logits_valid = True
+            if n <= self.local_logits.size(0):
                 torch.mm(hidden, self.model.lm_head.weight.T, out=self.local_logits[:n])
                 self._last_local_logits = None
                 self.sampled[:n].copy_(
@@ -309,12 +310,11 @@ class GPUModelRunner:
                 local_l = torch.mm(hidden, self.model.lm_head.weight.T)
                 self._last_local_logits = local_l
                 self.sampled[:n].copy_(self.model.lm_head.greedy_from_shard(local_l))
-        elif sample_rows:
+        else:
+            # Eager Prefill / Mixed: defer lm_head & greedy/stochastic sampling to `sample_tokens()`
+            # (mirrors upstream vLLM and avoids redundant lm_head GEMMs on stochastic steps).
             self._last_local_logits = None
-            index = self.input_buffers.copy_row_indices_uva(sample_rows)
-            self.sampled.index_copy_(
-                0, index, self.model.greedy(hidden.index_select(0, index))
-            )
+            self._local_logits_valid = False
 
     def last_hidden(self, n: int) -> torch.Tensor:
         if self._last_hidden is not None:
@@ -322,6 +322,8 @@ class GPUModelRunner:
         return self.hidden[:n]
 
     def last_local_logits(self, n: int) -> torch.Tensor | None:
+        if not self._local_logits_valid:
+            return None
         if self._last_local_logits is not None:
             return self._last_local_logits[:n]
         if n <= self.local_logits.size(0):
@@ -584,7 +586,6 @@ class GPUModelRunner:
                 active_tokens=0,
                 padded_tokens=padded,
                 uniform_k_spec=0,
-                sample_rows=None,
                 has_prefill=False,
                 max_pos_hint=max_pos_hint,
             )
@@ -594,7 +595,6 @@ class GPUModelRunner:
         counts: list[int] = []
         k_specs: list[int] = []
         use_gpu_decode: list[int] = []
-        sample_rows: list[int] = []
         has_prefill = False
         has_gpu_dec = False
         k_set: set[int] = set()
@@ -611,11 +611,6 @@ class GPUModelRunner:
                 has_gpu_dec = True
             if not sp.is_decode:
                 has_prefill = True
-            if sp.is_final_chunk:
-                if sp.is_decode or sp.k_spec > 0:
-                    sample_rows.extend(range(sp.offset, sp.offset + sp.count))
-                else:
-                    sample_rows.append(sp.offset + sp.count - 1)
 
         active = spans[-1].offset + spans[-1].count
         self.input_buffers.prepare_inputs_gpu(
@@ -636,7 +631,6 @@ class GPUModelRunner:
             active_tokens=active,
             padded_tokens=padded,
             uniform_k_spec=(next(iter(k_set)) if len(k_set) == 1 else None),
-            sample_rows=(None if batch_desc.decode_mode else sample_rows),
             has_prefill=has_prefill,
             max_pos_hint=max(max_pos_hint, 2052 if has_gpu_dec else 0),
         )
@@ -696,16 +690,7 @@ class GPUModelRunner:
             # Local DP rank had 0 scheduled tokens (e.g. finish_requests cleanup step)
             # while peer DP rank ran a real batch: participate in EP8 draft propose if
             # needed and return empty ModelRunnerOutput directly (sample_tokens won't be called).
-            if (
-                batch_desc.dspark_active
-                and batch_desc.draft_width > 0
-                and batch_desc.draft_k_next > 0
-                and self.proposer is not None
-            ):
-                zeros = torch.zeros(batch_desc.draft_width, dtype=torch.long, device=self.device)
-                _ = self.proposer.draft.propose(
-                    zeros, zeros, zeros, num_candidates=batch_desc.draft_k_next
-                )
+            self._run_dummy_draft_propose(batch_desc)
             self._execute_model_state = None
             return ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
 
@@ -725,6 +710,7 @@ class GPUModelRunner:
             assert batch_desc.graph_bucket is not None
             self._last_hidden = None
             self._last_local_logits = None
+            self._local_logits_valid = True
             self.cudagraph.graphs[batch_desc.graph_bucket].replay()
             self.cudagraph.replays[batch_desc.graph_bucket] += 1
         else:
@@ -733,7 +719,6 @@ class GPUModelRunner:
             self._execute_graph_body(
                 batch_desc.num_tokens,
                 input_batch.max_pos_hint >= 2051,
-                input_batch.sample_rows,
                 decode=batch_desc.decode_mode,
                 force_prefill_a2a=batch_desc.unequal_dp_eager,
                 use_prefill_tbo=batch_desc.use_prefill_tbo,
@@ -768,22 +753,12 @@ class GPUModelRunner:
             active_tokens=0,
             padded_tokens=batch_desc.num_tokens,
             uniform_k_spec=0,
-            sample_rows=None,
             has_prefill=False,
             max_pos_hint=0,
         )
         self._run_target_forward(dummy_batch, batch_desc)
 
-        if (
-            batch_desc.dspark_active
-            and batch_desc.draft_width > 0
-            and batch_desc.draft_k_next > 0
-            and self.proposer is not None
-        ):
-            zeros = torch.zeros(batch_desc.draft_width, dtype=torch.long, device=self.device)
-            _ = self.proposer.draft.propose(
-                zeros, zeros, zeros, num_candidates=batch_desc.draft_k_next
-            )
+        self._run_dummy_draft_propose(batch_desc)
 
     # ------------------------------------------------------------------
     # MRV2 sample_tokens() -> returns AsyncOutput (async) or ModelRunnerOutput (sync)
@@ -829,20 +804,36 @@ class GPUModelRunner:
             and sample_row_indices[0] == 0
             and sample_row_indices[-1] == b - 1
         )
-        if contiguous_decode:
-            sampled_1d = self.sampled[:b].clone()
-        else:
-            idx_gpu = self.input_buffers.copy_row_indices_uva(sample_row_indices)
-            sampled_1d = self.sampled.index_select(0, idx_gpu)
-
-        # Apply stochastic sampling where temperature > 0.
         stoch_positions = [
             i for i, sp in enumerate(final_spans)
             if not self.req_states.sampling_params[sp.req_id].is_greedy
         ]
+        greedy_positions = [
+            i for i, sp in enumerate(final_spans)
+            if self.req_states.sampling_params[sp.req_id].is_greedy
+        ]
+        h_src = self.last_hidden(input_batch.active_tokens)
+
+        if contiguous_decode:
+            sampled_1d = self.sampled[:b].clone()
+        elif batch_desc.decode_mode:
+            idx_gpu = self.input_buffers.copy_row_indices_uva(sample_row_indices)
+            sampled_1d = self.sampled.index_select(0, idx_gpu)
+        else:
+            sampled_1d = torch.empty(b, dtype=torch.long, device=self.device)
+            if greedy_positions:
+                g_rows = [sample_row_indices[i] for i in greedy_positions]
+                g_row_gpu = self.input_buffers.copy_row_indices_uva(g_rows)
+                g_toks = self.model.greedy(h_src.index_select(0, g_row_gpu))
+                if len(greedy_positions) == b:
+                    sampled_1d = g_toks
+                else:
+                    g_pos_gpu = torch.tensor(greedy_positions, dtype=torch.long, device=self.device)
+                    sampled_1d.index_copy_(0, g_pos_gpu, g_toks)
+
+        # Apply stochastic sampling where temperature > 0.
         if stoch_positions:
             tp = get_tp_group()
-            h_src = self.last_hidden(input_batch.active_tokens)
             params_list = [self.req_states.sampling_params[final_spans[i].req_id] for i in stoch_positions]
             gens = [self.req_states.generators[final_spans[i].req_id] for i in stoch_positions]
 
@@ -888,23 +879,8 @@ class GPUModelRunner:
                 sampled_1d.index_copy_(0, pos_gpu, tok_st)
 
         # Launch async D2H immediately on output_copy_stream (BEFORE GPU state updates!).
-        out_slot = self._out_slot
-        self._out_slot = (out_slot + 1) & 3
-        mro = ModelRunnerOutput(
-            req_ids=req_ids,
-            req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
-            sampled_token_ids=[],
-        )
         num_1d = torch.ones(b, dtype=torch.long, device=self.device)
-        async_out = AsyncOutput(
-            mro,
-            sampled_1d.unsqueeze(1),
-            num_1d,
-            self.main_stream,
-            self.output_copy_stream,
-            host_sampled_buf=self._host_sampled[out_slot],
-            host_num_buf=self._host_num_sampled[out_slot],
-        )
+        async_out = self._launch_async_output(req_ids, sampled_1d.unsqueeze(1), num_1d)
 
         # Postprocess GPU RequestState for next async step (zero CPU sync).
         slots_gpu = self.input_buffers.copy_slots_uva([sp.slot for sp in final_spans])
@@ -957,9 +933,7 @@ class GPUModelRunner:
                 draft.observe_gpu(pf_idx, pf_pos, pf_slot)
 
         if b == 0:
-            if width > 0 and k_next > 0:
-                zeros = torch.zeros(width, dtype=torch.long, device=device)
-                _ = draft.propose(zeros, zeros, zeros, num_candidates=k_next)
+            self._run_dummy_draft_propose(batch_desc)
             return ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
 
         req_ids = [sp.req_id for sp in final_spans]
@@ -1008,7 +982,10 @@ class GPUModelRunner:
             draft_mat = self.input_buffers.input_ids[:active].view(b, stride)[:, 1:].to(torch.long)
 
             if all_greedy:
-                target_mat = self.sampled[:active].view(b, stride)
+                if batch_desc.decode_mode:
+                    target_mat = self.sampled[:active].view(b, stride)
+                else:
+                    target_mat = self.model.greedy(self.last_hidden(active)).view(b, stride)
                 if k_cur > 0:
                     matches = target_mat[:, :k_cur] == draft_mat
                     n_acc = matches.to(torch.long).cumprod(dim=1).sum(dim=1)
@@ -1020,6 +997,8 @@ class GPUModelRunner:
                 assert uniform_params is not None
                 tp = get_tp_group()
                 local_l = self.last_local_logits(active)
+                if local_l is None and uniform_params.top_k <= 0:
+                    local_l = torch.mm(self.last_hidden(active), self.model.lm_head.weight.T)
                 if local_l is not None and uniform_params.top_k <= 0:
                     lm = self.model.lm_head
                     self._rng_step += 1
@@ -1053,22 +1032,7 @@ class GPUModelRunner:
                     emitted_gpu = buf[:, 1:]
 
             # 1) Launch AsyncOutput D2H IMMEDIATELY so D2H overlaps with observe + propose!
-            out_slot = self._out_slot
-            self._out_slot = (out_slot + 1) & 3
-            mro = ModelRunnerOutput(
-                req_ids=req_ids,
-                req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
-                sampled_token_ids=[],
-            )
-            async_out = AsyncOutput(
-                mro,
-                emitted_gpu,
-                n_emit_gpu,
-                self.main_stream,
-                self.output_copy_stream,
-                host_sampled_buf=self._host_sampled[out_slot],
-                host_num_buf=self._host_num_sampled[out_slot],
-            )
+            async_out = self._launch_async_output(req_ids, emitted_gpu, n_emit_gpu)
 
             # 2) Postprocess GPU RequestState.
             row_idx = torch.arange(b, device=device, dtype=torch.long)
@@ -1200,7 +1164,20 @@ class GPUModelRunner:
                 n_emit_gpu[i] = buf[idx_s, 0]
                 emitted_gpu[i] = buf[idx_s, 1:]
 
-        # 2) Fill greedy results + collect decode observe indices.
+        # 2) Compute greedy tokens ONCE for greedy rows on Eager Prefill/Mixed steps,
+        #    then fill greedy results + collect decode observe indices.
+        if not batch_desc.decode_mode:
+            greedy_row_indices: list[int] = []
+            for sp in final_spans:
+                if self.req_states.sampling_params[sp.req_id].is_greedy:
+                    if not sp.is_decode:
+                        greedy_row_indices.append(sp.offset + sp.count - 1)
+                    else:
+                        greedy_row_indices.extend(range(sp.offset, sp.offset + sp.k_spec + 1))
+            if greedy_row_indices:
+                g_idx = self.input_buffers.copy_row_indices_uva(greedy_row_indices)
+                self.sampled.index_copy_(0, g_idx, self.model.greedy(h_src.index_select(0, g_idx)))
+
         dec_obs_indices: list[torch.Tensor] = []
         dec_obs_positions: list[torch.Tensor] = []
         dec_obs_slots: list[torch.Tensor] = []
@@ -1242,22 +1219,7 @@ class GPUModelRunner:
                 dec_obs_slots.append(torch.where(cmask, real_s, pad_s))
 
         # Launch AsyncOutput D2H immediately.
-        out_slot = self._out_slot
-        self._out_slot = (out_slot + 1) & 3
-        mro = ModelRunnerOutput(
-            req_ids=req_ids,
-            req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
-            sampled_token_ids=[],
-        )
-        async_out = AsyncOutput(
-            mro,
-            emitted_gpu,
-            n_emit_gpu,
-            self.main_stream,
-            self.output_copy_stream,
-            host_sampled_buf=self._host_sampled[out_slot],
-            host_num_buf=self._host_num_sampled[out_slot],
-        )
+        async_out = self._launch_async_output(req_ids, emitted_gpu, n_emit_gpu)
 
         # Observe decode rows in mixed batch (if any).
         if dec_obs_indices:
@@ -1289,6 +1251,41 @@ class GPUModelRunner:
             d_lists = next_draft_gpu.tolist()
             out.draft_token_ids = {rid: [int(t) for t in dl] for rid, dl in zip(req_ids, d_lists)}
         return out
+
+    def _launch_async_output(
+        self,
+        req_ids: list[str],
+        emitted_gpu: torch.Tensor,
+        num_gpu: torch.Tensor,
+    ) -> AsyncOutput:
+        out_slot = self._out_slot
+        self._out_slot = (out_slot + 1) & 3
+        mro = ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
+            sampled_token_ids=[],
+        )
+        return AsyncOutput(
+            mro,
+            emitted_gpu,
+            num_gpu,
+            self.main_stream,
+            self.output_copy_stream,
+            host_sampled_buf=self._host_sampled[out_slot],
+            host_num_buf=self._host_num_sampled[out_slot],
+        )
+
+    def _run_dummy_draft_propose(self, batch_desc: BatchExecutionDescriptor) -> None:
+        if (
+            batch_desc.dspark_active
+            and batch_desc.draft_width > 0
+            and batch_desc.draft_k_next > 0
+            and self.proposer is not None
+        ):
+            zeros = torch.zeros(batch_desc.draft_width, dtype=torch.long, device=self.device)
+            _ = self.proposer.draft.propose(
+                zeros, zeros, zeros, num_candidates=batch_desc.draft_k_next
+            )
 
     def _run_draft_propose(
         self,
