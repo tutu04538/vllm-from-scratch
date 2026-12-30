@@ -1,11 +1,15 @@
-"""Pure MRV2 InputBuffers, InputBatch & Triton GPU input preparation.
+"""Pure MRV2 InputBuffers, InputBatch & Triton GPU input/post-update kernels.
 
-Mirrors `vllm/v1/worker/gpu/input_batch.py` 1:1 (without unneeded `query_start_loc` bloat):
-- `InputBuffers` owns ONLY pure GPU step tensors + round-robin `UvaBufferPool`s for tiny
-  per-request descriptors (`B <= max_requests`). ZERO CPU token/position/owner list building!
+Mirrors `vllm/v1/worker/gpu/input_batch.py` 1:1:
+- `InputBuffers` owns pure GPU step tensors, preallocated hot-path helper buffers, and
+  round-robin `UvaBufferPool`s for tiny per-request descriptors (`B <= max_requests`).
 - `_prepare_inputs_kernel` (Triton): fills `input_ids`, `positions`, `owners`, and `is_padding`
-  (including trailing CUDA-Graph/Eager padding rows) in ONE GPU kernel launch for ALL batch types:
-  pure decode, pure DSpark, chunked prefill, and mixed prefill+decode+DSpark!
+  (including trailing CUDA-Graph/Eager padding rows) in ONE GPU kernel launch. Decides prefill
+  vs GPU decode directly on GPU via `base_pos >= prefill_len` (zero CPU decode-state flags!).
+- `_post_update_kernel` (Triton): mirrors upstream `post_update()`, updating
+  `num_computed_tokens.gpu` and `last_sampled_tokens_gpu` (and optional DSpark propose inputs
+  `out_new_pos` / `out_bonus_tok`) in ONE GPU kernel launch for non-final chunks, standard
+  prefill/decode, and DSpark batches alike!
 """
 
 from __future__ import annotations
@@ -36,10 +40,10 @@ def _prepare_inputs_kernel(
     offsets_ptr,
     counts_ptr,
     k_specs_ptr,
-    use_gpu_decode_ptr,
-    # Persistent RequestState tables (UVA all_token_ids + GPU decode state)
+    # Persistent RequestState tables (UVA all_token_ids & prefill_len + GPU decode state)
     all_token_ids_ptr,
     all_token_ids_stride,
+    prefill_len_ptr,
     num_computed_ptr,
     last_sampled_ptr,
     draft_tokens_ptr,
@@ -67,11 +71,11 @@ def _prepare_inputs_kernel(
     row_start = tl.load(offsets_ptr + pid).to(tl.int64)
     count = tl.load(counts_ptr + pid).to(tl.int64)
     k_spec = tl.load(k_specs_ptr + pid).to(tl.int64)
-    use_gpu_decode = tl.load(use_gpu_decode_ptr + pid)
 
     base_pos = tl.load(num_computed_ptr + slot)
+    prefill_len = tl.load(prefill_len_ptr + slot).to(tl.int64)
 
-    if use_gpu_decode != 0:
+    if base_pos >= prefill_len:
         # Pure GPU decode / DSpark verify (count == 1 + k_spec <= 8):
         # row 0 = bonus token from last_sampled_ptr[slot]; rows 1..k_spec = draft_tokens_ptr[slot, j-1]
         bonus = tl.load(last_sampled_ptr + slot)
@@ -104,15 +108,61 @@ def _prepare_inputs_kernel(
             tl.store(is_padding_ptr + dst_idx, False, mask=mask)
 
 
+@triton.jit
+def _post_update_kernel(
+    slots_ptr,
+    counts_ptr,
+    k_specs_ptr,
+    num_computed_ptr,
+    last_sampled_ptr,
+    sampled_tokens_ptr,
+    sampled_tokens_stride,
+    num_sampled_ptr,
+    out_new_pos_ptr,
+    out_bonus_tok_ptr,
+    UPDATE_SAMPLED: tl.constexpr,
+    WRITE_PROPOSE_OUT: tl.constexpr,
+):
+    """Unified MRV2 post-step GPU state update mirroring upstream `_post_update_kernel`.
+
+    Computes `delta = query_len - num_rejected` where `num_rejected = (k_spec + 1) - num_sampled`
+    when `UPDATE_SAMPLED` is True (0 for prefill/standard decode, rejected draft count for DSpark)
+    and `0` for non-final prefill chunks (`UPDATE_SAMPLED=False`).
+    """
+    pid = tl.program_id(0)
+    slot = tl.load(slots_ptr + pid).to(tl.int64)
+    query_len = tl.load(counts_ptr + pid).to(tl.int64)
+    num_rejected = tl.cast(0, tl.int64)
+    bonus_tok = tl.cast(0, tl.int64)
+
+    if UPDATE_SAMPLED:
+        num_sampled = tl.load(num_sampled_ptr + pid).to(tl.int64)
+        if num_sampled > 0:
+            bonus_tok = tl.load(
+                sampled_tokens_ptr + pid * sampled_tokens_stride + num_sampled - 1
+            ).to(tl.int64)
+            tl.store(last_sampled_ptr + slot, bonus_tok.to(tl.int32))
+            k_spec = tl.load(k_specs_ptr + pid).to(tl.int64)
+            num_rejected = (k_spec + 1) - num_sampled
+
+    cur = tl.load(num_computed_ptr + slot)
+    new_pos = cur + (query_len - num_rejected)
+    tl.store(num_computed_ptr + slot, new_pos)
+
+    if WRITE_PROPOSE_OUT:
+        tl.store(out_new_pos_ptr + pid, new_pos)
+        tl.store(out_bonus_tok_ptr + pid, bonus_tok)
+
+
 class InputBuffers:
-    """Pure GPU step buffers + round-robin UVA descriptor pools (zero CPU token staging!)."""
+    """Preallocated pure-GPU step buffers + multi-buffered UVA metadata pools (1:1 vLLM MRV2)."""
 
     def __init__(self, max_tokens: int, max_requests: int, device: torch.device) -> None:
-        self.device = device
         self.max_tokens = max_tokens
         self.max_requests = max_requests
+        self.device = device
 
-        # Pure GPU step buffers (exact vLLM MRV2 InputBuffers!).
+        # GPU step buffers preserved at fixed addresses for CUDA Graph capture & replay.
         self.input_ids = torch.zeros(max_tokens, dtype=torch.int32, device=device)
         self.positions = torch.zeros(max_tokens, dtype=torch.int64, device=device)
         self.owners = torch.zeros(max_tokens, dtype=torch.long, device=device)
@@ -121,15 +171,30 @@ class InputBuffers:
             (max_tokens, 512), dtype=torch.float32, device=device
         )
 
-        # Round-robin multi-buffered UVA pools (depth=4 >= batch_queue_size=2) for tiny per-req metadata.
+        # Preallocated hot-path helper buffers (zero per-step GPU tensor mallocs).
+        req_cap = max(1, max_requests)
+        self.ones_reqs = torch.ones(req_cap, dtype=torch.long, device=device)
+        self.zeros_reqs = torch.zeros(req_cap, dtype=torch.long, device=device)
+        self.zeros_reqs_i32 = torch.zeros(req_cap, dtype=torch.int32, device=device)
+        self.propose_new_pos = torch.empty(req_cap, dtype=torch.int64, device=device)
+        self.propose_bonus_tok = torch.empty(req_cap, dtype=torch.long, device=device)
+
+        # Round-robin multi-buffered UVA pools (depth >= 4 * batch_queue_size) for tiny metadata.
         cap = max(16, max_requests + 1)
         self._slots_pool = UvaBufferPool(cap, torch.int32, device)
-        self._slots64_pool = UvaBufferPool(cap, torch.int64, device)
+        self._slots64_pool = UvaBufferPool(cap, torch.int64, device, max_concurrency=8)
         self._offsets_pool = UvaBufferPool(cap, torch.int32, device)
         self._counts_pool = UvaBufferPool(cap, torch.int32, device)
         self._kspecs_pool = UvaBufferPool(cap, torch.int32, device)
-        self._decode_flag_pool = UvaBufferPool(cap, torch.int32, device)
-        self._row_idx_pool = UvaBufferPool(max_tokens, torch.int64, device)
+
+        # Dedicated pools for post_update (may fire twice in a step: non-final + final).
+        self._post_slots_pool = UvaBufferPool(cap, torch.int32, device, max_concurrency=8)
+        self._post_counts_pool = UvaBufferPool(cap, torch.int32, device, max_concurrency=8)
+        self._post_kspecs_pool = UvaBufferPool(cap, torch.int32, device, max_concurrency=8)
+
+        # Dedicated pools for sampling row/position indices (may fire twice in mixed greedy+stoch).
+        self._row_idx_pool = UvaBufferPool(max_tokens, torch.int64, device, max_concurrency=8)
+        self._pos_idx_pool = UvaBufferPool(cap, torch.int64, device, max_concurrency=8)
 
     def copy_slots_uva(self, slots: list[int]) -> torch.Tensor:
         """Return a race-free UVA int64 GPU view of per-req slot indices."""
@@ -141,6 +206,11 @@ class InputBuffers:
         if not indices:
             return torch.empty(0, dtype=torch.int64, device=self.device)
         return self._row_idx_pool.copy_to_uva(indices)
+
+    def copy_positions_uva(self, positions: list[int]) -> torch.Tensor:
+        if not positions:
+            return torch.empty(0, dtype=torch.int64, device=self.device)
+        return self._pos_idx_pool.copy_to_uva(positions)
 
     def prepare_dummy(self, padded_rows: int) -> None:
         if padded_rows > 0:
@@ -156,10 +226,10 @@ class InputBuffers:
         offsets: list[int],
         counts: list[int],
         k_specs: list[int],
-        use_gpu_decode: list[int],
         active_tokens: int,
         padded_tokens: int,
         all_token_ids_uva: torch.Tensor,
+        prefill_len_uva: torch.Tensor,
         num_computed_gpu: torch.Tensor,
         last_sampled_gpu: torch.Tensor,
         draft_tokens_gpu: torch.Tensor,
@@ -173,7 +243,6 @@ class InputBuffers:
         offsets_u = self._offsets_pool.copy_to_uva(offsets)
         counts_u = self._counts_pool.copy_to_uva(counts)
         kspecs_u = self._kspecs_pool.copy_to_uva(k_specs)
-        decode_u = self._decode_flag_pool.copy_to_uva(use_gpu_decode)
 
         _prepare_inputs_kernel[(num_reqs + 1,)](
             self.input_ids,
@@ -184,9 +253,9 @@ class InputBuffers:
             offsets_u,
             counts_u,
             kspecs_u,
-            decode_u,
             all_token_ids_uva,
             all_token_ids_uva.stride(0),
+            prefill_len_uva,
             num_computed_gpu,
             last_sampled_gpu,
             draft_tokens_gpu,
@@ -196,6 +265,66 @@ class InputBuffers:
             padded_tokens,
             BLOCK_SIZE=1024,
         )
+
+    def post_update(
+        self,
+        *,
+        slots: list[int],
+        counts: list[int],
+        k_specs: list[int] | None,
+        num_computed_gpu: torch.Tensor,
+        last_sampled_gpu: torch.Tensor,
+        sampled_tokens: torch.Tensor | None = None,
+        num_sampled: torch.Tensor | None = None,
+        return_propose_out: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Update GPU RequestState in ONE fused Triton kernel launch (mirrors upstream `post_update`)."""
+        num_reqs = len(slots)
+        if num_reqs == 0:
+            if return_propose_out:
+                return self.propose_new_pos[:0], self.propose_bonus_tok[:0]
+            return None
+
+        slots_u = self._post_slots_pool.copy_to_uva(slots)
+        counts_u = self._post_counts_pool.copy_to_uva(counts)
+        update_sampled = sampled_tokens is not None and num_sampled is not None
+        kspecs_u = (
+            self._post_kspecs_pool.copy_to_uva(k_specs)
+            if (update_sampled and k_specs is not None)
+            else self.zeros_reqs_i32
+        )
+        if update_sampled:
+            assert sampled_tokens is not None and num_sampled is not None
+            if sampled_tokens.dim() == 1:
+                sampled_2d = sampled_tokens.unsqueeze(1)
+            else:
+                sampled_2d = sampled_tokens
+            sampled_stride = sampled_2d.stride(0)
+        else:
+            sampled_2d = self.ones_reqs
+            sampled_stride = 1
+
+        out_new_pos = self.propose_new_pos[:num_reqs]
+        out_bonus_tok = self.propose_bonus_tok[:num_reqs]
+
+        _post_update_kernel[(num_reqs,)](
+            slots_u,
+            counts_u,
+            kspecs_u,
+            num_computed_gpu,
+            last_sampled_gpu,
+            sampled_2d,
+            sampled_stride,
+            num_sampled if update_sampled else self.zeros_reqs,
+            out_new_pos,
+            out_bonus_tok,
+            UPDATE_SAMPLED=update_sampled,
+            WRITE_PROPOSE_OUT=return_propose_out,
+            num_warps=1,
+        )
+        if return_propose_out:
+            return out_new_pos, out_bonus_tok
+        return None
 
 
 @dataclass
@@ -210,7 +339,6 @@ class ReqSpan:
     k_spec: int
     is_decode: bool
     is_final_chunk: bool
-    has_gpu_state: bool
 
 
 @dataclass
@@ -222,7 +350,7 @@ class InputBatch:
     padded_tokens: int
     uniform_k_spec: int | None
     has_prefill: bool
-    max_pos_hint: int = 2052
+    max_seq_len_upper_bound: int = 0
 
 
 @dataclass
