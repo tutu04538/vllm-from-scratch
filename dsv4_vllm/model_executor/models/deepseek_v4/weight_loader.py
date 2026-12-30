@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 import torch
@@ -122,3 +123,42 @@ def load_top_level_tensor(
         else:
             val = reader.get_tensor(name)
     return val.to(device)
+
+
+def iter_model_weights(
+    model_dir: Path,
+    layer_indices: list[int],
+    num_routed_experts: int,
+    device: torch.device,
+    *,
+    weight_map: dict[str, str] | None = None,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Stream `(name, tensor)` weights in upstream `ForCausalLM.load_weights(weights)` format.
+
+    Yields top-level tensors first, then one layer at a time (TP/EP sliced directly from
+    safetensors so peak extra memory stays bounded to a single decoder layer).
+    """
+    index = load_weight_map(model_dir) if weight_map is None else weight_map
+    for top_name, shard_vocab in (
+        ("embed.weight", True),
+        ("norm.weight", False),
+        ("hc_head_fn", False),
+        ("hc_head_scale", False),
+        ("hc_head_base", False),
+        ("head.weight", True),
+    ):
+        if top_name in index:
+            yield top_name, load_top_level_tensor(
+                model_dir, top_name, device, shard_vocab=shard_vocab, weight_map=index
+            )
+    for layer_idx in layer_indices:
+        tensors, _local_experts, _names = load_layer_weights(
+            model_dir,
+            layer_idx,
+            num_routed_experts,
+            device,
+            weight_map=index,
+        )
+        prefix = f"layers.{layer_idx}."
+        for short_name, tensor in tensors.items():
+            yield prefix + short_name, tensor

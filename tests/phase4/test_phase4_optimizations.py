@@ -172,8 +172,8 @@ def test_e2e_phase4_tbo_cudagraph_parity() -> None:
 
             # Allocate 1 logical block per sequence (owners 1..B)
             for owner in range(1, B + 1):
-                runner.block_tables.stage_groups(owner, ((owner,), (owner + 32,), (owner + 64,), (owner + 96, owner + 112), (owner + 128, owner + 144)), overwrite_all=True)
-            runner.block_tables.apply_staged()
+                runner.block_tables.append_block_ids(owner, ((owner,), (owner + 32,), (owner + 64,), (owner + 96, owner + 112), (owner + 128, owner + 144)), overwrite=True)
+            runner.block_tables.apply_staged_writes()
 
             # Step 0: Prefill 4 tokens for each of the B sequences
             p_ids, p_pos, p_own = [], [], []

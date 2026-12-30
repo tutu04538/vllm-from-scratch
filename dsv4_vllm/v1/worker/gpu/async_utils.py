@@ -62,6 +62,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self._empty = False
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
+            sampled_token_ids_gpu.record_stream(copy_stream)
+            num_sampled_tokens_gpu.record_stream(copy_stream)
             if host_sampled_buf is not None:
                 dst_s = host_sampled_buf[:b, : sampled_token_ids_gpu.size(1)]
                 dst_s.copy_(sampled_token_ids_gpu, non_blocking=True)

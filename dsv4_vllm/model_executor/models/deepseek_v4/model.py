@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 import torch.nn as nn
 
@@ -11,12 +13,13 @@ from ....distributed.parallel_state import (
     get_tp_group,
     is_sequence_parallel,
 )
+from ....forward_context import get_forward_context
 from ...layers.layernorm import RMSNorm
 from ...layers.mhc import apply_hc_head
 from ...layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from .decoder_layer import DeepseekV4DecoderLayer
 from .kv_cache import AttentionMetadata, LayerKVCache, UnifiedKVCachePool
-from .weight_loader import load_layer_weights, load_top_level_tensor, load_weight_map
+from .weight_loader import iter_model_weights, load_weight_map
 
 
 class DeepseekV4Model(nn.Module):
@@ -50,67 +53,127 @@ class DeepseekV4Model(nn.Module):
         self.layers = nn.ModuleList(
             [DeepseekV4DecoderLayer(vllm_config, idx, device) for idx in indices]
         )
+        self._layer_by_idx: dict[int, DeepseekV4DecoderLayer] = {
+            layer.layer_idx: layer for layer in self.layers
+        }
         self.norm = RMSNorm(mc.hidden_size, eps=mc.rms_norm_eps)
         self.hc_head_fn: torch.Tensor | None = None
         self.hc_head_scale: torch.Tensor | None = None
         self.hc_head_base: torch.Tensor | None = None
 
-    def load_weights(self) -> dict[str, list[str]]:
-        mc = self.vllm_config.model_config
-        model_dir = mc.model_path
-        index = load_weight_map(model_dir)
-        loaded: set[str] = set()
+        # Explicit auxiliary hidden state capture for DSpark (mirrors upstream SupportsEagle3).
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self._aux_layer_to_slot: dict[int, int] = {}
+        self._aux_hidden_buf: torch.Tensor | None = None
 
-        self.embed_tokens.weight = nn.Parameter(
-            load_top_level_tensor(
-                model_dir, "embed.weight", self.device, shard_vocab=True, weight_map=index
-            ),
-            requires_grad=False,
-        )
-        self.norm.weight = nn.Parameter(
-            load_top_level_tensor(
-                model_dir, "norm.weight", self.device, weight_map=index
-            ),
-            requires_grad=False,
-        )
-        self.hc_head_fn = load_top_level_tensor(
-            model_dir, "hc_head_fn", self.device, weight_map=index
-        )
-        self.hc_head_scale = load_top_level_tensor(
-            model_dir, "hc_head_scale", self.device, weight_map=index
-        )
-        self.hc_head_base = load_top_level_tensor(
-            model_dir, "hc_head_base", self.device, weight_map=index
-        )
-        loaded.update(
-            {"embed.weight", "norm.weight", "hc_head_fn", "hc_head_scale", "hc_head_base"}
-        )
-
-        for layer in self.layers:
-            tensors, local_experts, names = load_layer_weights(
-                model_dir,
-                layer.layer_idx,
-                mc.n_routed_experts,
-                self.device,
-                weight_map=index,
+    def set_aux_hidden_state_layers(
+        self, layers: tuple[int, ...], max_tokens: int
+    ) -> None:
+        """Configure explicit aux hidden state capture into a CUDA-Graph-safe static buffer."""
+        self.aux_hidden_state_layers = tuple(layers)
+        self._aux_layer_to_slot = {lid: i for i, lid in enumerate(self.aux_hidden_state_layers)}
+        if self.aux_hidden_state_layers:
+            self._aux_hidden_buf = torch.zeros(
+                (max_tokens, len(self.aux_hidden_state_layers), self.vllm_config.model_config.hidden_size),
+                dtype=torch.bfloat16,
+                device=self.device,
             )
-            layer.load_layer_tensors(tensors, local_experts)
-            loaded.update(names)
+        else:
+            self._aux_hidden_buf = None
 
-        return {"loaded": sorted(loaded)}
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> set[str]:
+        """Consume `(name, tensor)` stream and populate backbone & decoder layers."""
+        mc = self.vllm_config.model_config
+        local_experts = get_ep_group().local_expert_range(mc.n_routed_experts)
+        loaded: set[str] = set()
+        pending_layer_idx: int | None = None
+        pending_tensors: dict[str, torch.Tensor] = {}
+
+        def _flush_layer() -> None:
+            nonlocal pending_layer_idx, pending_tensors
+            if pending_layer_idx is not None and pending_tensors:
+                layer = self._layer_by_idx.get(pending_layer_idx)
+                if layer is not None:
+                    layer.load_layer_tensors(pending_tensors, local_experts)
+            pending_layer_idx = None
+            pending_tensors = {}
+
+        for name, tensor in weights:
+            if name == "embed.weight":
+                self.embed_tokens.weight = nn.Parameter(tensor, requires_grad=False)
+                loaded.add(name)
+            elif name == "norm.weight":
+                self.norm.weight = nn.Parameter(tensor, requires_grad=False)
+                loaded.add(name)
+            elif name == "hc_head_fn":
+                self.hc_head_fn = tensor
+                loaded.add(name)
+            elif name == "hc_head_scale":
+                self.hc_head_scale = tensor
+                loaded.add(name)
+            elif name == "hc_head_base":
+                self.hc_head_base = tensor
+                loaded.add(name)
+            elif name.startswith("layers."):
+                parts = name.split(".", 2)
+                lid = int(parts[1])
+                short = parts[2]
+                if pending_layer_idx is not None and lid != pending_layer_idx:
+                    _flush_layer()
+                pending_layer_idx = lid
+                pending_tensors[short] = tensor
+                loaded.add(name)
+        _flush_layer()
+        return loaded
+
+    def _record_aux_state(
+        self,
+        layer: DeepseekV4DecoderLayer,
+        ffn: torch.Tensor | None,
+        residual: torch.Tensor | None,
+        post: torch.Tensor | None,
+        mix: torch.Tensor | None,
+        rows: int,
+        *,
+        offset: int = 0,
+        precomputed_state: torch.Tensor | None = None,
+    ) -> None:
+        slot = self._aux_layer_to_slot.get(layer.layer_idx)
+        if slot is None or self._aux_hidden_buf is None:
+            return
+        if precomputed_state is not None:
+            state = precomputed_state
+        else:
+            assert ffn is not None and residual is not None and post is not None and mix is not None
+            state = layer.ffn_hc.post(ffn, residual, post, mix).mean(dim=1)
+        if is_sequence_parallel():
+            state = get_tp_group().gather_tokens(state, rows)
+        self._aux_hidden_buf[offset : offset + rows, slot].copy_(state)
 
     @torch.inference_mode()
     def forward(
         self,
         input_ids: torch.Tensor,
-        attn_meta: AttentionMetadata,
-        kv_caches: list[LayerKVCache],
+        positions: torch.Tensor | None = None,
         *,
-        draft_hook=None,
-    ) -> torch.Tensor:
+        attn_meta: AttentionMetadata | None = None,
+        kv_caches: list[LayerKVCache],
+        return_aux_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        del positions  # Positions reside on attn_meta (also bound via ForwardContext).
+        if attn_meta is None:
+            attn_meta = get_forward_context().attn_metadata
+        assert attn_meta is not None
+
         tp = get_tp_group()
         use_sp = is_sequence_parallel()
         rows = len(input_ids)
+        capture_aux = bool(return_aux_hidden and self._aux_hidden_buf is not None)
 
         first = self.embed_tokens(input_ids)
         not_sp_padding: torch.Tensor | None = None
@@ -141,30 +204,15 @@ class DeepseekV4Model(nn.Module):
                 rows,
                 not_sp_padding=not_sp_padding,
             )
-            if draft_hook is not None:
-                draft_hook(layer, ffn, residual, post, mix, rows)
+            if capture_aux and layer.layer_idx in self._aux_layer_to_slot:
+                self._record_aux_state(layer, ffn, residual, post, mix, rows)
 
         assert ffn is not None and post is not None and mix is not None
-        hidden = self.layers[-1].ffn_hc.post(ffn, residual, post, mix)
-        out = first.new_empty(first.shape)
-        assert (
-            self.hc_head_fn is not None
-            and self.hc_head_scale is not None
-            and self.hc_head_base is not None
-        )
-        apply_hc_head(
-            hidden,
-            self.hc_head_fn,
-            self.hc_head_scale,
-            self.hc_head_base,
-            out,
-            self.rms_norm_eps,
-            self.hc_eps,
-            self.hc_mult,
-            backend=self.mhc_backend,
-        )
-        normalized = self.norm(out)
-        return tp.gather_tokens(normalized, rows) if use_sp else normalized
+        out = self._finish_head(ffn, residual, post, mix, first.shape, rows)
+        if capture_aux:
+            assert self._aux_hidden_buf is not None
+            return out, self._aux_hidden_buf[:rows]
+        return out
 
     def _finish_head(
         self,
@@ -208,20 +256,15 @@ class DeepseekV4Model(nn.Module):
         kv_caches: list[LayerKVCache],
         tbo_stream: torch.cuda.Stream,
         *,
-        draft_hook=None,
-    ) -> torch.Tensor:
-        """Static dual-stream CUDA-Graph Two-Batch Overlap (TBO) for PCIe 8x5090.
-
-        Overlaps Micro-batch A's Attention/TP with Micro-batch B's MoE/EP (and vice versa)
-        across all 43 layers inside a single captured CUDA Graph using strict event
-        handshakes so Marlin workspace and KV slot-0 padding writes are 100% race-free
-        and bit-exact vs `forward()`.
-        """
+        return_aux_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Static dual-stream CUDA-Graph Two-Batch Overlap (TBO) for PCIe 8x5090."""
         tp = get_tp_group()
         use_sp = is_sequence_parallel()
         rows_a = len(ids_a)
         rows_b = len(ids_b)
         main = torch.cuda.current_stream(self.device)
+        capture_aux = bool(return_aux_hidden and self._aux_hidden_buf is not None)
 
         first_a = self.embed_tokens(ids_a)
         local_ids_a = tp.shard_tokens(ids_a) if use_sp else ids_a
@@ -236,43 +279,37 @@ class DeepseekV4Model(nn.Module):
             first_b = self.embed_tokens(ids_b)
             local_ids_b = tp.shard_tokens(ids_b) if use_sp else ids_b
             res_b = first_b[:, None, :].expand(-1, self.hc_mult, -1).contiguous()
-            ffn_b: torch.Tensor | None = None
-            post_b: torch.Tensor | None = None
-            mix_b: torch.Tensor | None = None
-            att_b: torch.Tensor | None = None
-        ev_b_ready = tbo_stream.record_event()
+        ffn_b: torch.Tensor | None = None
+        post_b: torch.Tensor | None = None
+        mix_b: torch.Tensor | None = None
+        att_b: torch.Tensor | None = None
 
-        ev_b_mlp = ev_b_ready
-        ev_b_attn = ev_b_ready
-        hook_layers = getattr(draft_hook, "target_layers", None) if draft_hook is not None else None
-        hook_states_a: list[tuple[DeepseekV4DecoderLayer, torch.Tensor]] = []
-        hook_states_b: list[tuple[DeepseekV4DecoderLayer, torch.Tensor]] = []
+        ev_b_attn = tbo_stream.record_event()
+        aux_states_a: list[tuple[DeepseekV4DecoderLayer, torch.Tensor]] = []
+        aux_states_b: list[tuple[DeepseekV4DecoderLayer, torch.Tensor]] = []
 
         for idx, (layer, kv_cache) in enumerate(zip(self.layers, kv_caches)):
-            # Stage 1: Launch zero-sync Attn(A, l) FIRST on main, then MoE(B, l-1) on tbo_stream
-            # so PrefillFP8All2All's 1-sync overlaps 100% with Attn(A, l)!
             main.wait_event(ev_b_attn)
             res_a, post_a, mix_a, att_a = layer.forward_attn(
                 res_a, ffn_a, post_a, mix_a, meta_a, kv_cache, rows_a
             )
             ev_a_attn = main.record_event()
 
-            if idx > 0:
+            if idx == 0:
+                ev_b_mlp = tbo_stream.record_event()
+            else:
                 prev_layer = self.layers[idx - 1]
                 with torch.cuda.stream(tbo_stream):
                     assert att_b is not None and post_b is not None and mix_b is not None
                     res_b, ffn_b, post_b, mix_b = prev_layer.forward_mlp(
                         att_b, res_b, post_b, mix_b, local_ids_b, meta_b
                     )
-                    if draft_hook is not None and (
-                        hook_layers is None or prev_layer.layer_idx in hook_layers
-                    ):
-                        hook_states_b.append(
+                    if capture_aux and prev_layer.layer_idx in self._aux_layer_to_slot:
+                        aux_states_b.append(
                             (prev_layer, prev_layer.ffn_hc.post(ffn_b, res_b, post_b, mix_b).mean(dim=1))
                         )
                 ev_b_mlp = tbo_stream.record_event()
 
-            # Stage 2: Launch zero-sync Attn(B, l) FIRST on tbo_stream, then MoE(A, l) on main!
             tbo_stream.wait_event(ev_a_attn)
             with torch.cuda.stream(tbo_stream):
                 res_b, post_b, mix_b, att_b = layer.forward_attn(
@@ -284,26 +321,21 @@ class DeepseekV4Model(nn.Module):
             res_a, ffn_a, post_a, mix_a = layer.forward_mlp(
                 att_a, res_a, post_a, mix_a, local_ids_a, meta_a
             )
-            if draft_hook is not None and (
-                hook_layers is None or layer.layer_idx in hook_layers
-            ):
-                hook_states_a.append(
+            if capture_aux and layer.layer_idx in self._aux_layer_to_slot:
+                aux_states_a.append(
                     (layer, layer.ffn_hc.post(ffn_a, res_a, post_a, mix_a).mean(dim=1))
                 )
             ev_a_mlp = main.record_event()
             tbo_stream.wait_event(ev_a_mlp)
 
-        # Epilogue: alt finishes final MoE(B, L-1) + head(B) || main finishes head(A)
         with torch.cuda.stream(tbo_stream):
             assert att_b is not None and post_b is not None and mix_b is not None
             last_layer = self.layers[-1]
             res_b, ffn_b, post_b, mix_b = last_layer.forward_mlp(
                 att_b, res_b, post_b, mix_b, local_ids_b, meta_b
             )
-            if draft_hook is not None and (
-                hook_layers is None or last_layer.layer_idx in hook_layers
-            ):
-                hook_states_b.append(
+            if capture_aux and last_layer.layer_idx in self._aux_layer_to_slot:
+                aux_states_b.append(
                     (last_layer, last_layer.ffn_hc.post(ffn_b, res_b, post_b, mix_b).mean(dim=1))
                 )
             out_b = self._finish_head(ffn_b, res_b, post_b, mix_b, first_b.shape, rows_b)
@@ -314,14 +346,20 @@ class DeepseekV4Model(nn.Module):
 
         main.wait_event(ev_b_done)
         out_b.record_stream(main)
-        if draft_hook is not None:
-            # Run TP gather for the 3 DSpark target layers strictly on main stream (zero concurrent tp_group!)
-            for layer_h, st_a in hook_states_a:
-                draft_hook(layer_h, None, None, None, None, rows_a, offset=0, precomputed_state=st_a)
-            for layer_h, st_b in hook_states_b:
+        out = torch.cat((out_a, out_b), dim=0)
+        if capture_aux:
+            assert self._aux_hidden_buf is not None
+            for layer_h, st_a in aux_states_a:
+                self._record_aux_state(
+                    layer_h, None, None, None, None, rows_a, offset=0, precomputed_state=st_a
+                )
+            for layer_h, st_b in aux_states_b:
                 st_b.record_stream(main)
-                draft_hook(layer_h, None, None, None, None, rows_b, offset=rows_a, precomputed_state=st_b)
-        return torch.cat((out_a, out_b), dim=0)
+                self._record_aux_state(
+                    layer_h, None, None, None, None, rows_b, offset=rows_a, precomputed_state=st_b
+                )
+            return out, self._aux_hidden_buf[: rows_a + rows_b]
+        return out
 
 
 class DeepseekV4ForCausalLM(nn.Module):
@@ -349,19 +387,41 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.kv_caches: list[LayerKVCache] = []
         self.audit: dict[str, list[str]] = {}
 
-    def load_weights(self) -> dict[str, list[str]]:
+    def set_aux_hidden_state_layers(
+        self, layers: tuple[int, ...], max_tokens: int
+    ) -> None:
+        self.model.set_aux_hidden_state_layers(layers, max_tokens)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids)
+
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]] | None = None
+    ) -> dict[str, list[str]]:
+        """Load checkpoint weights from an iterator (upstream `ForCausalLM.load_weights(weights)`)."""
         mc = self.vllm_config.model_config
         model_dir = mc.model_path
         index = load_weight_map(model_dir)
-        res = self.model.load_weights()
-        loaded = set(res["loaded"])
-        self.lm_head.weight = nn.Parameter(
-            load_top_level_tensor(
-                model_dir, "head.weight", self.device, shard_vocab=True, weight_map=index
-            ),
-            requires_grad=False,
-        )
-        loaded.add("head.weight")
+        if weights is None:
+            weights = iter_model_weights(
+                model_dir,
+                self.model.layer_indices,
+                mc.n_routed_experts,
+                self.device,
+                weight_map=index,
+            )
+
+        loaded: set[str] = set()
+
+        def _backbone_stream():
+            for name, tensor in weights:
+                if name == "head.weight":
+                    self.lm_head.weight = nn.Parameter(tensor, requires_grad=False)
+                    loaded.add(name)
+                else:
+                    yield name, tensor
+
+        loaded.update(self.model.load_weights(_backbone_stream()))
 
         # Audit full-model coverage when all 43 layers are loaded.
         if len(self.model.layers) == mc.num_hidden_layers:
@@ -399,7 +459,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         *,
         max_batch_tokens: int = 2048,
     ) -> list[LayerKVCache]:
-        del max_batch_tokens  # Unified BlockPool no longer depends on max_batch_tokens!
+        del max_batch_tokens
         self.kv_pool = UnifiedKVCachePool(
             num_blocks, self.layer_compress_ratios(), self.device
         )
@@ -422,13 +482,20 @@ class DeepseekV4ForCausalLM(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        attn_meta: AttentionMetadata,
-        kv_caches: list[LayerKVCache] | None = None,
+        positions: torch.Tensor | None = None,
         *,
-        draft_hook=None,
-    ) -> torch.Tensor:
+        attn_meta: AttentionMetadata | None = None,
+        kv_caches: list[LayerKVCache] | None = None,
+        return_aux_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         caches = self.kv_caches if kv_caches is None else kv_caches
-        return self.model(input_ids, attn_meta, caches, draft_hook=draft_hook)
+        return self.model(
+            input_ids,
+            positions,
+            attn_meta=attn_meta,
+            kv_caches=caches,
+            return_aux_hidden=return_aux_hidden,
+        )
 
     @torch.inference_mode()
     def forward_tbo(
@@ -440,17 +507,19 @@ class DeepseekV4ForCausalLM(nn.Module):
         tbo_stream: torch.cuda.Stream,
         kv_caches: list[LayerKVCache] | None = None,
         *,
-        draft_hook=None,
-    ) -> torch.Tensor:
+        return_aux_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         caches = self.kv_caches if kv_caches is None else kv_caches
         return self.model.forward_tbo(
-            ids_a, meta_a, ids_b, meta_b, caches, tbo_stream, draft_hook=draft_hook
+            ids_a,
+            meta_a,
+            ids_b,
+            meta_b,
+            caches,
+            tbo_stream,
+            return_aux_hidden=return_aux_hidden,
         )
 
     @torch.inference_mode()
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head.compute_logits(hidden_states)
-
-    @torch.inference_mode()
-    def greedy(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.lm_head.greedy(hidden_states)

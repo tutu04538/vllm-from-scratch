@@ -1,6 +1,6 @@
-"""DSpark speculative decoding modules mirroring `vllm/v1/spec_decode/`."""
+"""Speculative decoding package mirroring `vllm/v1/worker/gpu/spec_decode/`."""
 
 from .dspark_model import DSparkDraftBlock, DSparkDraftModel
-from .dspark_proposer import DSparkProposer
+from .dspark_proposer import DSparkProposer, DSparkSpeculator
 
-__all__ = ["DSparkDraftBlock", "DSparkDraftModel", "DSparkProposer"]
+__all__ = ["DSparkDraftBlock", "DSparkDraftModel", "DSparkProposer", "DSparkSpeculator"]

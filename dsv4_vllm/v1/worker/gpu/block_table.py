@@ -1,4 +1,4 @@
-"""Pure MRV2 BlockTables mirroring `vllm/v1/worker/gpu/block_table.py`.
+"""Pure MRV2 BlockTables mirroring `vllm/v1/worker/gpu/block_table.py` 1:1.
 
 Holds one GPU `StagedWriteTensor` per hybrid `KVCacheGroupSpec` (`swa_lo`, `swa_hi`,
 `full_history`, `c4_state`, `c128_state`) and commits all 5 groups in a single fused
@@ -50,31 +50,32 @@ class BlockTables:
         )
         self._committed_len: list[list[int]] = [[0] * rows for _ in self.tables]
 
-    def stage_groups(
+    def append_block_ids(
         self,
-        owner: int,
+        req_index: int,
         block_ids_by_group: tuple[tuple[int, ...], ...],
         *,
-        overwrite_all: bool = False,
+        overwrite: bool = False,
     ) -> None:
+        """Stage per-group block table updates (mirrors upstream `BlockTables.append_block_ids`)."""
         for g_idx, (tbl, ids) in enumerate(zip(self.tables, block_ids_by_group)):
             if not ids:
                 continue
-            prev = self._committed_len[g_idx][owner]
-            if overwrite_all or prev == 0 or len(ids) < prev:
-                tbl.stage_write(owner, 0, ids)
+            prev = self._committed_len[g_idx][req_index]
+            if overwrite or prev == 0 or len(ids) < prev:
+                tbl.stage_write(req_index, 0, ids)
             elif len(ids) > prev:
-                tbl.stage_write(owner, prev, ids[prev:])
+                tbl.stage_write(req_index, prev, ids[prev:])
             else:
-                tbl.stage_write(owner, 0, ids)
-            self._committed_len[g_idx][owner] = len(ids)
+                tbl.stage_write(req_index, 0, ids)
+            self._committed_len[g_idx][req_index] = len(ids)
 
-    def apply_staged(self) -> None:
+    def apply_staged_writes(self) -> None:
         self._fused_writer.apply(self.tables, self._table_ptrs, self._table_strides)
 
-    def release_owner(self, owner: int) -> None:
+    def release_owner(self, req_index: int) -> None:
         for g_idx in range(len(self.tables)):
-            self._committed_len[g_idx][owner] = 0
+            self._committed_len[g_idx][req_index] = 0
 
     def rows(self, owners_gpu: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Gather per-token block tables for all 5 hybrid groups on GPU (CUDA-Graph safe)."""

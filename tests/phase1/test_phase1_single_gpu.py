@@ -102,7 +102,7 @@ def test_three_layer_forward_and_backend_parity() -> None:
         prefill_pos = torch.arange(len(prefill_ids), device=device, dtype=torch.long)
         meta_p = _make_single_seq_meta(prefill_pos, 1024, device)
         h_triton_p = m_triton.forward(prefill_ids, meta_p)
-        tok0 = m_triton.greedy(h_triton_p[-1:])
+        tok0 = m_triton.lm_head.greedy(h_triton_p[-1:])
         logits0 = m_triton.compute_logits(h_triton_p[-1:])
         assert torch.isfinite(h_triton_p).all()
         assert int(tok0.item()) == int(logits0.argmax(dim=-1).item())
@@ -112,7 +112,7 @@ def test_three_layer_forward_and_backend_parity() -> None:
             torch.tensor([len(prefill_ids)], device=device, dtype=torch.long), 1024, device
         )
         h_triton_d1 = m_triton.forward(tok0, meta_d1)
-        tok1 = m_triton.greedy(h_triton_d1)
+        tok1 = m_triton.lm_head.greedy(h_triton_d1)
         assert torch.isfinite(h_triton_d1).all()
         print(f"[PASS] Triton+Marlin 3-layer prefill+decode: tok0={tok0.item()} tok1={tok1.item()}")
 
@@ -138,9 +138,9 @@ def test_three_layer_forward_and_backend_parity() -> None:
         m_cute.load_weights()
         m_cute.allocate_kv_caches(num_blocks=600, max_batch_tokens=64)
         h_cute_p = m_cute.forward(prefill_ids, meta_p)
-        tok0_cute = m_cute.greedy(h_cute_p[-1:])
+        tok0_cute = m_cute.lm_head.greedy(h_cute_p[-1:])
         h_cute_d1 = m_cute.forward(tok0_cute, meta_d1)
-        tok1_cute = m_cute.greedy(h_cute_d1)
+        tok1_cute = m_cute.lm_head.greedy(h_cute_d1)
 
         rms_p = _rel_rms(h_cute_p, h_triton_p)
         rms_d1 = _rel_rms(h_cute_d1, h_triton_d1)

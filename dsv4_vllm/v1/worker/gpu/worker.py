@@ -15,6 +15,7 @@ from ....distributed.parallel_state import (
     initialize_model_parallel,
 )
 from ....model_executor.models.deepseek_v4 import DeepseekV4ForCausalLM
+from ....model_executor.models.deepseek_v4.weight_loader import iter_model_weights
 from ...core.sched.output import ModelRunnerOutput, SchedulerOutput
 from ...spec_decode import DSparkDraftModel, DSparkProposer
 from .async_utils import AsyncOutput
@@ -83,7 +84,15 @@ class GPUWorker:
         self.model = DeepseekV4ForCausalLM(
             self.vllm_config, self.device, layer_indices=self.layer_indices
         )
-        self.model.load_weights()
+        mc = self.vllm_config.model_config
+        self.model.load_weights(
+            iter_model_weights(
+                mc.model_path,
+                self.model.model.layer_indices,
+                mc.n_routed_experts,
+                self.device,
+            )
+        )
         if self.vllm_config.speculative_config.method == "dspark":
             spec = self.vllm_config.speculative_config
             draft = DSparkDraftModel(
@@ -93,8 +102,6 @@ class GPUWorker:
                 max_batch=spec.max_batch_per_replica,
                 verifier=spec.verifier,
             )
-            sc = self.vllm_config.scheduler_config
-            draft.bind(max(sc.max_num_batched_tokens, sc.max_num_seqs))
             self.proposer = DSparkProposer(draft, spec)
         return self.model
 

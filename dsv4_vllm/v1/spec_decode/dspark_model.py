@@ -11,11 +11,8 @@ Phase 1 building blocks (`HyperConnectionLayer`, `DeepseekV4MoE`, `FP8BlockLinea
 
 from __future__ import annotations
 
-from bisect import bisect_left
-from typing import Callable
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -31,8 +28,6 @@ from ...model_executor.models.deepseek_v4.weight_loader import (
     load_layer_weights,
     load_weight_map,
 )
-from ...sampling_params import SamplingParams
-from ..sample.sampler import prepare_probs
 
 
 def _rotate(x: torch.Tensor, trig: torch.Tensor) -> torch.Tensor:
@@ -43,13 +38,6 @@ def _rotate(x: torch.Tensor, trig: torch.Tensor) -> torch.Tensor:
     a, b = pairs.unbind(-1)
     rotated = torch.stack((a * cosine - b * sine, a * sine + b * cosine), -1)
     return torch.cat((x[..., :-64], rotated.flatten(-2).to(x.dtype)), -1)
-
-
-def _draft_buckets(limit: int, candidates: tuple[int, ...]) -> tuple[int, ...]:
-    base = [s for s in candidates if s <= limit]
-    if limit not in base:
-        base.append(limit)
-    return tuple(sorted(set(base)))
 
 
 class DSparkDraftBlock(nn.Module):
@@ -223,8 +211,14 @@ class DSparkDraftBlock(nn.Module):
         return torch.cat((body.flatten(1), v[:, -64:]), -1)
 
 
-class DSparkDraftModel:
-    """3-stage DSpark speculative drafter with dual CUDA-Graph capture."""
+class DSparkDraftModel(nn.Module):
+    """Pure 3-stage DSpark draft model mirroring `vllm/models/deepseek_v4/nvidia/dspark.py`.
+
+    Owns ONLY draft stage weights, the 128-token sliding-window draft KV cache, and pure
+    tensor forward methods (`precompute_and_store_context_kv`, `forward_logits`,
+    `propose_greedy_all_width`). CUDA Graph capture, observe scheduling, and MRV2 batch
+    integration live in `DSparkSpeculator`.
+    """
 
     def __init__(
         self,
@@ -235,6 +229,7 @@ class DSparkDraftModel:
         max_batch: int,
         verifier: str = "block",
     ) -> None:
+        super().__init__()
         self.target_model = target_model
         self.vllm_config = vllm_config
         mc = vllm_config.model_config
@@ -256,7 +251,7 @@ class DSparkDraftModel:
         num_stages = len(mc.compress_ratios) - mc.num_hidden_layers
         max_pos = target_model.max_len + self.width + 1
         weight_map = load_weight_map(mc.model_path)
-        self.blocks: list[DSparkDraftBlock] = []
+        blocks: list[DSparkDraftBlock] = []
         for stage_idx in range(num_stages):
             blk = DSparkDraftBlock(
                 vllm_config, stage_idx, num_stages, max_pos, self.device
@@ -264,209 +259,61 @@ class DSparkDraftModel:
             blk.load_stage_weights(
                 mc.model_path, mc.n_routed_experts, self.device, weight_map
             )
-            self.blocks.append(blk)
+            blocks.append(blk)
+        self.blocks = nn.ModuleList(blocks)
         torch.cuda.empty_cache()
 
-        # Sliding-window draft KV cache: [num_stages, max_requests + 1, window, head_dim]
+        # 128-token ring draft KV cache: [num_stages, max_requests + 1, window, head_dim]
         self.cache = torch.zeros(
             (len(self.blocks), target_model.max_requests + 1, self.window, mc.head_dim),
             dtype=torch.bfloat16,
             device=self.device,
         )
-        self.features: torch.Tensor | None = None
 
-        # Unified single-graph CUDA registries (mirrors vLLM draft_sample_method='greedy')
-        self.shared_expert_stream: torch.cuda.Stream | None = None
-        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.graph_inputs: dict[int, torch.Tensor] = {}
-        self.graph_outputs: dict[int, torch.Tensor] = {}
-        self.graph_sizes: tuple[int, ...] = ()
-
-        self.observe_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.observe_inputs_map: dict[int, torch.Tensor] = {}
-        self.observe_sizes: tuple[int, ...] = ()
-
-        self._propose_cpu: torch.Tensor | None = None
-        self.propose_host: torch.Tensor | None = None
-        self._observe_cpu: torch.Tensor | None = None
-        self._observe_pad_slots: torch.Tensor | None = None
-        self._observe_pad_slots_gpu: torch.Tensor | None = None
-
-    def bind(self, max_tokens: int) -> None:
-        self.features = torch.empty(
-            (max_tokens, len(self.target_layers), self.vllm_config.model_config.hidden_size),
-            dtype=torch.bfloat16,
-            device=self.device,
-        )
-
-    def make_target_hook(self) -> Callable:
-        """Return a `draft_hook` callback for `DeepseekV4Model.forward` & `forward_tbo`."""
-        layer_to_slot = {lid: i for i, lid in enumerate(self.target_layers)}
-
-        def _hook(
-            layer,
-            ffn,
-            residual,
-            post,
-            mix,
-            rows,
-            *,
-            offset: int = 0,
-            precomputed_state: torch.Tensor | None = None,
-        ) -> None:
-            slot = layer_to_slot.get(layer.layer_idx)
-            if slot is None or self.features is None:
-                return
-            state = (
-                precomputed_state
-                if precomputed_state is not None
-                else layer.ffn_hc.post(ffn, residual, post, mix).mean(dim=1)
-            )
-            if is_sequence_parallel():
-                state = get_tp_group().gather_tokens(state, rows)
-            self.features[offset : offset + rows, slot].copy_(state)
-
-        _hook.target_layers = set(self.target_layers)  # type: ignore[attr-defined]
-        return _hook
-
-    def _store(
-        self, idx: torch.Tensor, pos: torch.Tensor, slots: torch.Tensor
+    def precompute_and_store_context_kv(
+        self,
+        aux_hidden_states: torch.Tensor,
+        idx: torch.Tensor,
+        pos: torch.Tensor,
+        slots: torch.Tensor,
     ) -> None:
-        assert self.features is not None
-        features = self.features.index_select(0, idx).flatten(1)
+        """Project target aux hidden states into draft context KV and scatter into ring cache."""
+        features = aux_hidden_states.index_select(0, idx).flatten(1)
         b0 = self.blocks[0]
         assert b0.main_proj is not None and b0.main_norm is not None
         main = b0.main_norm(b0.main_proj(features))
         for blk, kv in zip(self.blocks, self.cache):
             kv.flatten(0, 1).index_copy_(0, slots, blk.draft_kv(main, pos))
 
-    @torch.inference_mode()
-    def observe(
-        self,
-        indices: list[int] | range,
-        owners: list[int],
-        positions: list[int],
-    ) -> None:
-        """Write only committed target rows into the draft sliding window."""
-        if not indices:
-            return
-        window = self.window
-        idx_list = list(indices)
-        n_in = len(idx_list)
-        if n_in > window:
-            # Fast tail-window selection: in chunked prefill, each owner's tokens are contiguous
-            # and strictly increasing in position, so only the last `window` tokens per run matter.
-            new_idx: list[int] = []
-            new_pos: list[int] = []
-            new_slot: list[int] = []
-            run_start = 0
-            while run_start < n_in:
-                cur_o = owners[run_start]
-                run_end = run_start + 1
-                while run_end < n_in and owners[run_end] == cur_o:
-                    run_end += 1
-                keep_from = max(run_start, run_end - window)
-                base_slot = cur_o * window
-                for k_i in range(keep_from, run_end):
-                    p_val = positions[k_i]
-                    new_idx.append(idx_list[k_i])
-                    new_pos.append(p_val)
-                    new_slot.append(base_slot + (p_val % window))
-                run_start = run_end
-            idx_list = new_idx
-            pos_list = new_pos
-            slot_list = new_slot
-        else:
-            pos_list = list(positions)
-            slot_list = [o * window + (p % window) for o, p in zip(owners, pos_list)]
-
-        n = len(idx_list)
-        if self.observe_sizes:
-            # Always replay captured observe CUDA Graphs (chunking > max_bucket into <= max_bucket
-            # slices) so mixed prefill+decode steps never trigger eager dynamic-M DeepGEMM JIT.
-            max_b = self.observe_sizes[-1]
-            assert self._observe_pad_slots is not None
-            off = 0
-            while off < n:
-                chunk = min(max_b, n - off)
-                at = bisect_left(self.observe_sizes, chunk)
-                bucket = self.observe_sizes[at]
-                cpu = torch.empty((3, bucket), dtype=torch.long, pin_memory=True)
-                cpu[0, :chunk] = torch.tensor(idx_list[off : off + chunk], dtype=torch.long)
-                cpu[1, :chunk] = torch.tensor(pos_list[off : off + chunk], dtype=torch.long)
-                cpu[2, :chunk] = torch.tensor(slot_list[off : off + chunk], dtype=torch.long)
-                if chunk < bucket:
-                    cpu[0, chunk:bucket].zero_()
-                    cpu[1, chunk:bucket].zero_()
-                    cpu[2, chunk:bucket].copy_(self._observe_pad_slots[chunk:bucket])
-                self.observe_inputs_map[bucket].copy_(cpu, non_blocking=True)
-                self.observe_graphs[bucket].replay()
-                off += chunk
-        else:
-            idx_t = torch.tensor(idx_list, device=self.device, dtype=torch.long)
-            pos_t = torch.tensor(pos_list, device=self.device, dtype=torch.long)
-            slot_t = torch.tensor(slot_list, device=self.device, dtype=torch.long)
-            self._store(idx_t, pos_t, slot_t)
-
-    @torch.inference_mode()
-    def observe_gpu(
-        self,
-        idx_gpu: torch.Tensor,
-        pos_gpu: torch.Tensor,
-        slot_gpu: torch.Tensor,
-    ) -> None:
-        """Zero-CPU-sync draft KV update directly from GPU tensors (chunks through observe_graphs)."""
-        n = int(idx_gpu.numel())
-        if n == 0:
-            return
-        if self.observe_sizes:
-            max_b = self.observe_sizes[-1]
-            off = 0
-            while off < n:
-                chunk = min(max_b, n - off)
-                at = bisect_left(self.observe_sizes, chunk)
-                bucket = self.observe_sizes[at]
-                buf = self.observe_inputs_map[bucket]
-                buf[0, :chunk].copy_(idx_gpu[off : off + chunk])
-                buf[1, :chunk].copy_(pos_gpu[off : off + chunk])
-                buf[2, :chunk].copy_(slot_gpu[off : off + chunk])
-                if chunk < bucket:
-                    assert self._observe_pad_slots_gpu is not None
-                    buf[0, chunk:bucket].zero_()
-                    buf[1, chunk:bucket].zero_()
-                    buf[2, chunk:bucket].copy_(self._observe_pad_slots_gpu[chunk:bucket])
-                self.observe_graphs[bucket].replay()
-                off += chunk
-        else:
-            self._store(idx_gpu, pos_gpu, slot_gpu)
-
-    def _forward_logits(
+    def forward_logits(
         self,
         owners: torch.Tensor,
         anchors: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        shared_expert_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
+        """Run 3-stage parallel draft backbone and return local-TP-sharded float32 logits `[B, W, V_shard]`."""
+        mc = self.vllm_config.model_config
         tp = get_tp_group()
         use_sp = is_sequence_parallel()
         device = self.device
-        mc = self.vllm_config.model_config
+        n = len(owners)
         width = self.width
-        n = int(owners.size(0))
         rows = n * width
 
-        ids = torch.full(
-            (n, width), self.noise_token_id, dtype=torch.long, device=device
-        )
+        ids = torch.full((n, width), self.noise_token_id, dtype=torch.long, device=device)
         ids[:, 0] = anchors
-        offsets = torch.arange(width, device=device)
-        pos = (positions[:, None] + offsets).flatten()
+        pos = (
+            positions[:, None] + torch.arange(width, device=device, dtype=torch.long)
+        ).flatten()
 
-        x = self.target_model.model.embed_tokens(ids.flatten())
+        x = self.target_model.embed_input_ids(ids.flatten())
         local_ids = tp.shard_tokens(ids.flatten()) if use_sp else ids.flatten()
         h = x[:, None, :].expand(-1, mc.hc_mult, -1).contiguous()
 
         invalid = torch.arange(self.window, device=device)[None, :] >= positions[:, None]
-        side = self.shared_expert_stream if rows <= 128 else None
+        side = shared_expert_stream if rows <= 128 else None
         group_ep = use_sp and rows <= 32
         scale = float(mc.head_dim) ** -0.5
 
@@ -543,14 +390,18 @@ class DSparkDraftModel:
             out, self.target_model.lm_head.weight.T, out_dtype=torch.float32
         ).view(n, width, -1)
 
-    def _propose_all_width(
+    def propose_greedy_all_width(
         self,
         owners: torch.Tensor,
         anchors: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        shared_expert_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
-        """Compute greedy proposals for all `self.width` Markov positions."""
-        local_logits = self._forward_logits(owners, anchors, positions)
+        """Compute greedy proposals for all `self.width` sequential Markov steps."""
+        local_logits = self.forward_logits(
+            owners, anchors, positions, shared_expert_stream=shared_expert_stream
+        )
         last = self.blocks[-1]
         assert last.markov_w1 is not None and last.markov_w2 is not None
         token = anchors
@@ -563,108 +414,3 @@ class DSparkDraftModel:
             )
             proposed.append(token)
         return torch.stack(proposed, dim=1)
-
-    @torch.inference_mode()
-    def capture_graphs(
-        self,
-        *,
-        pool=None,
-        shared_expert_stream: torch.cuda.Stream | None = None,
-    ) -> None:
-        self.shared_expert_stream = shared_expert_stream
-        device = self.device
-        max_obs = min(self.window, (self.width + 1) * self.max_batch)
-        self.observe_sizes = _draft_buckets(
-            max_obs, (self.candidates + 1, 8, 16, 32, 64, 128)
-        )
-        self._observe_cpu = torch.zeros(
-            (3, self.observe_sizes[-1]), dtype=torch.long, pin_memory=True
-        )
-        self._observe_pad_slots = torch.arange(self.observe_sizes[-1], dtype=torch.long)
-        self._observe_pad_slots_gpu = torch.arange(
-            self.observe_sizes[-1], dtype=torch.long, device=device
-        )
-        for bucket in sorted(self.observe_sizes, reverse=True):
-            buf = torch.zeros((3, bucket), device=device, dtype=torch.long)
-            buf[2] = torch.arange(bucket, device=device, dtype=torch.long)
-            self._store(*buf.unbind())
-            torch.cuda.synchronize(device)
-            g = torch.cuda.CUDAGraph()
-            ctx = torch.cuda.graph(g, pool=pool) if pool is not None else torch.cuda.graph(g)
-            with ctx:
-                self._store(*buf.unbind())
-            self.observe_inputs_map[bucket] = buf
-            self.observe_graphs[bucket] = g
-
-        self.graph_sizes = _draft_buckets(self.max_batch, (1, 2, 4, 8, 16, 32))
-        self._propose_cpu = torch.zeros(
-            (3, self.graph_sizes[-1]), dtype=torch.long, pin_memory=True
-        )
-        self.propose_host = torch.empty(
-            (self.graph_sizes[-1], self.width), dtype=torch.long, pin_memory=True
-        )
-        for bucket in sorted(self.graph_sizes, reverse=True):
-            buf = torch.zeros((3, bucket), device=device, dtype=torch.long)
-            self._propose_all_width(*buf.unbind())
-            torch.cuda.synchronize(device)
-            g = torch.cuda.CUDAGraph()
-            ctx = torch.cuda.graph(g, pool=pool) if pool is not None else torch.cuda.graph(g)
-            with ctx:
-                out = self._propose_all_width(*buf.unbind())
-            self.graph_inputs[bucket] = buf
-            self.graph_outputs[bucket] = out
-            self.graphs[bucket] = g
-
-    def release_graphs(self) -> None:
-        for g in list(self.graphs.values()) + list(self.observe_graphs.values()):
-            g.reset()
-        self.graphs.clear()
-        self.graph_inputs.clear()
-        self.graph_outputs.clear()
-        self.observe_graphs.clear()
-        self.observe_inputs_map.clear()
-        self.graph_sizes = ()
-        self.observe_sizes = ()
-
-    @torch.inference_mode()
-    def propose(
-        self,
-        owners: list[int] | torch.Tensor,
-        anchors: list[int] | torch.Tensor,
-        positions: list[int] | torch.Tensor,
-        *,
-        num_candidates: int | None = None,
-    ) -> torch.Tensor:
-        k = self.candidates if num_candidates is None else min(num_candidates, self.width)
-        n = len(owners)
-        at = bisect_left(self.graph_sizes, n) if self.graph_sizes else -1
-        if isinstance(owners, torch.Tensor):
-            if 0 <= at < len(self.graph_sizes):
-                bucket = self.graph_sizes[at]
-                buf = self.graph_inputs[bucket]
-                if n < bucket:
-                    buf.zero_()
-                for dest, src in zip(buf.unbind(), (owners, anchors, positions)):
-                    dest[:n].copy_(src)
-                self.graphs[bucket].replay()
-                return self.graph_outputs[bucket][:n, :k]
-            return self._propose_all_width(owners, anchors, positions)[:, :k]
-
-        if 0 <= at < len(self.graph_sizes):
-            bucket = self.graph_sizes[at]
-            assert self._propose_cpu is not None
-            cpu = self._propose_cpu
-            cpu[0, :n] = torch.tensor(owners, dtype=torch.long)
-            cpu[1, :n] = torch.tensor(anchors, dtype=torch.long)
-            cpu[2, :n] = torch.tensor(positions, dtype=torch.long)
-            if n < bucket:
-                cpu[:, n:bucket].zero_()
-            self.graph_inputs[bucket].copy_(cpu[:, :bucket], non_blocking=True)
-            self.graphs[bucket].replay()
-            return self.graph_outputs[bucket][:n, :k]
-
-        return self._propose_all_width(
-            torch.tensor(owners, device=self.device, dtype=torch.long),
-            torch.tensor(anchors, device=self.device, dtype=torch.long),
-            torch.tensor(positions, device=self.device, dtype=torch.long),
-        )[:, :k]

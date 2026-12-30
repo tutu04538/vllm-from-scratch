@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from math import ceil
 
+from ....forward_context import set_forward_context
 from ....model_executor.models.deepseek_v4.kv_cache import (
     FULL_HISTORY_BLOCK_SIZE,
     STATE_BLOCK_SIZES,
@@ -92,8 +93,9 @@ def profile_run_peak_activation(
         compress_scratch=dummy_scratch,
         fuse_c4_page_indices=True,
     )
-    hidden = model.forward(dummy_ids, meta)
-    _ = model.greedy(hidden[:1])
+    with set_forward_context(meta):
+        hidden = model(dummy_ids, dummy_pos)
+    _ = model.lm_head.greedy(hidden[:1])
     torch.cuda.synchronize(device)
     peak_alloc = torch.cuda.max_memory_allocated(device)
     peak_activation = max(0, peak_alloc - before_alloc)

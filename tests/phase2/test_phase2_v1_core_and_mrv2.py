@@ -177,8 +177,8 @@ def test_mrv2_worker_cudagraph_async_and_sampling() -> None:
 
         def run_greedy(allow_graph: bool, use_async_lookahead: bool) -> list[int]:
             slot = runner.request_state.add_request("req", SamplingParams(temperature=0.0), blocks)
-            runner.block_tables.stage_groups(slot, ((1, 2), (3, 4), (5,), (6, 7, 8, 9), (10, 11)), overwrite_all=True)
-            runner.block_tables.apply_staged()
+            runner.block_tables.append_block_ids(slot, ((1, 2), (3, 4), (5,), (6, 7, 8, 9), (10, 11)), overwrite=True)
+            runner.block_tables.apply_staged_writes()
             # Prefill
             toks, info = runner.execute_step(
                 InputBatch(
@@ -234,8 +234,8 @@ def test_mrv2_worker_cudagraph_async_and_sampling() -> None:
             sp = SamplingParams(temperature=0.8, top_p=0.95, top_k=50, seed=seed)
             slot = runner.request_state.add_request("sreq", sp, blocks)
             gen = runner.request_state.generators["sreq"]
-            runner.block_tables.stage_groups(slot, ((1, 2), (3, 4), (5,), (6, 7, 8, 9), (10, 11)), overwrite_all=True)
-            runner.block_tables.apply_staged()
+            runner.block_tables.append_block_ids(slot, ((1, 2), (3, 4), (5,), (6, 7, 8, 9), (10, 11)), overwrite=True)
+            runner.block_tables.apply_staged_writes()
             toks, _ = runner.execute_step(
                 InputBatch(
                     ids=prompt,
