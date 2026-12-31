@@ -849,11 +849,20 @@ class GPUModelRunner:
         input_batch: InputBatch,
         batch_desc: BatchExecutionDescriptor,
     ) -> SamplerOutput:
-        """Dispatch to `Sampler` or `RejectionSampler` (1:1 upstream `GPUModelRunner.sample`)."""
+        """Gather `sample_hidden = hidden_states[logits_indices]` and dispatch (1:1 upstream)."""
+        contiguous_full = (
+            (not input_batch.has_prefill)
+            and int(input_batch.logits_indices.numel()) == input_batch.num_tokens
+        )
+        sample_hidden = (
+            hidden_states[: input_batch.num_tokens]
+            if contiguous_full
+            else hidden_states.index_select(0, input_batch.logits_indices)
+        )
         if batch_desc.dspark_active or input_batch.num_draft_tokens > 0:
             assert self.sampler.sampling_states is not None
             return self.rejection_sampler.sample_batch(
-                hidden_states,
+                sample_hidden,
                 input_batch,
                 self.model.lm_head,
                 self.sampler.sampling_states,
@@ -861,7 +870,7 @@ class GPUModelRunner:
                 self.input_buffers,
             )
         return self.sampler.sample_batch(
-            hidden_states,
+            sample_hidden,
             input_batch,
             self.model.lm_head,
             self.req_states.prefill_len.gpu,

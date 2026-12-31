@@ -203,15 +203,15 @@ class Sampler(nn.Module):
 
     def sample_batch(
         self,
-        hidden_states: torch.Tensor,
+        sample_hidden: torch.Tensor,
         input_batch: InputBatch,
         lm_head: ParallelLMHead,
         prefill_len_gpu: torch.Tensor,
         input_buffers: InputBuffers,
     ) -> SamplerOutput:
-        """Compute lm_head on active sample rows only & sample (non-final chunks masked on GPU)."""
+        """Sample one token per request from `sample_hidden = hidden_states[logits_indices]`."""
         assert self.sampling_states is not None
-        device = hidden_states.device
+        device = sample_hidden.device
         b = input_batch.num_reqs
         if b == 0:
             empty_toks = torch.empty((0, 1), dtype=torch.long, device=device)
@@ -220,7 +220,6 @@ class Sampler(nn.Module):
 
         states = self.sampling_states
         idx_np = input_batch.idx_mapping_np
-        q_starts = input_batch.query_start_loc_np
         is_non_final = input_batch.is_prefilling_np & (
             (input_batch.num_computed_prefill_tokens_np + input_batch.num_scheduled_tokens)
             < input_batch.prefill_len_np
@@ -238,25 +237,15 @@ class Sampler(nn.Module):
             else:
                 stoch_positions.append(i)
 
-        contiguous_decode = (
-            (not input_batch.has_prefill)
-            and input_batch.num_draft_tokens == 0
-            and b == input_batch.num_tokens
-        )
         sampled_1d = torch.zeros(b, dtype=torch.long, device=device)
 
         if greedy_positions:
-            if len(greedy_positions) == b and contiguous_decode:
-                sampled_1d = lm_head.greedy(hidden_states[:b])
+            if len(greedy_positions) == b:
+                sampled_1d = lm_head.greedy(sample_hidden)
             else:
-                g_rows = [int(q_starts[i + 1]) - 1 for i in greedy_positions]
-                g_row_gpu = input_buffers.copy_row_indices_uva(g_rows)
-                g_toks = lm_head.greedy(hidden_states.index_select(0, g_row_gpu))
-                if len(greedy_positions) == b:
-                    sampled_1d = g_toks
-                else:
-                    g_pos_gpu = input_buffers.copy_positions_uva(greedy_positions)
-                    sampled_1d.index_copy_(0, g_pos_gpu, g_toks)
+                g_pos_gpu = input_buffers.copy_positions_uva(greedy_positions)
+                g_toks = lm_head.greedy(sample_hidden.index_select(0, g_pos_gpu))
+                sampled_1d.index_copy_(0, g_pos_gpu, g_toks)
 
         if stoch_positions:
             tp = get_tp_group()
@@ -269,12 +258,12 @@ class Sampler(nn.Module):
                 params_list.append(p)
                 gens.append(states.generators_by_idx[ridx])
 
-            if len(stoch_positions) == b and contiguous_decode:
-                st_hidden = hidden_states[:b]
+            if len(stoch_positions) == b:
+                st_hidden = sample_hidden
+                s_pos_gpu = None
             else:
-                rows_for_stoch = [int(q_starts[i + 1]) - 1 for i in stoch_positions]
-                row_gpu = input_buffers.copy_row_indices_uva(rows_for_stoch)
-                st_hidden = hidden_states.index_select(0, row_gpu)
+                s_pos_gpu = input_buffers.copy_positions_uva(stoch_positions)
+                st_hidden = sample_hidden.index_select(0, s_pos_gpu)
 
             p0 = params_list[0]
             pure_uniform = (
@@ -288,8 +277,6 @@ class Sampler(nn.Module):
                 )
             )
             if pure_uniform:
-                # Single-pass TP-sharded Online-LSE Gumbel-Max directly on local_logits (works for
-                # BOTH decode AND prefill/mixed with zero full-vocab AllGather!).
                 local_l = torch.mm(st_hidden, lm_head.weight.T)
                 self._rng_step += 1
                 tok_st = tp_gumbel_sample_from_local_logits(
@@ -306,11 +293,10 @@ class Sampler(nn.Module):
                 logits = lm_head.compute_logits(st_hidden)
                 tok_st = sample_from_logits(logits, params_list, gens, tp_group=tp)
 
-            if len(stoch_positions) == b:
+            if s_pos_gpu is None:
                 sampled_1d = tok_st
             else:
-                pos_gpu = input_buffers.copy_positions_uva(stoch_positions)
-                sampled_1d.index_copy_(0, pos_gpu, tok_st)
+                sampled_1d.index_copy_(0, s_pos_gpu, tok_st)
 
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             input_buffers.ones_reqs[:b],

@@ -308,8 +308,8 @@ class InputBuffers:
         self._idx_mapping_pool = UvaBufferPool(cap, torch.int64, device, max_concurrency=8)
         self._query_start_loc_pool = UvaBufferPool(cap + 1, torch.int32, device, max_concurrency=8)
         self._cu_num_logits_pool = UvaBufferPool(cap + 1, torch.int32, device, max_concurrency=8)
-        self._row_idx_pool = UvaBufferPool(max_tokens, torch.int64, device, max_concurrency=8)
-        self._pos_idx_pool = UvaBufferPool(cap, torch.int64, device, max_concurrency=8)
+        self._row_idx_pool = UvaBufferPool(max_tokens, torch.int64, device, max_concurrency=16)
+        self._pos_idx_pool = UvaBufferPool(cap, torch.int64, device, max_concurrency=16)
 
     def copy_idx_mapping_uva(self, idx_mapping_np: np.ndarray) -> torch.Tensor:
         if idx_mapping_np.size == 0:
