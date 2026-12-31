@@ -1,8 +1,8 @@
 """MRV2 Sampler mirroring `vllm/v1/worker/gpu/sample/sampler.py`.
 
 Owns `SamplingStates` and encapsulates all non-speculative sampling paths:
-- Zero-GEMM Decode CUDA Graph greedy reuse
-- Single-pass TP-sharded Online-LSE Gumbel-Max + 2-Pass Distributed Histogram Top-P Triton fast path
+- Greedy TP argmax
+- Single-pass TP-sharded Online-LSE Gumbel-Max + BF16 Radix Top-P Triton fast path
 - FlashInfer SM120 / seeded PyTorch fallback for mixed greedy/stochastic/top-k/seeded batches
 - GPU-side `get_num_sampled_and_rejected` masking for non-final prefill chunks
 """
@@ -39,23 +39,45 @@ def _apply_min_p(probs: torch.Tensor, min_p: float) -> torch.Tensor:
     return torch.where(denom > 0, filtered / denom.clamp_min(1e-12), probs)
 
 
-def _apply_top_k_top_p_torch(
-    probs: torch.Tensor, top_k: int, top_p: float
+def _full_vocab_top_p(
+    logits: torch.Tensor,
+    temperature: float | torch.Tensor,
+    top_p: float | torch.Tensor,
+    top_k: int | torch.Tensor,
 ) -> torch.Tensor:
-    vocab = probs.size(-1)
-    if 0 < top_k < vocab:
-        kth = torch.topk(probs, top_k, dim=-1).values[..., -1:]
-        probs = torch.where(probs >= kth, probs, torch.zeros_like(probs))
-        probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-    if top_p < 1.0:
-        sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
-        cdf = torch.cumsum(sorted_probs, dim=-1)
-        remove = (cdf - sorted_probs) > top_p
-        remove[..., 0] = False
-        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
-        sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        probs = torch.zeros_like(probs).scatter_(-1, sorted_idx, sorted_probs)
-    return probs
+    """Reference fallback for seeded, mixed or Top-K sampling on the TP leader.
+
+    Sort scores before softmax so probability rounding cannot create extra ties.
+    Stable sort uses the same token-ID order as the sharded BF16 path. Tensor
+    arguments have one [rows, 1] entry per request. Bound temporary sort space.
+    """
+    chunk = max(1, (1 << 20) // logits.size(-1))
+    if logits.ndim == 2 and logits.size(0) > chunk:
+        pieces = []
+        for start in range(0, logits.size(0), chunk):
+            section = slice(start, start + chunk)
+            params = [
+                v[section] if isinstance(v, torch.Tensor) else v
+                for v in (temperature, top_p, top_k)
+            ]
+            pieces.append(_full_vocab_top_p(logits[section], *params))
+        return torch.cat(pieces, dim=0)
+
+    scores, ids = logits.sort(dim=-1, descending=True, stable=True)
+    if isinstance(top_k, torch.Tensor):
+        floor = scores.gather(-1, top_k - 1)
+        scores.masked_fill_(scores < floor, -torch.inf)
+    elif 0 < top_k < logits.size(-1):
+        floor = scores[..., top_k - 1 : top_k]
+        scores.masked_fill_(scores < floor, -torch.inf)
+    mass = ((scores.double() - scores[..., :1].double()) / temperature).exp()
+    cdf = mass.cumsum(-1)
+    remove = cdf[..., :-1] >= top_p * cdf[..., -1:]
+    if isinstance(top_p, torch.Tensor):
+        remove &= top_p < 1.0
+    mass[..., 1:].masked_fill_(remove, 0.0)
+    probs = (mass / mass.sum(-1, keepdim=True)).float()
+    return torch.zeros_like(probs).scatter_(-1, ids, probs)
 
 
 def prepare_probs(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
@@ -67,21 +89,17 @@ def prepare_probs(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
         out.scatter_(-1, idx, 1.0)
         return out
 
-    scaled = logits_f32 / float(params.temperature)
-    probs = torch.softmax(scaled, dim=-1)
-    vocab = probs.size(-1)
-    use_fi = _fi_sampling is not None and probs.is_cuda
-
-    if 0 < params.top_k < vocab:
-        if use_fi:
-            probs = _fi_sampling.top_k_renorm_probs(probs, params.top_k)
-        else:
-            probs = _apply_top_k_top_p_torch(probs, params.top_k, 1.0)
     if params.top_p < 1.0:
-        if use_fi:
-            probs = _fi_sampling.top_p_renorm_probs(probs, params.top_p)
-        else:
-            probs = _apply_top_k_top_p_torch(probs, -1, params.top_p)
+        probs = _full_vocab_top_p(logits_f32, params.temperature, params.top_p, params.top_k)
+    else:
+        probs = torch.softmax(logits_f32 / float(params.temperature), dim=-1)
+        if 0 < params.top_k < probs.size(-1):
+            if _fi_sampling is not None and probs.is_cuda:
+                probs = _fi_sampling.top_k_renorm_probs(probs, params.top_k)
+            else:
+                kth = torch.topk(probs, params.top_k, dim=-1).values[..., -1:]
+                probs = probs.masked_fill(probs < kth, 0.0)
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
     if params.min_p > 0.0:
         probs = _apply_min_p(probs, params.min_p)
     return probs
@@ -136,11 +154,10 @@ def sample_from_logits(
             sub_logits = logits.index_select(0, idx).float()
             temps = torch.tensor(
                 [params_list[i].temperature for i in fast_fi_idx],
-                dtype=torch.float32,
+                dtype=torch.float64,
                 device=device,
             ).unsqueeze(-1)
-            probs = torch.softmax(sub_logits / temps, dim=-1)
-            vocab = probs.size(-1)
+            vocab = sub_logits.size(-1)
             top_ks = [
                 params_list[i].top_k if 0 < params_list[i].top_k < vocab else vocab
                 for i in fast_fi_idx
@@ -148,18 +165,18 @@ def sample_from_logits(
             top_ps = [float(params_list[i].top_p) for i in fast_fi_idx]
             has_k = any(k < vocab for k in top_ks)
             has_p = any(p < 1.0 for p in top_ps)
-            if has_k and has_p:
-                k_t = torch.tensor(top_ks, dtype=torch.int32, device=device)
-                p_t = torch.tensor(top_ps, dtype=torch.float32, device=device)
-                toks = _fi_sampling.top_k_top_p_sampling_from_probs(probs, k_t, p_t)
-            elif has_k:
-                k_t = torch.tensor(top_ks, dtype=torch.int32, device=device)
-                toks = _fi_sampling.top_k_sampling_from_probs(probs, k_t)
-            elif has_p:
-                p_t = torch.tensor(top_ps, dtype=torch.float32, device=device)
-                toks = _fi_sampling.top_p_sampling_from_probs(probs, p_t)
-            else:
+            if has_p:
+                k_t = torch.tensor(top_ks, dtype=torch.long, device=device)[:, None]
+                p_t = torch.tensor(top_ps, dtype=torch.float64, device=device)[:, None]
+                probs = _full_vocab_top_p(sub_logits, temps, p_t, k_t)
                 toks = _fi_sampling.sampling_from_probs(probs)
+            else:
+                probs = torch.softmax(sub_logits / temps.float(), dim=-1)
+                if has_k:
+                    k_t = torch.tensor(top_ks, dtype=torch.int32, device=device)
+                    toks = _fi_sampling.top_k_sampling_from_probs(probs, k_t)
+                else:
+                    toks = _fi_sampling.sampling_from_probs(probs)
             sampled.index_copy_(0, idx, toks.to(torch.long))
 
         for i in general_idx:
@@ -266,10 +283,12 @@ class Sampler(nn.Module):
                 st_hidden = sample_hidden.index_select(0, s_pos_gpu)
 
             p0 = params_list[0]
+            # Generator objects exist only on the leader. Branch on replicated metadata.
             pure_uniform = (
-                all(g is None for g in gens)
+                all(p.seed is None for p in params_list)
                 and p0.temperature > 0.0
                 and p0.top_k <= 0
+                and (p0.top_p >= 1.0 or st_hidden.dtype == torch.bfloat16)
                 and all(
                     (p.temperature, p.top_k, p.top_p, p.min_p)
                     == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)

@@ -258,7 +258,7 @@ class DeepseekV4Model(nn.Module):
         *,
         return_aux_hidden: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Static dual-stream CUDA-Graph Two-Batch Overlap (TBO) for PCIe 8x5090."""
+        """Overlap attention and MoE across two halves of an eager prefill or mixed batch."""
         tp = get_tp_group()
         use_sp = is_sequence_parallel()
         rows_a = len(ids_a)

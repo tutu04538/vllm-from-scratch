@@ -56,8 +56,6 @@ class _LiteArgs:
         self.compress_backend = "triton"
         self.marlin_5090_tuned = True
         self.fuse_mhc_fp8 = False
-        self.enable_tbo = False
-        self.tbo_threshold = 16
         self.enable_fp8_comm = False
         self.enable_prefill_a2a = False
         self.sequence_parallel = True

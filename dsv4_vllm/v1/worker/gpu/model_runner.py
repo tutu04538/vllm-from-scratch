@@ -93,8 +93,7 @@ class GPUModelRunner:
         self.tbo_stream = (
             torch.cuda.Stream(device)
             if (
-                vllm_config.parallel_config.enable_tbo
-                or get_tp_group().world_size > 1
+                get_tp_group().world_size > 1
                 or vllm_config.parallel_config.enable_expert_parallel
             )
             else None
@@ -232,25 +231,12 @@ class GPUModelRunner:
         """Build per-step `AttentionMetadata` for eager non-TBO forwards (upstream `prepare_attn`)."""
         if batch_desc.use_cudagraph or batch_desc.use_prefill_tbo:
             return None
-        if self._use_tbo(batch_desc.num_tokens, decode=batch_desc.decode_mode):
-            return None
         return self._build_attention_metadata(
             0,
             batch_desc.num_tokens,
             input_batch.max_seq_len_upper_bound >= _C4_INDEXER_SEQ_LEN_THRESHOLD,
             decode=batch_desc.decode_mode,
             force_prefill_a2a=batch_desc.unequal_dp_eager,
-        )
-
-    def _use_tbo(self, n: int, *, decode: bool) -> bool:
-        pc = self.vllm_config.parallel_config
-        return (
-            pc.enable_tbo
-            and self.tbo_stream is not None
-            and decode
-            and not self.use_aux_hidden_states
-            and n >= pc.tbo_decode_token_threshold
-            and n % (2 * max(1, get_tp_group().world_size)) == 0
         )
 
     def _execute_graph_body(
@@ -269,24 +255,7 @@ class GPUModelRunner:
             if return_aux_hidden is None
             else bool(return_aux_hidden and self.use_aux_hidden_states)
         )
-        if self._use_tbo(n, decode=decode):
-            assert self.tbo_stream is not None
-            half = n // 2
-            meta_a = self._build_attention_metadata(
-                0, half, long_index, decode=True, allow_aux_streams=False
-            )
-            meta_b = self._build_attention_metadata(
-                half, n, long_index, decode=True, allow_aux_streams=False
-            )
-            out = self.model.forward_tbo(
-                self.input_buffers.input_ids[:half],
-                meta_a,
-                self.input_buffers.input_ids[half:n],
-                meta_b,
-                self.tbo_stream,
-                return_aux_hidden=capture_aux,
-            )
-        elif use_prefill_tbo and (not decode) and self.tbo_stream is not None:
+        if use_prefill_tbo and not decode and self.tbo_stream is not None:
             tp_w = max(1, get_tp_group().world_size)
             half = ((n // 2) // tp_w) * tp_w
             meta_a = self._build_attention_metadata(

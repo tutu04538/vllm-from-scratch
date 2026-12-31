@@ -19,8 +19,6 @@ class ParallelConfig:
     tp_reduce_dtype: ReduceDtype = "bf16"
     ep_reduce_dtype: ReduceDtype = "bf16"
     # Phase 4 PCIe 8x5090 communication optimizations:
-    enable_tbo: bool = False
-    tbo_decode_token_threshold: int = 32
     enable_fp8_comm: bool = False
     enable_prefill_a2a: bool = False
     prefill_a2a_min_rows: int = 1536

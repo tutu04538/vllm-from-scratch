@@ -38,7 +38,8 @@ from dsv4_vllm.v1.sample import (
     rejection_sample_prefix,
     sample_from_logits,
 )
-from dsv4_vllm.v1.worker.gpu import GPUWorker, InputBatch
+from dsv4_vllm.v1.worker.gpu.input_batch import InputBatch
+from dsv4_vllm.v1.worker.gpu.worker import GPUWorker
 
 MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
 

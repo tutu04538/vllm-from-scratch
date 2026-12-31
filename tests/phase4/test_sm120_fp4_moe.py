@@ -3,11 +3,12 @@
 Verifies under `benchmarks/isolated.py` (ZERO runtime `vllm` imports):
 1. Full Layer-3 EP8 32-expert accuracy & speedup table (`M = 1..2048`) vs 5090-Tuned Marlin & DeepGEMM
    (testing both `apply()` and zero-quant `apply_fp8()` + `M=2048` shared-weight DeepGEMM Prefill)
-2. Full 3-layer DeepSeek-V4 (`[0, 2, 3]`) E2E Prefill + CUDA-Graph Decode (with `fuse_mhc_fp8` + `enable_tbo`)
-   parity against `marlin`.
+2. Full 3-layer DeepSeek-V4 (`[0, 2, 3]`) E2E Prefill + CUDA-Graph Decode (with `fuse_mhc_fp8`)
+   parity against SM120-FP4 and DeepGEMM.
 """
 from __future__ import annotations
 
+import gc
 import sys
 from pathlib import Path
 
@@ -33,8 +34,8 @@ from dsv4_vllm.model_executor.models.deepseek_v4.weight_loader import (
     load_layer_weights,
     load_weight_map,
 )
-from dsv4_vllm.v1.worker.gpu.input_batch import InputBatch
 from dsv4_vllm.v1.worker.gpu.worker import GPUWorker
+from tests.phase4.decode_parity import run_greedy_decode
 
 MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
 
@@ -121,8 +122,6 @@ def test_e2e_3layer_cudagraph_parity() -> None:
                 data_parallel_size=1,
                 enable_expert_parallel=False,
                 sequence_parallel=False,
-                enable_tbo=opt,
-                tbo_decode_token_threshold=16,
                 enable_fp8_comm=opt,
             ),
             cache_config=CacheConfig(num_gpu_blocks=64),
@@ -145,54 +144,35 @@ def test_e2e_3layer_cudagraph_parity() -> None:
         runner = worker.model_runner
         assert runner is not None
 
-        for owner in range(1, B + 1):
-            runner.block_tables.append_block_ids(owner, ((owner,), (owner + 32,), (owner + 64,), (owner + 96, owner + 112), (owner + 128, owner + 144)), overwrite=True)
-        runner.block_tables.apply_staged_writes()
-
-        p_ids, p_pos, p_own = [], [], []
-        for owner in range(1, B + 1):
-            for t in range(4):
-                p_ids.append((owner * 37 + t * 13) % 10000 + 10)
-                p_pos.append(t)
-                p_own.append(owner)
-        sample_rows = [i * 4 + 3 for i in range(B)]
-        tok0, _ = runner.execute_step(
-            InputBatch(
-                ids=p_ids, positions=p_pos, owners=p_own,
-                global_rows=len(p_ids), decode=False, sample_rows=sample_rows,
-            ),
-            allow_graph=False,
-        )
-        next_ids = [int(tok0[r].item()) for r in sample_rows]
-        tok1, stats = runner.execute_step(
-            InputBatch(
-                ids=next_ids, positions=[4] * B, owners=list(range(1, B + 1)),
-                global_rows=B, decode=True,
-            ),
-            allow_graph=True,
-        )
-        if moe_backend != 'deep_gemm':
-            assert stats["bucket"] == 16
-        out_toks = tok1.tolist()
+        out_toks = run_greedy_decode(worker, B)
         out_h = runner.last_hidden(B).clone()
         worker.close()
-        del worker
+        del worker, runner
+        gc.collect()
         torch.cuda.empty_cache()
         return out_toks, out_h
 
     dg_toks, dg_h = _run("deep_gemm", opt=False)
-    sm_eager_toks, sm_eager_h = _run("sm120_fp4", opt=False)
+    sm_base_toks, sm_base_h = _run("sm120_fp4", opt=False)
     sm_opt_toks, sm_opt_h = _run("sm120_fp4", opt=True)
 
-    rms_cg = (sm_eager_h.float() - sm_opt_h.float()).pow(2).mean().sqrt().item()
-    match_cg = sum(a == b for a, b in zip(sm_eager_toks, sm_opt_toks))
+    rms_cg = (sm_base_h.float() - sm_opt_h.float()).pow(2).mean().sqrt().item()
+    match_cg = sum(a == b for a, b in zip(sm_base_toks, sm_opt_toks))
     rms_dg = (dg_h.float() - sm_opt_h.float()).pow(2).mean().sqrt().item()
     match_dg = sum(a == b for a, b in zip(dg_toks, sm_opt_toks))
     print(
-        f"[PASS] E2E 3-layer [0,2,3] SM120-FP4+TBO+mHC-FP8 (B=16 CUDA Graph): "
-        f"vs_eager={match_cg}/{B} (rms={rms_cg:.6f}), vs_DeepGEMM={match_dg}/{B} (rms={rms_dg:.6f})"
+        f"[CHECK] E2E 3-layer [0,2,3] SM120-FP4+mHC-FP8 (B=16 CUDA Graph): "
+        f"vs_base={match_cg}/{B} (rms={rms_cg:.6f}), vs_DeepGEMM={match_dg}/{B} (rms={rms_dg:.6f})"
     )
-    assert match_cg == B and rms_cg < 5e-3, f"CUDA-Graph/TBO mismatch: {match_cg}/{B}, rms={rms_cg}"
+    mismatches = [
+        (i, base, opt)
+        for i, (base, opt) in enumerate(zip(sm_base_toks, sm_opt_toks), start=1)
+        if base != opt
+    ]
+    assert match_cg == B and rms_cg < 5e-3, (
+        f"SM120 base vs optimized: {match_cg}/{B}, rms={rms_cg}, "
+        f"mismatches (request, base, optimized)={mismatches}"
+    )
     assert rms_dg < 1.5e-2, f"Hidden RMS vs DeepGEMM too large: {rms_dg}"
 
 

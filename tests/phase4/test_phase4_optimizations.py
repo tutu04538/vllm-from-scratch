@@ -4,13 +4,14 @@ Verifies under `benchmarks/isolated.py` (ZERO `vllm` runtime imports):
 1. Fused `mHC + RMSNorm + FP8 1x128 UE8M0` Triton kernel bit-exactness & speedup
 2. Single-collective FP8 Quant-Before-Comm (`pack/unpack_fp8_comm_triton`) bit-exactness & -49.6% bytes
 3. RTX 5090 (170-SM) Marlin config oracle parity & speedup
-4. Full Phase 4 stack (`enable_tbo + fuse_mhc_fp8 + enable_fp8_comm + marlin_5090_tuned`)
+4. Full Phase 4 stack (`fuse_mhc_fp8 + enable_fp8_comm + marlin_5090_tuned`)
    captured & replayed inside a SINGLE CUDA Graph on real DeepSeek-V4 layers `[0, 2, 3]`
    with 100% exact greedy token match against the unoptimized baseline.
 """
 
 from __future__ import annotations
 
+import gc
 import sys
 from pathlib import Path
 
@@ -35,8 +36,8 @@ from dsv4_vllm.kernels.mhc_fp8_quant import (
     pre_with_fp8,
     unpack_fp8_comm_triton,
 )
-from dsv4_vllm.v1.worker.gpu.input_batch import InputBatch
 from dsv4_vllm.v1.worker.gpu.worker import GPUWorker
+from tests.phase4.decode_parity import run_greedy_decode
 
 MODEL_DIR = Path("/data/syh/models/DeepSeek-V4-Flash-0731")
 
@@ -130,13 +131,13 @@ def test_fused_mhc_fp8_and_comm_pack() -> None:
 
 
 @torch.inference_mode()
-def test_e2e_phase4_tbo_cudagraph_parity() -> None:
+def test_e2e_phase4_cudagraph_parity() -> None:
     assert "vllm" not in sys.modules
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     init_single_gpu_parallel()
     try:
-        B = 16  # >= tbo_decode_token_threshold=16 -> triggers static dual-stream TBO inside CUDA Graph!
+        B = 16
 
         def _run_config(*, optimized: bool) -> tuple[list[int], torch.Tensor, float]:
             cfg = VllmConfig(
@@ -146,8 +147,6 @@ def test_e2e_phase4_tbo_cudagraph_parity() -> None:
                     data_parallel_size=1,
                     enable_expert_parallel=False,
                     sequence_parallel=False,
-                    enable_tbo=optimized,
-                    tbo_decode_token_threshold=16,
                     enable_fp8_comm=optimized,
                 ),
                 cache_config=CacheConfig(num_gpu_blocks=64),
@@ -170,42 +169,15 @@ def test_e2e_phase4_tbo_cudagraph_parity() -> None:
             runner = worker.model_runner
             assert runner is not None
 
-            # Allocate 1 logical block per sequence (owners 1..B)
-            for owner in range(1, B + 1):
-                runner.block_tables.append_block_ids(owner, ((owner,), (owner + 32,), (owner + 64,), (owner + 96, owner + 112), (owner + 128, owner + 144)), overwrite=True)
-            runner.block_tables.apply_staged_writes()
-
-            # Step 0: Prefill 4 tokens for each of the B sequences
-            p_ids, p_pos, p_own = [], [], []
-            for owner in range(1, B + 1):
-                for t in range(4):
-                    p_ids.append((owner * 37 + t * 13) % 10000 + 10)
-                    p_pos.append(t)
-                    p_own.append(owner)
-            sample_rows = [i * 4 + 3 for i in range(B)]
-            prefill_batch = InputBatch(
-                ids=p_ids, positions=p_pos, owners=p_own,
-                global_rows=len(p_ids), decode=False, sample_rows=sample_rows,
-            )
-            tok0, _ = runner.execute_step(prefill_batch, allow_graph=False)
-            next_ids = [int(tok0[r].item()) for r in sample_rows]
-
-            # Step 1: Decode B=16 inside captured CUDA Graph (TBO active when optimized=True!)
-            assert runner._use_tbo(B, decode=True) == optimized
-            decode_batch = InputBatch(
-                ids=next_ids, positions=[4] * B, owners=list(range(1, B + 1)),
-                global_rows=B, decode=True,
-            )
-            tok1, stats = runner.execute_step(decode_batch, allow_graph=True)
-            assert stats["bucket"] == 16
-            out_tokens = tok1.tolist()
+            out_tokens = run_greedy_decode(worker, B)
             out_hidden = runner.last_hidden(B).clone()
 
             # Time pure CUDA Graph replay latency
             g = runner.cudagraph.graphs[16]
             replay_us = _bench_us(g.replay, warmup=10, iters=60)
             worker.close()
-            del worker
+            del worker, runner
+            gc.collect()
             torch.cuda.empty_cache()
             return out_tokens, out_hidden, replay_us
 
@@ -217,7 +189,7 @@ def test_e2e_phase4_tbo_cudagraph_parity() -> None:
         assert base_toks == opt_toks, f"Token mismatch!\nbase={base_toks}\nopt ={opt_toks}"
         assert rms < 5e-3, f"Hidden RMS too large: {rms}"
         print(
-            f"[PASS] Phase 4 E2E CUDA-Graph TBO + mHC-FP8 + 5090-Marlin (B=16, layers [0,2,3]): "
+            f"[PASS] Phase 4 E2E CUDA-Graph mHC-FP8 + 5090-Marlin (B=16, layers [0,2,3]): "
             f"exact_tokens=16/16, hidden_rms={rms:.6f}, max_diff={max_diff:.6f}, "
             f"replay_us: base={base_us:.1f}us vs opt={opt_us:.1f}us"
         )
@@ -227,6 +199,6 @@ def test_e2e_phase4_tbo_cudagraph_parity() -> None:
 
 if __name__ == "__main__":
     test_fused_mhc_fp8_and_comm_pack()
-    test_e2e_phase4_tbo_cudagraph_parity()
+    test_e2e_phase4_cudagraph_parity()
     assert "vllm" not in sys.modules
     print("ALL PHASE 4 VERIFICATIONS PASSED!")

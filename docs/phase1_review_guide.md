@@ -26,7 +26,7 @@ config/ (VllmConfig)   +   distributed/ (GroupCoordinator: TP4/DP2/EP8)
 
 | 本项目文件 (`dsv4_vllm/`) | 对应 vLLM 0.28.0 源码 (`vllm/`) | 核心类 / 职责 | 与 vLLM 的精简/差异点 |
 |---|---|---|---|
-| `config/vllm.py` 及同目录 7 个配置 | `vllm/config/{vllm,model,parallel,cache,scheduler,compilation,speculative,kernel}.py` | `VllmConfig` 统一配置容器 | 砍掉多模态/LoRA/PP/ROCm 配置；在 `ParallelConfig` 预留 `enable_tbo` / `enable_fp8_comm`，在 `KernelConfig` 支持 `moe_backend` (`marlin`/`deep_gemm`/`hybrid`)、`mhc_backend` (`triton`/`tilelang`)、`compress_backend` (`triton`/`cute`) |
+| `config/vllm.py` 及同目录 7 个配置 | `vllm/config/{vllm,model,parallel,cache,scheduler,compilation,speculative,kernel}.py` | `VllmConfig` 统一配置容器 | 砍掉多模态/LoRA/PP/ROCm 配置；在 `ParallelConfig` 预留 `enable_fp8_comm`，在 `KernelConfig` 支持 `moe_backend` (`marlin`/`deep_gemm`/`hybrid`)、`mhc_backend` (`triton`/`tilelang`)、`compress_backend` (`triton`/`cute`) |
 | `distributed/parallel_state.py` | `vllm/distributed/parallel_state.py` | `GroupCoordinator`、`get_tp_group()`、`get_dp_group()`、`get_ep_group()`、`get_world_group()` | 完整保留 vLLM 的全局 coordinator 单例 API 与 SP token 切分原语，并补充 `init_single_gpu_parallel()` 支持单卡免 `torchrun` 快速验证与算子微基准 |
 | `model_executor/layers/layernorm.py` | `vllm/model_executor/layers/layernorm.py` | `RMSNorm`、`fused_q_kv_rmsnorm` | 通用 FP32 累加 Triton RMSNorm（支持 512/1536/4096 任意维度，`max_abs=0.0`） |
 | `model_executor/layers/vocab_parallel_embedding.py` | `vllm/model_executor/layers/vocab_parallel_embedding.py` | `VocabParallelEmbedding`、`ParallelLMHead` | `VocabParallelEmbedding` 内置 SP `reduce_scatter_tokens`；`ParallelLMHead` 同时提供 `compute_logits()`（非零温度采样用）与 `greedy()`（CUDA Graph 内高速标量 argmax 规约） |
@@ -82,5 +82,5 @@ config/ (VllmConfig)   +   distributed/ (GroupCoordinator: TP4/DP2/EP8)
 
 **对 Phase 4 优化的关键数据指导**：
 1. 整个 Decode 区间（`M=1..512`, `M/exp <= 12`）：哪怕只算 DeepGEMM 纯 GEMM 时间（`0.375 ms`），也慢于 Marlin 端到端（`0.144–0.321 ms`），根因正是 SM120 `BLOCK_M=128` 填充地板；因此 **Decode 主路径明确应以 Marlin 为主**，并在 Phase 4 针对 5090 170 SM 做 Marlin tile/split-K 精调。
-2. 43 层 × `0.307 ms` ≈ `13.2 ms`（约占 33 ms 总步时的 39%），而无 NVLink PCIe 通信占 30%~40%——**Phase 4 投入产出比最高的战场是 PCIe Quant-Before-Comm（FP8 `all_gather`）+ 双流 CUDA Graph TBO + `mHC+FP8` 融合 + 5090 Marlin 调优**。
+2. 43 层 × `0.307 ms` ≈ `13.2 ms`（约占 33 ms 总步时的 39%），而无 NVLink PCIe 通信占 30%~40%——**Phase 4 投入产出比最高的战场是 PCIe Quant-Before-Comm（FP8 `all_gather`）+ `mHC+FP8` 融合 + 5090 Marlin 调优**。
 

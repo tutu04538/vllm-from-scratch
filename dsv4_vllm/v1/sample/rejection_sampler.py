@@ -2,7 +2,7 @@
 
 Encapsulates both:
 - Pure-decode uniform-K fast path:
-  - Greedy: zero-sync `cumprod` verification (reuses Decode CUDA Graph `precomputed_greedy`)
+  - Greedy: zero-sync `cumprod` verification
   - Stochastic (`top_k <= 0`): single-pass TP-sharded Online-LSE Gumbel-Max + fused One-Hot
     rejection Triton kernel directly on `local_logits` (zero full-vocab AllGather, zero 2nd lm_head)
   - Stochastic (`top_k > 0`): vectorized branchless GPU one-hot rejection + TP broadcast
@@ -184,11 +184,12 @@ class RejectionSampler(nn.Module):
         fast_uniform = uniform_k
 
         if fast_uniform and not all_greedy:
+            # Only the leader owns generators. All ranks must select the same collectives.
             all_unseeded = all(
                 p is not None
                 and (not p.is_greedy)
-                and sampling_states.generators_by_idx[int(idx_np[i])] is None
-                for i, p in enumerate(params_list)
+                and p.seed is None
+                for p in params_list
             )
             if all_unseeded:
                 p0 = params_list[0]
@@ -221,7 +222,9 @@ class RejectionSampler(nn.Module):
             else:
                 assert uniform_params is not None
                 tp = get_tp_group()
-                if uniform_params.top_k <= 0:
+                if uniform_params.top_k <= 0 and (
+                    uniform_params.top_p >= 1.0 or sample_hidden.dtype == torch.bfloat16
+                ):
                     local_l = torch.mm(sample_hidden, lm_head.weight.T)
                     self._rng_step += 1
                     n_emit_raw, emitted_gpu = tp_gumbel_onehot_rejection_from_local_logits(

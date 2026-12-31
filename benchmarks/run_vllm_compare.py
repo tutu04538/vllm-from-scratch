@@ -137,7 +137,6 @@ def server_command(
             "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
-            "--no-enable-tbo",
             "--enable-prefill-a2a" if dsv4_prefill_a2a else "--no-enable-prefill-a2a",
         ]
     if target == "dsv4-vllm-sm120fp4-dspark":
@@ -146,7 +145,6 @@ def server_command(
             "--moe-backend", "sm120_fp4",
             "--fuse-mhc-fp8",
             "--enable-fp8-comm",
-            "--no-enable-tbo",
             "--enable-prefill-a2a" if dsv4_prefill_a2a else "--no-enable-prefill-a2a",
             "--dspark",
             "--adaptive-k",

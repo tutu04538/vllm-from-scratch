@@ -186,8 +186,6 @@ def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
         data_parallel_size=dp,
         enable_expert_parallel=ep,
         sequence_parallel=(not single and args.sequence_parallel),
-        enable_tbo=args.enable_tbo,
-        tbo_decode_token_threshold=args.tbo_threshold,
         enable_fp8_comm=args.enable_fp8_comm,
         enable_prefill_a2a=args.enable_prefill_a2a,
         ep_reduce_dtype=args.ep_reduce_dtype,
@@ -240,7 +238,6 @@ def _ready_metadata(args: argparse.Namespace, vllm_cfg: VllmConfig, num_blocks: 
         "moe_backend": args.moe_backend,
         "mhc_backend": args.mhc_backend,
         "compress_backend": args.compress_backend,
-        "enable_tbo": args.enable_tbo,
         "enable_fp8_comm": args.enable_fp8_comm,
         "enable_prefill_a2a": args.enable_prefill_a2a,
         "marlin_5090_tuned": args.marlin_5090_tuned,
@@ -588,8 +585,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compress-backend", choices=("triton", "cute"), default="triton")
     p.add_argument("--marlin-5090-tuned", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fuse-mhc-fp8", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--enable-tbo", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--tbo-threshold", type=int, default=16)
     p.add_argument("--enable-fp8-comm", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enable-prefill-a2a", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=True)

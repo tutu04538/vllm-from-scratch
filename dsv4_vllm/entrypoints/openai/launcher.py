@@ -2,7 +2,7 @@
 
 Usage:
     python -m dsv4_vllm.entrypoints.openai.launcher /data/syh/models/DeepSeek-V4-Flash-0731 \
-        --port 8000 --served-model-name dsv4 --enable-tbo --enable-fp8-comm --dspark --adaptive-k
+        --port 8000 --served-model-name dsv4 --enable-fp8-comm --dspark --adaptive-k
 """
 
 from __future__ import annotations
@@ -48,8 +48,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compress-backend", choices=("triton", "cute"), default="triton")
     p.add_argument("--marlin-5090-tuned", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--fuse-mhc-fp8", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--enable-tbo", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--tbo-threshold", type=int, default=16)
     p.add_argument("--enable-fp8-comm", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enable-prefill-a2a", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=True)
@@ -90,7 +88,6 @@ def main(args: argparse.Namespace) -> None:
         "--compress-backend", args.compress_backend,
         "--ep-reduce-dtype", args.ep_reduce_dtype,
         "--tp-reduce-dtype", args.tp_reduce_dtype,
-        "--tbo-threshold", str(args.tbo_threshold),
         "--dspark-verifier", args.dspark_verifier,
         "--dspark-tokens", str(args.dspark_tokens),
         "--dspark-max-batch", str(args.dspark_max_batch),
@@ -107,7 +104,6 @@ def main(args: argparse.Namespace) -> None:
         coord_args.append("--adaptive-k")
     coord_args.append("--marlin-5090-tuned" if args.marlin_5090_tuned else "--no-marlin-5090-tuned")
     coord_args.append("--fuse-mhc-fp8" if args.fuse_mhc_fp8 else "--no-fuse-mhc-fp8")
-    coord_args.append("--enable-tbo" if args.enable_tbo else "--no-enable-tbo")
     coord_args.append("--enable-fp8-comm" if args.enable_fp8_comm else "--no-enable-fp8-comm")
     coord_args.append("--enable-prefill-a2a" if args.enable_prefill_a2a else "--no-enable-prefill-a2a")
     coord_args.append("--sequence-parallel" if args.sequence_parallel else "--no-sequence-parallel")

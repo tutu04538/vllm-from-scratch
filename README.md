@@ -11,7 +11,8 @@ Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC
 1. **Hybrid MoE Communication (`Single-Shot FP8-AgRs` + `1-Sync Deduplicated FP8-All2All` + Prefill TBO)**
    - Orthogonal `FusedMoEModularKernel` separating communication (`prepare_finalize/`) from expert compute (`experts/`).
    - **Small-M / Decode (`< 512` rows)**: **Single-Shot FP8-AgRs** packs FP8 activations, UE8M0 scales, Top-K IDs, and weights into a single contiguous EP8 `AllGather` (static shape, CUDA Graph compatible).
-   - **Large Prefill & Asymmetric DP2 (`≥ 512` rows)**: **1-Sync Deduplicated FP8-All2All** piggybacks per-expert token counts onto the single metadata exchange, providing both variable-split `all_to_all_single` arguments and exact 128-aligned DeepGEMM row counts (cutting padded blocks by 45%–76% vs worst-case upper bounds), paired with dual-stream **Prefill Two-Batch Overlap (TBO)**.
+   - **Large Prefill & Asymmetric DP2 (`global_rows > 512` with asymmetric execution enabled)**: **1-Sync Deduplicated FP8-All2All** piggybacks per-expert token counts onto the single metadata exchange, providing both variable-split `all_to_all_single` arguments and exact 128-aligned DeepGEMM row counts (cutting padded blocks by 45%–76% vs worst-case upper bounds).
+   - **Prefill Two-Batch Overlap (TBO)** runs only for eager prefill or mixed batches when a second stream is available, the largest DP rank has at least 1,024 active rows, and the local padded row count is at least 16 and divisible by twice the TP size. Pure decode runs as a single batch in eager mode and CUDA Graphs.
 2. **Custom SM120 MXFP4 W4A8 CUDA Kernel (`csrc_sm120_w4a8/`)**
    - DeepGEMM grouped GEMM requires 128-row padding per expert, wasting compute on small-M decode.
    - Implements a fine-grained **M=16, K=256** SM120 MXFP4 W4A8 CUDA kernel (`mma.sync.aligned.m16n8k32.e4m3`, `ldmatrix.m8n8.x4`, `cp.async` double buffering) that directly consumes DeepGEMM's MN-major int32 scale layout—sharing weights and scales between Decode and Prefill with zero memory duplication.
@@ -19,9 +20,10 @@ Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC
 3. **DSpark Speculative Decoding (`v1/spec_decode/`)**
    - Parallel block drafting (`[anchor, MASK×4]`) + low-rank Markov bigram head (`rank=256`) with unified single-graph greedy proposing (`draft_sample_method='greedy'`).
    - Dedicated 128-token ring draft KV cache, Prefill 128-window tail trimming, dual CUDA Graphs (`observe_graphs` + `graphs`), and load-adaptive DSpark toggle / draft length (`K = 4 / 3`).
-4. **Single-Pass TP-Sharded Online-LSE Gumbel-Max & Fused Rejection Sampling (`kernels/fused_rejection_sample.py`)**
-   - Eliminates full-vocabulary (129K) TP `AllGather` and $O(V\log V)$ sorting on PCIe-only GPUs.
-   - Each TP rank scans its local 1/4 vocabulary shard once to emit **7 `float32` scalars/row** (`shard_max`, `shard_sumexp`, `draft_z`, full & residual Gumbel-Max winners), combined via a 2-Pass distributed 256×256 histogram for exact `top_p` / `min_p` thresholds and an ~8 μs fused One-Hot rejection kernel.
+4. **TP-sharded BF16 Radix Top-P and fused one-hot rejection** (`kernels/bf16_radix_top_p.py`, `kernels/fused_rejection_sample.py`)
+   - Uniform, unseeded BF16 batches without Top-K can sample directly from contiguous TP vocabulary shards. For Top-P, order the unscaled BF16 scores by high and low byte, keep the shortest prefix reaching the requested mass, and break ties by ascending global token ID. Both Gumbel winners and draft acceptance use this same cutoff.
+   - With Top-P enabled, each row uses a global maximum reduction, a 256-bin FP64 mass AllReduce, a 256-bin int32 count AllGather, and a final 7-FP32 candidate AllGather. The pure temperature path only needs the last gather. Min-P alone adds the maximum reduction.
+   - Seeded requests and unsupported batch layouts use a full-vocabulary fallback with stable Top-P ordering. Fast-path draws, speculative corrections, and acceptance decisions use distinct Philox streams. Outputs own their storage through asynchronous device-to-host copies.
 5. **Master-Worker Async Pipeline & Pure MRV2 (`v1/engine/`, `v1/executor/`, `v1/worker/gpu/`)**
    - `DPCoordinator` + 2× CPU-only `DPEngineCoreProc` + 8× `WorkerProc` communicating via lock-free POSIX SHM (`ShmRingBuffer` + `SpinCondition`).
    - `WorkerAsyncOutputCopy` background thread on a dedicated `output_copy_stream`, 2-deep `batch_queue` + async idle-DP dummy lockstep (`_pending_dummy`), persistent GPU `RequestState`, multi-buffered `UvaBufferPool`, stream-ordered `StagedWriteTensor` / `FusedStagedWriter`, and a unified Triton `_prepare_inputs_kernel`.
@@ -36,6 +38,7 @@ Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC
 All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Flash-0731** with DSpark speculative decoding (`dsv4-vllm-sm120fp4-dspark` vs `vllm-dp4-deepgemm-dspark`) under identical parallel topology (`TP4 × DP2 × EP8`, FP8 KV cache, `block_size=256`, `max_model_len=9216`, `max_num_seqs=128`, `--prefill-token-budget 2048`, identical 19 CUDA Graph sizes, `vllm_compile=False`, `failed = 0`). Chat benchmarks (`ShareGPT` and `GSM8K`) are verified to produce **0-token prompt difference** across both engines under identical DeepSeek-V4 chat template & thinking mode settings.
 
 > **Benchmark Provenance**:
+> - Historical runs below predate the sampling fixes. Re-run stochastic benchmarks before using these numbers to evaluate Radix Top-P, sampling quality, or current serving throughput.
 > - **ShareGPT** and **GSM8K (`max=2048` / Non-Thinking)** were measured on commit **`07898ab`** (APC OFF).
 > - **GSM8K Thinking (`max=8192`)** and **Industrial Workload Profiles (APC ON)** were measured on commit **`df61759`** (5-group Hybrid APC + Stateful LRU DP routing).
 > - Commit **`33b5e0c`** adds fill-efficiency MoE kernel dispatch (`local_pairs / total_padded`), verified via isolated unit tests (`tests/phase4/test_moe_fill_efficiency_dispatch.py`); the tables below reflect the exact measured `07898ab` / `df61759` runs prior to that patch.
@@ -78,7 +81,7 @@ All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Fl
 | **Coding Agent `7K+1K/512` `c=16`** (`N=48`) | `935.6` (`77.6 / 1,411 ms`) | `697.8` (`55.0 / 1,963 ms`) | `0.75×` (prefill-bound) |
 | **Coding Agent `7K+1K/512` `c=32`** (`N=64`) | `1,362.7` (`62.7 / 2,699 ms`) | `1,170.2` (`51.7 / 3,023 ms`) | `0.86×` (prefill-bound) |
 
-> On Coding Agent (`87.5%` prefix reuse, `16:1` input/output ratio), enabling 5-group Hybrid APC speeds up `dsv4_vllm` `c=32` by **2.26×–2.37×** vs APC OFF (`516.7 → 1,170–1,227 tok/s`), while high-concurrency `c=16/32` remains prefill-step-bound (`~395 ms` vs vLLM `~280 ms` per 8K-context chunked prefill step) due to `--no-enable-tbo`, the pre-`33b5e0c` `m <= 1024` SM120-kernel fallback on 1K delta prefills, and per-layer A2A metadata sync under CPU load.
+> On Coding Agent (`87.5%` prefix reuse, `16:1` input/output ratio), enabling 5-group Hybrid APC speeds up `dsv4_vllm` `c=32` by **2.26×–2.37×** vs APC OFF (`516.7 → 1,170–1,227 tok/s`), while high-concurrency `c=16/32` remains prefill-step-bound (`~395 ms` vs vLLM `~280 ms` per 8K-context chunked prefill step). Those measurements predate `33b5e0c` and include the `m <= 1024` SM120-kernel fallback on 1K delta prefills and per-layer A2A metadata sync under CPU load.
 
 ---
 
@@ -115,6 +118,11 @@ PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 python3 benchmarks/isolate
 PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 python3 benchmarks/isolated.py tests/phase4/test_moe_fill_efficiency_dispatch.py
 PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 python3 benchmarks/isolated.py tests/phase3/test_phase3_engine_and_openai.py
 
+# Sampling regression tests (synthetic logits, no checkpoint required)
+PYTHONPATH=. CUDA_VISIBLE_DEVICES=0 python3 benchmarks/isolated.py tests/phase4/test_tp_radix_sampling.py
+PYTHONPATH=. CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m torch.distributed.run --standalone --nproc_per_node=4 \
+  benchmarks/isolated.py tests/phase4/test_tp_radix_sampling.py
+
 # 4-GPU TP2xDP2xEP4 Master-Worker + POSIX SHM + Async lockstep test
 PYTHONPATH=. CUDA_VISIBLE_DEVICES=0,1,2,3 python3 benchmarks/isolated.py tests/phase3/test_master_worker_dp_shm.py
 
@@ -123,4 +131,3 @@ PYTHONPATH=. python3 benchmarks/run_vllm_compare.py --suite all \
   --targets vllm-dp4-deepgemm-dspark dsv4-vllm-sm120fp4-dspark \
   --output-dir benchmarks/results/full_8x5090_compare
 ```
-
