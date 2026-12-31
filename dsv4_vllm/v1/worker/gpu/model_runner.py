@@ -156,14 +156,6 @@ class GPUModelRunner:
         )
         self._last_hidden: torch.Tensor | None = None
         self._last_aux_hidden: torch.Tensor | None = None
-        self.local_logits = torch.empty(
-            (self.cudagraph.max_captured_size, model.lm_head.shard_size),
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        self._last_local_logits: torch.Tensor | None = None
-        self._local_logits_valid: bool = False
-        self.sampled = torch.empty(self.max_tokens, device=device, dtype=torch.long)
 
         # 4-slot pinned host ring for zero-malloc AsyncOutput D2H (safe for batch_queue_size=2).
         max_emit = max(1, dspark_k + 1)
@@ -345,42 +337,17 @@ class GPUModelRunner:
             hidden = out
             self._last_aux_hidden = None
 
+        # Mirror upstream vLLM: CUDA Graph ends at `hidden_states`; lm_head & sampling run in `sample()`.
         if decode and n <= self.hidden.size(0):
             self.hidden[:n].copy_(hidden)
             self._last_hidden = None
         else:
             self._last_hidden = hidden
 
-        if decode:
-            self._local_logits_valid = True
-            if n <= self.local_logits.size(0):
-                torch.mm(hidden, self.model.lm_head.weight.T, out=self.local_logits[:n])
-                self._last_local_logits = None
-                self.sampled[:n].copy_(
-                    self.model.lm_head.greedy_from_shard(self.local_logits[:n])
-                )
-            else:
-                local_l = torch.mm(hidden, self.model.lm_head.weight.T)
-                self._last_local_logits = local_l
-                self.sampled[:n].copy_(self.model.lm_head.greedy_from_shard(local_l))
-        else:
-            # Eager Prefill / Mixed: defer lm_head & greedy/stochastic sampling to `sample()`.
-            self._last_local_logits = None
-            self._local_logits_valid = False
-
     def last_hidden(self, n: int) -> torch.Tensor:
         if self._last_hidden is not None:
             return self._last_hidden[:n]
         return self.hidden[:n]
-
-    def last_local_logits(self, n: int) -> torch.Tensor | None:
-        if not self._local_logits_valid:
-            return None
-        if self._last_local_logits is not None:
-            return self._last_local_logits[:n]
-        if n <= self.local_logits.size(0):
-            return self.local_logits[:n]
-        return None
 
     # ------------------------------------------------------------------
     # Warmup & CUDA Graph capture
@@ -456,11 +423,13 @@ class GPUModelRunner:
         lm = self.model.lm_head
         shard_start = lm.tp_rank * lm.shard_size
         vocab_size = lm.num_embeddings
-        for r in (1, 2, 4, 8, 16, 32, 64):
-            if r <= self.local_logits.size(0):
+        max_rows = min(self.cudagraph.max_captured_size, max(16, 16 * (self.max_spec_tokens + 1)))
+        dummy_logits = torch.zeros((max_rows, lm.shard_size), dtype=torch.bfloat16, device=self.device)
+        for r in (1, 16):
+            if r <= max_rows:
                 for top_p_w in (1.0, 0.95):
                     _ = tp_gumbel_sample_from_local_logits(
-                        self.local_logits[:r],
+                        dummy_logits[:r],
                         temperature=0.6,
                         shard_start=shard_start,
                         vocab_size=vocab_size,
@@ -470,13 +439,13 @@ class GPUModelRunner:
                     )
         if self.speculator is not None and self.max_spec_tokens > 0:
             for k in sorted({3, self.max_spec_tokens}):
-                for b in (1, 2, 4, 8, 16):
+                for b in (1, 2, 16):
                     rows = b * (k + 1)
-                    if rows <= self.local_logits.size(0):
+                    if rows <= max_rows:
                         draft_w = torch.zeros((b, k), dtype=torch.long, device=self.device)
                         for top_p_w in (1.0, 0.95):
                             _ = tp_gumbel_onehot_rejection_from_local_logits(
-                                self.local_logits[:rows],
+                                dummy_logits[:rows],
                                 draft_w,
                                 temperature=0.6,
                                 shard_start=shard_start,
@@ -485,6 +454,7 @@ class GPUModelRunner:
                                 tp_group=tp,
                                 top_p=top_p_w,
                             )
+        del dummy_logits
         torch.cuda.synchronize(self.device)
 
     @torch.inference_mode()
@@ -816,8 +786,6 @@ class GPUModelRunner:
         if batch_desc.use_cudagraph:
             assert batch_desc.graph_bucket is not None
             self._last_hidden = None
-            self._last_local_logits = None
-            self._local_logits_valid = True
             self.cudagraph.graphs[batch_desc.graph_bucket].replay()
             self.cudagraph.replays[batch_desc.graph_bucket] += 1
             aux_buf = self.model.model._aux_hidden_buf
@@ -881,8 +849,7 @@ class GPUModelRunner:
         input_batch: InputBatch,
         batch_desc: BatchExecutionDescriptor,
     ) -> SamplerOutput:
-        """Dispatch to `Sampler` or `RejectionSampler` (mirrors upstream `GPUModelRunner.sample`)."""
-        local_l = self.last_local_logits(input_batch.num_tokens)
+        """Dispatch to `Sampler` or `RejectionSampler` (1:1 upstream `GPUModelRunner.sample`)."""
         if batch_desc.dspark_active or input_batch.num_draft_tokens > 0:
             assert self.sampler.sampling_states is not None
             return self.rejection_sampler.sample_batch(
@@ -892,9 +859,6 @@ class GPUModelRunner:
                 self.sampler.sampling_states,
                 self.req_states.prefill_len.gpu,
                 self.input_buffers,
-                local_logits=local_l,
-                precomputed_greedy=self.sampled,
-                decode_mode=batch_desc.decode_mode,
             )
         return self.sampler.sample_batch(
             hidden_states,
@@ -902,9 +866,6 @@ class GPUModelRunner:
             self.model.lm_head,
             self.req_states.prefill_len.gpu,
             self.input_buffers,
-            local_logits=local_l,
-            precomputed_greedy=self.sampled,
-            decode_mode=batch_desc.decode_mode,
         )
 
     def postprocess_sampled(

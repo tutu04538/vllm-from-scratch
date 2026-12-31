@@ -208,12 +208,8 @@ class Sampler(nn.Module):
         lm_head: ParallelLMHead,
         prefill_len_gpu: torch.Tensor,
         input_buffers: InputBuffers,
-        *,
-        local_logits: torch.Tensor | None = None,
-        precomputed_greedy: torch.Tensor | None = None,
-        decode_mode: bool = False,
     ) -> SamplerOutput:
-        """Sample one token per request in `input_batch` (non-final chunks masked to 0 on GPU)."""
+        """Compute lm_head on active sample rows only & sample (non-final chunks masked on GPU)."""
         assert self.sampling_states is not None
         device = hidden_states.device
         b = input_batch.num_reqs
@@ -243,19 +239,16 @@ class Sampler(nn.Module):
                 stoch_positions.append(i)
 
         contiguous_decode = (
-            decode_mode
-            and not input_batch.has_prefill
+            (not input_batch.has_prefill)
             and input_batch.num_draft_tokens == 0
             and b == input_batch.num_tokens
         )
+        sampled_1d = torch.zeros(b, dtype=torch.long, device=device)
 
-        if contiguous_decode and precomputed_greedy is not None:
-            sampled_1d = precomputed_greedy[:b].clone()
-        elif decode_mode and precomputed_greedy is not None:
-            sampled_1d = precomputed_greedy.index_select(0, input_batch.logits_indices)
-        else:
-            sampled_1d = torch.zeros(b, dtype=torch.long, device=device)
-            if greedy_positions:
+        if greedy_positions:
+            if len(greedy_positions) == b and contiguous_decode:
+                sampled_1d = lm_head.greedy(hidden_states[:b])
+            else:
                 g_rows = [int(q_starts[i + 1]) - 1 for i in greedy_positions]
                 g_row_gpu = input_buffers.copy_row_indices_uva(g_rows)
                 g_toks = lm_head.greedy(hidden_states.index_select(0, g_row_gpu))
@@ -277,46 +270,47 @@ class Sampler(nn.Module):
                 gens.append(states.generators_by_idx[ridx])
 
             if len(stoch_positions) == b and contiguous_decode:
-                p0 = params_list[0]
-                pure_uniform = (
-                    all(g is None for g in gens)
-                    and p0.temperature > 0.0
-                    and p0.top_k <= 0
-                    and all(
-                        (p.temperature, p.top_k, p.top_p, p.min_p)
-                        == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
-                        for p in params_list
-                    )
-                )
-                if pure_uniform and local_logits is not None:
-                    self._rng_step += 1
-                    sampled_1d = tp_gumbel_sample_from_local_logits(
-                        local_logits,
-                        temperature=p0.temperature,
-                        shard_start=lm_head.tp_rank * lm_head.shard_size,
-                        vocab_size=lm_head.num_embeddings,
-                        seed=self._rng_step,
-                        tp_group=tp,
-                        top_p=p0.top_p,
-                        min_p=p0.min_p,
-                    )
-                else:
-                    logits = (
-                        lm_head.gather_from_shard(local_logits)
-                        if local_logits is not None
-                        else lm_head.compute_logits(hidden_states[:b])
-                    )
-                    sampled_1d = sample_from_logits(logits, params_list, gens, tp_group=tp)
+                st_hidden = hidden_states[:b]
             else:
                 rows_for_stoch = [int(q_starts[i + 1]) - 1 for i in stoch_positions]
                 row_gpu = input_buffers.copy_row_indices_uva(rows_for_stoch)
-                logits = lm_head.compute_logits(hidden_states.index_select(0, row_gpu))
+                st_hidden = hidden_states.index_select(0, row_gpu)
+
+            p0 = params_list[0]
+            pure_uniform = (
+                all(g is None for g in gens)
+                and p0.temperature > 0.0
+                and p0.top_k <= 0
+                and all(
+                    (p.temperature, p.top_k, p.top_p, p.min_p)
+                    == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
+                    for p in params_list
+                )
+            )
+            if pure_uniform:
+                # Single-pass TP-sharded Online-LSE Gumbel-Max directly on local_logits (works for
+                # BOTH decode AND prefill/mixed with zero full-vocab AllGather!).
+                local_l = torch.mm(st_hidden, lm_head.weight.T)
+                self._rng_step += 1
+                tok_st = tp_gumbel_sample_from_local_logits(
+                    local_l,
+                    temperature=p0.temperature,
+                    shard_start=lm_head.tp_rank * lm_head.shard_size,
+                    vocab_size=lm_head.num_embeddings,
+                    seed=self._rng_step,
+                    tp_group=tp,
+                    top_p=p0.top_p,
+                    min_p=p0.min_p,
+                )
+            else:
+                logits = lm_head.compute_logits(st_hidden)
                 tok_st = sample_from_logits(logits, params_list, gens, tp_group=tp)
-                if len(stoch_positions) == b:
-                    sampled_1d = tok_st
-                else:
-                    pos_gpu = input_buffers.copy_positions_uva(stoch_positions)
-                    sampled_1d.index_copy_(0, pos_gpu, tok_st)
+
+            if len(stoch_positions) == b:
+                sampled_1d = tok_st
+            else:
+                pos_gpu = input_buffers.copy_positions_uva(stoch_positions)
+                sampled_1d.index_copy_(0, pos_gpu, tok_st)
 
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             input_buffers.ones_reqs[:b],

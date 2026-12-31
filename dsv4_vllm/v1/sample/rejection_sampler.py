@@ -144,12 +144,8 @@ class RejectionSampler(nn.Module):
         sampling_states: SamplingStates,
         prefill_len_gpu: torch.Tensor,
         input_buffers: InputBuffers,
-        *,
-        local_logits: torch.Tensor | None = None,
-        precomputed_greedy: torch.Tensor | None = None,
-        decode_mode: bool = False,
     ) -> SamplerOutput:
-        """Verify drafted tokens + sample bonus/prefill tokens for the entire `InputBatch`."""
+        """Compute lm_head on active verify/sample rows only & run lossless rejection sampling."""
         device = hidden_states.device
         b = input_batch.num_reqs
         if b == 0:
@@ -207,10 +203,7 @@ class RejectionSampler(nn.Module):
             draft_mat = input_batch.input_ids[:active].view(b, stride)[:, 1:].to(torch.long)
 
             if all_greedy:
-                if decode_mode and precomputed_greedy is not None:
-                    target_mat = precomputed_greedy[:active].view(b, stride)
-                else:
-                    target_mat = lm_head.greedy(hidden_states[:active]).view(b, stride)
+                target_mat = lm_head.greedy(hidden_states[:active]).view(b, stride)
                 if k0 > 0:
                     matches = target_mat[:, :k0] == draft_mat
                     n_acc = matches.to(torch.long).cumprod(dim=1).sum(dim=1)
@@ -221,10 +214,9 @@ class RejectionSampler(nn.Module):
             else:
                 assert uniform_params is not None
                 tp = get_tp_group()
-                local_l = local_logits
-                if local_l is None and uniform_params.top_k <= 0:
+                if uniform_params.top_k <= 0:
+                    # Compute sharded local_logits ONCE and run fused TP Online-LSE One-Hot rejection.
                     local_l = torch.mm(hidden_states[:active], lm_head.weight.T)
-                if local_l is not None and uniform_params.top_k <= 0:
                     self._rng_step += 1
                     n_emit_raw, emitted_gpu = tp_gumbel_onehot_rejection_from_local_logits(
                         local_l,
@@ -238,11 +230,7 @@ class RejectionSampler(nn.Module):
                         min_p=uniform_params.min_p,
                     )
                 else:
-                    logits = (
-                        lm_head.gather_from_shard(local_l)
-                        if local_l is not None
-                        else lm_head.compute_logits(hidden_states[:active])
-                    )
+                    logits = lm_head.compute_logits(hidden_states[:active])
                     buf = torch.empty((b, stride + 1), dtype=torch.long, device=device)
                     if tp.is_first_rank:
                         probs_3d = prepare_probs(logits, uniform_params).view(b, stride, -1)
@@ -261,7 +249,7 @@ class RejectionSampler(nn.Module):
                 input_batch.cu_num_logits,
                 input_batch.idx_mapping,
                 prefill_len_gpu,
-                    )
+            )
             return SamplerOutput(emitted_gpu, num_sampled, num_rejected)
 
         # ---- General Path: Prefill, Mixed Prefill+Decode, Heterogeneous K, or Seeded ----
@@ -363,52 +351,39 @@ class RejectionSampler(nn.Module):
                 n_emit_raw[i] = buf[idx_s, 0]
                 emitted_gpu[i] = buf[idx_s, 1:]
 
-        # 2) Compute greedy tokens ONCE for active greedy rows when not already computed in-graph.
-        greedy_src = precomputed_greedy
-        if (not decode_mode) or (greedy_src is None):
-            greedy_row_indices: list[int] = []
-            for i in range(b):
-                if is_non_final[i]:
-                    continue
-                p = sampling_states.params_by_idx[int(idx_np[i])]
-                assert p is not None
-                if p.is_greedy:
-                    q_s, q_e = int(q_starts[i]), int(q_starts[i + 1])
-                    if bool(is_prefill_np[i]):
-                        greedy_row_indices.append(q_e - 1)
-                    else:
-                        greedy_row_indices.extend(range(q_s, q_s + int(k_per_req[i]) + 1))
-            if greedy_row_indices:
-                assert precomputed_greedy is not None
-                g_idx = input_buffers.copy_row_indices_uva(greedy_row_indices)
-                precomputed_greedy.index_copy_(
-                    0, g_idx, lm_head.greedy(hidden_states.index_select(0, g_idx))
-                )
-                greedy_src = precomputed_greedy
-
+        # 2) Compute greedy tokens ONCE for active greedy rows (no shared graph buffer needed).
+        greedy_items: list[tuple[int, bool, int, int, int, int]] = []
+        greedy_row_indices: list[int] = []
         for i in range(b):
             if is_non_final[i]:
                 continue
             p = sampling_states.params_by_idx[int(idx_np[i])]
             assert p is not None
-            if not p.is_greedy:
-                continue
-            assert greedy_src is not None
-            q_s, q_e = int(q_starts[i]), int(q_starts[i + 1])
-            if bool(is_prefill_np[i]):
-                emitted_gpu[i, 0] = greedy_src[q_e - 1]
-                n_emit_raw[i] = 1
-            else:
-                k_c = int(k_per_req[i])
-                stride_i = k_c + 1
-                t_vec = greedy_src[q_s : q_s + stride_i]
-                if k_c > 0:
-                    draft_i = input_batch.input_ids[q_s + 1 : q_s + stride_i].to(torch.long)
-                    m = (t_vec[:k_c] == draft_i).to(torch.long).cumprod(dim=0).sum()
+            if p.is_greedy:
+                is_pf = bool(is_prefill_np[i])
+                q_s, q_e = int(q_starts[i]), int(q_starts[i + 1])
+                k_c = 0 if is_pf else int(k_per_req[i])
+                r0 = (q_e - 1) if is_pf else q_s
+                ln = 1 if is_pf else (k_c + 1)
+                greedy_items.append((i, is_pf, q_s, k_c, len(greedy_row_indices), ln))
+                greedy_row_indices.extend(range(r0, r0 + ln))
+
+        if greedy_items:
+            g_idx = input_buffers.copy_row_indices_uva(greedy_row_indices)
+            g_toks = lm_head.greedy(hidden_states.index_select(0, g_idx))
+            for i, is_pf, q_s, k_c, off_g, ln_g in greedy_items:
+                if is_pf:
+                    emitted_gpu[i, 0] = g_toks[off_g]
+                    n_emit_raw[i] = 1
                 else:
-                    m = torch.zeros((), dtype=torch.long, device=device)
-                emitted_gpu[i, :stride_i] = t_vec
-                n_emit_raw[i] = m + 1
+                    t_vec = g_toks[off_g : off_g + ln_g]
+                    if k_c > 0:
+                        draft_i = input_batch.input_ids[q_s + 1 : q_s + ln_g].to(torch.long)
+                        m = (t_vec[:k_c] == draft_i).to(torch.long).cumprod(dim=0).sum()
+                    else:
+                        m = torch.zeros((), dtype=torch.long, device=device)
+                    emitted_gpu[i, :ln_g] = t_vec
+                    n_emit_raw[i] = m + 1
 
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             n_emit_raw,
