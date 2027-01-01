@@ -1,87 +1,79 @@
-# `dsv4_vllm` — Lightweight Inference Engine for DeepSeek-V4-Flash-0731 on 8×RTX 5090
+# `dsv4_vllm` — DeepSeek-V4-Flash-0731 on 8×RTX 5090
 
-A standalone inference engine for **DeepSeek-V4-Flash-0731** (43 hybrid SWA / C4+Indexer / C128 attention layers + 256-expert MoE + 3-stage DSpark speculative drafter) targeting consumer multi-GPU clusters without NVLink (**8×RTX 5090, 32 GiB GDDR7, SM120 / Blackwell, dual-socket PCIe Gen5**, `TP4 × DP2 × EP8 + SP`).
+A standalone inference engine for **DeepSeek-V4-Flash-0731** on eight 32 GiB RTX 5090 GPUs connected over PCIe. It runs 43 target layers with hybrid attention, 256 routed experts and an optional three-stage DSpark drafter. The eight-GPU configuration uses **TP4 × DP2 × EP8** with sequence parallelism.
 
-Architected after **vLLM 0.28.0 V1** (Master-Worker POSIX SHM `MessageQueue` IPC, `AsyncScheduler`, pure-GPU `ModelRunner V2` with UVA pools & `StagedWriteTensor`, unified shared hybrid `BlockPool` with Automatic Prefix Caching), with zero runtime `vllm` imports (`benchmarks/isolated.py` verified).
+The engine follows the vLLM V1 architecture. The [isolation wrapper](benchmarks/isolated.py) blocks upstream `vllm` imports in the serving processes. The paired benchmark uses upstream vLLM separately as a reference.
 
----
+[Serving results](#serving-results) · [ShareGPT and GSM8K](#sharegpt-and-gsm8k) · [Implementation](#implementation) · [Verification](#verification--benchmarking)
 
-## Key Optimizations for Non-NVLink 8×RTX 5090
+## Serving results
 
-1. **Hybrid MoE Communication (`Single-Shot FP8-AgRs` + `1-Sync Deduplicated FP8-All2All` + Prefill TBO)**
-   - Orthogonal `FusedMoEModularKernel` separating communication (`prepare_finalize/`) from expert compute (`experts/`).
-   - **Small-M / Decode (`< 512` rows)**: **Single-Shot FP8-AgRs** packs FP8 activations, UE8M0 scales, Top-K IDs, and weights into a single contiguous EP8 `AllGather` (static shape, CUDA Graph compatible).
-   - **Large Prefill & Asymmetric DP2 (`global_rows > 512` with asymmetric execution enabled)**: **1-Sync Deduplicated FP8-All2All** piggybacks per-expert token counts onto the single metadata exchange, providing both variable-split `all_to_all_single` arguments and exact 128-aligned DeepGEMM row counts (cutting padded blocks by 45%–76% vs worst-case upper bounds).
-   - **Prefill Two-Batch Overlap (TBO)** runs only for eager prefill or mixed batches when a second stream is available, the largest DP rank has at least 1,024 active rows, and the local padded row count is at least 16 and divisible by twice the TP size. Pure decode runs as a single batch in eager mode and CUDA Graphs.
-2. **Custom SM120 MXFP4 W4A8 CUDA Kernel (`csrc_sm120_w4a8/`)**
-   - DeepGEMM grouped GEMM requires 128-row padding per expert, wasting compute on small-M decode.
-   - Implements a fine-grained **M=16, K=256** SM120 MXFP4 W4A8 CUDA kernel (`mma.sync.aligned.m16n8k32.e4m3`, `ldmatrix.m8n8.x4`, `cp.async` double buffering) that directly consumes DeepGEMM's MN-major int32 scale layout—sharing weights and scales between Decode and Prefill with zero memory duplication.
-   - **Fill-efficiency kernel dispatch**: on deduplicated All2All inputs, selects DeepGEMM vs SM120 M=16 using exact zero-extra-sync `local_pairs` and `total_padded` (`local_pairs >= 512` and `local_pairs / total_padded >= 0.25`), preventing mid-sized delta prefills from falling back to the small-M decode kernel; falls back to `m * k > 32 * num_experts` on unfiltered AgRs.
-3. **DSpark Speculative Decoding (`v1/spec_decode/`)**
-   - Parallel block drafting (`[anchor, MASK×4]`) + low-rank Markov bigram head (`rank=256`) with unified single-graph greedy proposing (`draft_sample_method='greedy'`).
-   - Dedicated 128-token ring draft KV cache, Prefill 128-window tail trimming, dual CUDA Graphs (`observe_graphs` + `graphs`), and load-adaptive DSpark toggle / draft length (`K = 4 / 3`).
-4. **TP-sharded BF16 Radix Top-P and fused one-hot rejection** (`kernels/bf16_radix_top_p.py`, `kernels/fused_rejection_sample.py`)
-   - Uniform, unseeded BF16 batches without Top-K can sample directly from contiguous TP vocabulary shards. For Top-P, order the unscaled BF16 scores by high and low byte, keep the shortest prefix reaching the requested mass, and break ties by ascending global token ID. Both Gumbel winners and draft acceptance use this same cutoff.
-   - With Top-P enabled, each row uses a global maximum reduction, a 256-bin FP64 mass AllReduce, a 256-bin int32 count AllGather, and a final 7-FP32 candidate AllGather. The pure temperature path only needs the last gather. Min-P alone adds the maximum reduction.
-   - Seeded requests and unsupported batch layouts use a full-vocabulary fallback with stable Top-P ordering. Fast-path draws, speculative corrections, and acceptance decisions use distinct Philox streams. Outputs own their storage through asynchronous device-to-host copies.
-5. **Master-Worker Async Pipeline & Pure MRV2 (`v1/engine/`, `v1/executor/`, `v1/worker/gpu/`)**
-   - `DPCoordinator` + 2× CPU-only `DPEngineCoreProc` + 8× `WorkerProc` communicating via lock-free POSIX SHM (`ShmRingBuffer` + `SpinCondition`).
-   - `WorkerAsyncOutputCopy` background thread on a dedicated `output_copy_stream`, 2-deep `batch_queue` + async idle-DP dummy lockstep (`_pending_dummy`), persistent GPU `RequestState`, multi-buffered `UvaBufferPool`, stream-ordered `StagedWriteTensor` / `FusedStagedWriter`, and a unified Triton `_prepare_inputs_kernel`.
-6. **5-Group Hybrid Automatic Prefix Caching & Stateful LRU DP Routing (`v1/core/`, `v1/engine/coordinator.py`)**
-   - Unified prefix hashing across DeepSeek-V4's 5 hybrid KV groups (`swa_lo`, `swa_hi`, `full_history`, `c4_state`, `c128_state`) with DSpark 128-token uncached tail invariant and a 2-tier `BlockPool` (draining transient uncached scratch blocks before evicting cached LRU blocks).
-   - Stateful LRU `prefix_to_ranks` DP coordinator with `max_imbalance` and `dspark_max_batch` cliff protection: pins recurring sessions to warm replicas while balancing unseen prompts strictly evenly across DP ranks.
+**At 128 concurrent requests, the engine produced 2,236 output tokens/s with speculation disabled.** The faster of the two vLLM backends reached 1,868 tokens/s. Mean time to first token (TTFT) fell from 2.60 s to 1.91 s.
 
----
+These numbers come from the [paired HTTP runs and ablations](docs/serving_key_results.md) on inference revision `d591e36` (checkout `2d335da`). Both servers used the same model, eight GPUs, FP8 KV, a 9,216-token context limit and a 2,048-token batch budget per replica. Prefix caching was off. Each cell shows **output tokens/s · mean TTFT in ms**, rounded from the median of three runs. Gain compares output throughput with the faster vLLM 0.28.0 backend in each row.
 
-## Paired 8×RTX 5090 Benchmarks vs `vLLM 0.28.0`
+| Input → output | Concurrency | vLLM Marlin | vLLM DeepGEMM | dsv4_vllm | Gain |
+|---|---:|---:|---:|---:|---:|
+| 512 → 128 | 1 | 81 · 202 | 75 · 187 | 89 · 99 | +9.8% |
+| 512 → 128 | 16 | 650 · 608 | 678 · 598 | 834 · 394 | +23.0% |
+| 512 → 128 | 64 | 1,113 · 1,427 | 1,161 · 1,266 | 1,471 · 890 | +26.7% |
+| 512 → 128 | 128 | 1,683 · 3,068 | 1,868 · 2,599 | 2,236 · 1,914 | +19.7% |
+| 4,096 → 64 | 16 | 161 · 3,244 | 187 · 2,675 | 231 · 2,103 | +23.6% |
 
-All measurements collected on the same 8×RTX 5090 host serving **DeepSeek-V4-Flash-0731** with DSpark speculative decoding (`dsv4-vllm-sm120fp4-dspark` vs `vllm-dp4-deepgemm-dspark`) under identical parallel topology (`TP4 × DP2 × EP8`, FP8 KV cache, `block_size=256`, `max_model_len=9216`, `max_num_seqs=128`, `--prefill-token-budget 2048`, identical 19 CUDA Graph sizes, `vllm_compile=False`, `failed = 0`). Chat benchmarks (`ShareGPT` and `GSM8K`) are verified to produce **0-token prompt difference** across both engines under identical DeepSeek-V4 chat template & thinking mode settings.
+- **Prefill** · At 4,096 input tokens and concurrency 16, mean TTFT was 2,545 ms with AllGather, 2,345 ms with All2All enabled and 2,103 ms with prefill overlap also enabled. The combined reduction was **17.4%**. [Worker CPU contention](docs/prefill_cpu_contention.md) can reverse the benefit.
+- **Speculation** · With 512 input and 128 output tokens, fixed K=3 raised single-request throughput from 89 to 177 tokens/s. At concurrency 128 it fell from 2,236 to 1,877 tokens/s. A separate adaptive run reached 2,384 tokens/s at that concurrency, with mean TTFT increasing from 1.91 to 2.05 s versus speculation off.
+- **Scope** · These are short, fixed-length streaming replays via `/v1/completions`. They include HTTP, queueing and both inference phases. Greedy text can differ between engines. Output length checks alone do not establish task accuracy.
 
-> **Benchmark Provenance**:
-> - Historical runs below predate the sampling fixes. Re-run stochastic benchmarks before using these numbers to evaluate Radix Top-P, sampling quality, or current serving throughput.
-> - **ShareGPT** and **GSM8K (`max=2048` / Non-Thinking)** were measured on commit **`07898ab`** (APC OFF).
-> - **GSM8K Thinking (`max=8192`)** and **Industrial Workload Profiles (APC ON)** were measured on commit **`df61759`** (5-group Hybrid APC + Stateful LRU DP routing).
-> - Commit **`33b5e0c`** adds fill-efficiency MoE kernel dispatch (`local_pairs / total_padded`), verified via isolated unit tests (`tests/phase4/test_moe_fill_efficiency_dispatch.py`); the tables below reflect the exact measured `07898ab` / `df61759` runs prior to that patch.
+## ShareGPT and GSM8K
 
-### 1. Real Conversation (`ShareGPT`, `T=0.6, top_p=0.95`, `thinking=True, reasoning_effort="high"`, commit `07898ab`)
+### ShareGPT mixed traffic
 
-| Workload | `vLLM 0.28.0` Out tok/s (TTFT / TPOT) | **`dsv4_vllm`** Out tok/s (TTFT / TPOT) | Gain |
-|---|---:|---:|---:|
-| **QPS=4** (`N=100`, arrival-bound) | `653.6` (`299.6 / 23.3 ms`) | **`714.1`** (**`157.7 / 12.6 ms`**) | **-47.4% TTFT / -45.8% TPOT** |
-| **QPS=8** (`N=100`, arrival-bound) | `958.7` (`379.3 / 32.8 ms`) | **`1,071.0`** (**`185.6 / 19.4 ms`**) | **-51.1% TTFT / -41.0% TPOT** |
-| **QPS=16** (`N=100`, arrival-bound) | `1,210.6` (`458.2 / 42.8 ms`) | **`1,319.7`** (**`284.2 / 33.0 ms`**) | **-38.0% TTFT / -22.8% TPOT** |
-| **Closed-Loop `c=64`** (`N=300`) | `1,367.7` (`573.3 / 44.9 ms`) | **`1,784.4`** (**`412.4 / 36.2 ms`**) | **1.30×** (`-28.1% TTFT`) |
-| **High-Load `QPS=32`** (`N=300`) | `1,389.6` (`2,641.6 / 131.0 ms`) | **`2,508.7`** (**`399.9 / 71.6 ms`**) | **1.81×** (`-84.9% TTFT`) |
-| **Burst `QPS=64`** (`N=300`) | `1,651.1` (`2,011.3 / 90.8 ms`) | **`2,777.9`** (**`800.9 / 80.9 ms`**) | **1.68×** (`-60.2% TTFT`) |
+The same serving run replayed first-turn ShareGPT prompts at a target of 8 requests/s with Poisson arrivals. Each of three rounds used 48 requests, 32–1,972 input tokens and 64, 128 or 192 output tokens. The client sent identical token IDs to both engines with temperature 0.6 and Top-P 0.95. EOS was ignored to equalize output lengths.
 
-### 2. Full GSM8K Accuracy & Throughput Parity (`N = 1,319`, `TP4 × DP2 × EP8`, `DSpark=ON`, `c=64`, Greedy)
+| Configuration | Output tokens/s | Mean TTFT (ms) | P95 TTFT (ms) | Mean time per output token (ms) |
+|---|---:|---:|---:|---:|
+| vLLM Marlin, off | 617 | 360 | 591 | 40.03 |
+| vLLM DeepGEMM, off | 599 | 354 | 548 | 41.39 |
+| dsv4_vllm, off | 694 | 182 | 330 | 26.18 |
+| vLLM DeepGEMM, K=3 | 711 | 409 | 594 | 30.41 |
+| dsv4_vllm, K=3 | 764 | 200 | 360 | 16.38 |
 
-| Mode | Engine | Prompt Tokens | Strict Match | Flexible Extract | Agreement | End-to-End Throughput | Speedup |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **Thinking** (`effort=high`, `max=8192`, `df61759`) | `vLLM 0.28.0` (DSpark) | `231,734` | `96.13%` | `96.36%` | — | `1,765.4 tok/s` (`511.4 s`) | `1.00×` |
-| **Thinking** (`effort=high`, `max=8192`, `df61759`) | **`dsv4_vllm`** (DSpark) | **`231,734`** | **`96.21%`** (`97.68%` non-trunc) | **`96.29%`** | **`97.80%`** | **`2,658.0 tok/s`** (`330.7 s`) | **`1.51×`** |
-| **Thinking** (`effort=high`, `max=2048`, `07898ab`) | `vLLM 0.28.0` (DSpark) | `231,734` | `94.69%` | `95.07%` | — | `1,687.7 tok/s` (`345.5 s`) | `1.00×` |
-| **Thinking** (`effort=high`, `max=2048`, `07898ab`) | **`dsv4_vllm`** (DSpark) | **`231,734`** | **`94.39%`** | **`94.84%`** | **`96.44%`** | **`3,361.1 tok/s`** (`176.0 s`) | **`1.99×`** |
-| **Non-Thinking** (`thinking=False`, `max=512`, `07898ab`) | `vLLM 0.28.0` (DSpark) | `127,533` | `96.82%` | `96.89%` | — | `1,404.2 tok/s` (`126.5 s`) | `1.00×` |
-| **Non-Thinking** (`thinking=False`, `max=512`, `07898ab`) | **`dsv4_vllm`** (DSpark) | **`127,533`** | **`96.66%`** | **`96.82%`** | **`98.71%`** | **`2,710.4 tok/s`** (`65.3 s`) | **`1.93×`** |
+P95 pools all requests across the three rounds. Per-round throughput ranges overlap. This replay measures latency under a specific arrival trace. It does not establish maximum sustainable QPS.
 
-### 3. Industrial Workload Profiles (`APC=ON`, `T=0.6, top_p=0.95`, `/v1/completions`, `--ignore-eos`, commit `df61759`)
+### GSM8K and ShareGPT chat checks
 
-| Profile & Concurrency | `vLLM 0.28.0` Out tok/s (User tok/s / TTFT) | **`dsv4_vllm`** Out tok/s (User tok/s / TTFT) | Gain |
-|---|---:|---:|---:|
-| **Chat `1K/1K` `c=1`** (`N=4`) | `189.8` (`198.2 / 231 ms`) | **`268.7`** (**`291.6 / 301 ms`**) | **1.42×** |
-| **Chat `1K/1K` `c=16`** (`N=32`) | `1,261.6` (`101.6 / 638 ms`) | **`1,431.4`** (**`108.0 / 585 ms`**) | **1.13×** |
-| **Chat `1K/1K` `c=32`** (`N=64`) | `2,042.7` (`80.3 / 778 ms`) | **`2,364.6`** (**`88.9 / 509 ms`**) | **1.16×** (`-34.5% TTFT`) |
-| **Chat `1K/1K` `c=64`** (`N=128`) | `2,386.9` (`46.0 / 1,856 ms`) | **`3,501.5`** (**`68.6 / 797 ms`**) | **1.47×** (`-57.1% TTFT`) |
-| **Reasoning `1K/4K` `c=1`** (`N=2`) | `250.8` (`254.2 / 217 ms`) | **`357.8`** (**`363.0 / 166 ms`**) | **1.43×** |
-| **Reasoning `1K/4K` `c=16`** (`N=32`) | `1,898.6` (`128.4 / 677 ms`) | **`1,927.0`** (**`129.2 / 644 ms`**) | **1.01×** |
-| **Reasoning `1K/4K` `c=32`** (`N=64`) | `2,843.3` (`99.5 / 995 ms`) | **`3,101.1`** (**`111.7 / 630 ms`**) | **1.09×** (`-36.7% TTFT`) |
-| **Reasoning `1K/4K` `c=64`** (`N=128`) | `2,858.6` (`52.9 / 1,729 ms`) | **`3,266.2`** (**`75.9 / 1,588 ms`**) | **1.14×** (`+43.5% user tok/s`) |
-| **Coding Agent `7K+1K/512` `c=1`** (`N=8`) | `177.0` (`237.0 / 737 ms`) | **`208.8`** (**`279.3 / 622 ms`**) | **1.18×** (`-15.6% TTFT`) |
-| **Coding Agent `7K+1K/512` `c=16`** (`N=48`) | `935.6` (`77.6 / 1,411 ms`) | `697.8` (`55.0 / 1,963 ms`) | `0.75×` (prefill-bound) |
-| **Coding Agent `7K+1K/512` `c=32`** (`N=64`) | `1,362.7` (`62.7 / 2,699 ms`) | `1,170.2` (`51.7 / 3,023 ms`) | `0.86×` (prefill-bound) |
+The [chat benchmark](benchmarks/bench_readme.py) compares the token IDs rendered by both engines for every prompt. It also simulates 500 queued bursts of 32 requests, with the same inputs for both DP2 routing policies. The last two columns show the mean prompt tokens assigned to the busier replica per burst.
 
-> On Coding Agent (`87.5%` prefix reuse, `16:1` input/output ratio), enabling 5-group Hybrid APC speeds up `dsv4_vllm` `c=32` by **2.26×–2.37×** vs APC OFF (`516.7 → 1,170–1,227 tok/s`), while high-concurrency `c=16/32` remains prefill-step-bound (`~395 ms` vs vLLM `~280 ms` per 8K-context chunked prefill step). Those measurements predate `33b5e0c` and include the `m <= 1024` SM120-kernel fallback on 1K delta prefills and per-layer A2A metadata sync under CPU load.
+| Non-thinking chat inputs | Examples | Prompt tokens | Token ID mismatches | One arrival at a time | Adjacent arrivals paired |
+|---|---:|---:|---:|---:|---:|
+| GSM8K main test | 1,319 | 127,533 | 0 | 1,593 | 1,555 |
+| ShareGPT first turns | 576 | 212,326 | 0 | 6,877 | 6,170 |
+
+These CPU checks measure input parity and routing balance. **GSM8K generation accuracy is pending a new eight-GPU run.** The scoring protocol uses all 1,319 questions, greedy decoding, concurrency 64, a 512-token output cap and thinking disabled. The final line must match `#### <number>`. Truncated and malformed responses count as misses.
+
+### Reproduce the chat benchmark
+
+Run from the repository root with the model directory configured in [run_vllm_compare.py](benchmarks/run_vllm_compare.py). Supply the GSM8K main test JSONL and the ShareGPT conversation JSON array. Use a new output directory for every run. Append `--check-inputs` to run only the CPU checks.
+
+```bash
+export PYTHONPATH=. OMP_NUM_THREADS=1 NCCL_IB_DISABLE=1
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+python benchmarks/bench_readme.py \
+  --gsm8k /path/to/gsm8k/test.jsonl --sharegpt /path/to/sharegpt.json \
+  --output-dir benchmarks/results/chat-run-01
+```
+
+The full run starts the two servers sequentially on idle GPUs, with DeepGEMM for vLLM and SM120 FP4 for dsv4_vllm. Both use fixed K=3 and prefix caching off. The chat suite uses `/v1/chat/completions` and includes a separate ShareGPT replay at 8 requests/s and closed-loop concurrency 64 with 128 output tokens. Each run saves input hashes, launch arguments, per-request measurements and summaries.
+
+## Implementation
+
+1. **MoE communication and prefill overlap** · [FusedMoEModularKernel](dsv4_vllm/model_executor/layers/fused_moe/modular_kernel.py) separates dispatch and combine from expert computation. The small-batch path packs FP8 activations, scales and routing data for AllGather. When enabled, deduplicated All2All uses one metadata readback per MoE call for variable splits and expert row counts. On TP4 × DP2 × EP8 it switches above 1,024 aggregate rows for equal batches. Unequal batches larger than 512 rows on the busiest replica can use local padding with coordinated All2All.
+   - [Prefill TBO](dsv4_vllm/v1/worker/gpu/dp_utils.py) overlaps two microbatches on separate streams. With FP8 All2All enabled, both replicas must have at least 1,792 active rows or the larger must have at least 2,048. Local padded rows must also meet the split alignment. Pure decode stays single-batch.
+2. **SM120 MXFP4 W4A8** · A [custom M=16, K=256 CUDA kernel](dsv4_vllm/csrc_sm120_w4a8/) shares expert weights and scales with the grouped DeepGEMM prefill path. For this model's EP8 Top-6 layout, the [eager dispatcher](dsv4_vllm/model_executor/layers/fused_moe/experts/sm120_fp4.py) uses DeepGEMM at ≥512 local route pairs and ≥37.5% occupancy of the 128-row padded tiles when exact counts are available. Graph capture uses M=16. [Ordered reductions](docs/sm120_fp4_reproducibility.md) accumulate in FP32 by route and source rank.
+3. **DSpark** · The [proposer](dsv4_vllm/v1/spec_decode/dspark_proposer.py) uses a 128-token ring cache, separate graphs for observing context and proposing greedy draft tokens, and one-hot rejection sampling on the target. [Adaptive K](dsv4_vllm/config/speculative.py) can choose 1–4 candidates based on the busiest replica and verification graph capacity. The load threshold for turning speculation off is separate.
+4. **Sharded sampling** · The [packed sampler](dsv4_vllm/v1/sample/sampler.py) supports per-request seeds, heterogeneous Top-K and variable verification lengths. [BF16 Radix Top-P](dsv4_vllm/kernels/bf16_radix_top_p.py) uses a maximum reduction, a 256-bin FP64 mass reduction and a 256-bin int32 count gather. Equal scores are ordered by global token ID. The [final candidate gather](dsv4_vllm/kernels/fused_rejection_sample.py) sends **seven FP32 values per rank per row**. Top-K, Top-P and Min-P can require additional communication.
+5. **Scheduling and KV reuse** · Two CPU engine cores coordinate eight workers through shared memory. The GPU runner stages request state and copies sampled outputs asynchronously. The DP coordinator can pair queued arrivals and use prefix-locality hints for five hybrid KV groups. The hints can lag actual KV eviction.
 
 ---
 
@@ -102,9 +94,9 @@ dsv4_vllm/
     ├── core/                 # Unified hybrid BlockPool (2-tier APC), KVCacheCoordinator, Scheduler, AsyncScheduler
     ├── engine/               # Stateful LRU DPCoordinator, EngineCore, DPEngineCoreProc (2-deep batch_queue)
     ├── executor/             # MultiprocExecutor, WorkerProc, WorkerAsyncOutputCopy, FutureWrapper
-    ├── sample/               # Sampler & lossless RejectionSampler
+    ├── sample/               # Packed sampling and one-hot rejection
     ├── spec_decode/          # DSparkDraftModel (dual CUDA Graphs) & DSparkProposer
-    └── worker/gpu/           # Pure MRV2 (buffer_utils UVA/StagedWriteTensor, states, input_batch, dp_utils, model_runner)
+    └── worker/gpu/           # MRV2 (buffer_utils UVA/StagedWriteTensor, states, input_batch, dp_utils, model_runner)
 ```
 
 ---
@@ -126,7 +118,7 @@ PYTHONPATH=. CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m torch.distributed.run --sta
 # 4-GPU TP2xDP2xEP4 Master-Worker + POSIX SHM + Async lockstep test
 PYTHONPATH=. CUDA_VISIBLE_DEVICES=0,1,2,3 python3 benchmarks/isolated.py tests/phase3/test_master_worker_dp_shm.py
 
-# Paired 8xRTX 5090 benchmark against vLLM 0.28.0
+# Optional vllm bench serve suites with separate datasets and workload settings
 PYTHONPATH=. python3 benchmarks/run_vllm_compare.py --suite all \
   --targets vllm-dp4-deepgemm-dspark dsv4-vllm-sm120fp4-dspark \
   --output-dir benchmarks/results/full_8x5090_compare
