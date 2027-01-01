@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 
 namespace {
 
@@ -755,7 +756,71 @@ __global__ void sm120_pack_fp8_routing_gather_kernel(
     }
 }
 
+// Each thread owns eight channels of one token. The slot order is independent
+// of the order in which CTAs finished computing their expert contributions.
+template <int WIDTH>
+__global__ void ordered_local_sum_kernel(
+    const __nv_bfloat16* __restrict__ values,
+    const int32_t* __restrict__ ids,
+    __nv_bfloat16* __restrict__ out,
+    int first, int local, int width, int hidden
+) {
+    const int tiles = hidden / 512;
+    const int token = blockIdx.x / tiles;
+    const int col = ((blockIdx.x % tiles) * 64 + threadIdx.x) * 8;
+    float acc[8] = {};
+    const int count = WIDTH ? WIDTH : width;
+
+    #pragma unroll
+    for (int j = 0; j < count; ++j) {
+        const int slot = token * count + j;
+        // Non-local and padding slots may contain stale workspace data.
+        const int expert = ids[slot];
+        if (expert < first || expert >= first + local) continue;
+        const int64_t offset = static_cast<int64_t>(slot) * hidden + col;
+        const uint4 vec = *reinterpret_cast<const uint4*>(values + offset);
+        const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&vec);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 v = __bfloat1622float2(pairs[i]);
+            acc[2*i] += v.x;
+            acc[2*i+1] += v.y;
+        }
+    }
+    uint4 result;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        reinterpret_cast<__nv_bfloat162*>(&result)[i] =
+            __floats2bfloat162_rn(acc[2*i], acc[2*i+1]);
+    }
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) = result;
+}
+
 } // namespace
+
+void ordered_local_sum(torch::Tensor values, torch::Tensor ids, torch::Tensor out,
+                       int first, int local) {
+    TORCH_CHECK(values.is_cuda() && values.device() == out.device() && ids.device() == out.device());
+    TORCH_CHECK(values.is_contiguous() && out.is_contiguous() && ids.is_contiguous());
+    TORCH_CHECK(values.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(ids.dim() == 2 && values.dim() == 2 && out.dim() == 2);
+    const int m = out.size(0), h = out.size(1), width = ids.size(1);
+    TORCH_CHECK(h > 0 && h % 512 == 0 && values.size(1) == h && ids.size(0) == m);
+    TORCH_CHECK(width > 0 && values.size(0) == ids.numel());
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(values.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0);
+    if (m == 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto launch = [&](auto k) {
+        ordered_local_sum_kernel<k.value><<<m * (h / 512), 64, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(values.data_ptr()),
+            ids.data_ptr<int32_t>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            first, local, width, h);
+    };
+    if (width == 6) launch(std::integral_constant<int, 6>{});
+    else launch(std::integral_constant<int, 0>{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 void sm120_fast_align_local(
     torch::Tensor topk_ids,
@@ -790,6 +855,11 @@ void sm120_w4a8_moe_k256(
 ) {
     int N = B.size(1);
     int K = A.size(1);
+    if (out_mode == 0) {
+        TORCH_CHECK(split_k == 1 && out_div == 1, "Exclusive stores require one writer per slot");
+        TORCH_CHECK(C_out.scalar_type() == at::kBFloat16 && C_out.is_contiguous() &&
+                    C_out.numel() >= static_cast<int64_t>(num_valid_rows) * N);
+    }
     int max_m_tiles = expert_ids.size(0);
     int sfa_stride = SFA_tma.stride(1);
     dim3 grid(N / tile_n, max_m_tiles, split_k);
@@ -815,14 +885,17 @@ void sm120_w4a8_moe_k256(
     // 40.5 KB (2 CTAs/SM) for 16x128, 48.5 KB (2 CTAs/SM) for 32x128.
     if (tile_m == 16 && tile_n == 64) {
         if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{});
+        else if (out_mode == 0 && mul_weight) dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::true_type{});
         else if (out_mode == 1 && mul_weight)  dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{});
         else                                   dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,64>{},  std::integral_constant<int,128>{}, std::integral_constant<int,2>{}, std::integral_constant<int,2>{}, std::false_type{});
     } else if (tile_m == 16 && tile_n == 128) {
         if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{});
+        else if (out_mode == 0 && mul_weight) dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::true_type{});
         else if (out_mode == 1 && mul_weight)  dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{});
         else                                   dispatch(std::integral_constant<int,16>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,2>{}, std::false_type{});
     } else if (tile_m == 32 && tile_n == 128) {
         if (out_mode == 0 && !mul_weight)      dispatch(std::integral_constant<int,32>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::false_type{});
+        else if (out_mode == 0 && mul_weight) dispatch(std::integral_constant<int,32>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,0>{}, std::true_type{});
         else                                   dispatch(std::integral_constant<int,32>{}, std::integral_constant<int,128>{}, std::integral_constant<int,256>{}, std::integral_constant<int,2>{}, std::integral_constant<int,1>{}, std::true_type{});
     } else {
         TORCH_CHECK(false, "Unsupported (tile_m, tile_n) = (", tile_m, ", ", tile_n, ")");
@@ -984,6 +1057,7 @@ torch::Tensor sm120_pack_fp8_routing_gather(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fast_align_local", &sm120_fast_align_local);
+    m.def("ordered_local_sum", &ordered_local_sum);
     m.def("w4a8_moe_k256", &sm120_w4a8_moe_k256);
     m.def("fused_swiglu_clamp_fp8_quant", &sm120_fused_swiglu_clamp_fp8_quant);
     m.def("dg_permute_fp8", &sm120_dg_permute_fp8);

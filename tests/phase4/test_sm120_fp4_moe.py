@@ -169,6 +169,12 @@ def test_e2e_3layer_cudagraph_parity() -> None:
 
         out_toks = run_greedy_decode(worker, B)
         out_h = runner.last_hidden(B).clone()
+        if moe_backend == "sm120_fp4":
+            # Re-run prefill and graph decode with freshly allocated requests.
+            # Compare BF16 bits, including the former unstable request #16.
+            for _ in range(3):
+                assert run_greedy_decode(worker, B) == out_toks
+                assert torch.equal(runner.last_hidden(B).view(torch.int16), out_h.view(torch.int16))
         worker.close()
         del worker, runner
         gc.collect()

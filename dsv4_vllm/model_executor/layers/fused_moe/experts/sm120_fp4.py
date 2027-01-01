@@ -5,7 +5,7 @@ Single-weight-copy SM120 (RTX 5090) MoE backend:
   (`TILE_K=256` full 128B cache-line loads, true overlapped double-buffered `STAGES=2`
   pipeline for 2-4 CTAs/SM occupancy, hardware `ldmatrix.m8n8.x4` for A, 4-instruction
   `PRMT+SHF+LOP3` FP4 unpack for B, single-CTA `fast_align_local`, fused SwiGLU+clamp+FP8
-  quant, and native `red.relaxed.gpu.global.add.noftz.bf16x2` scatter).
+  quant, and ordered FP32 reduction of per-slot BF16 contributions).
 - Dense eager batches: Shares the EXACT SAME raw `[E_local, N, K/2]` MXFP4 weight tensors with
   `deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous` via fused CUDA permute/unpermute kernels
   and a shared device-level pre-allocated Prefill scratch pool (zero per-layer allocs!).
@@ -86,7 +86,9 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
     def _ensure_scratch(self, m: int) -> None:
         buf = _SHARED_SCRATCH.get(self.device)
         cfg = self.moe_config
-        if buf is None or m > buf["cap_m"] or cfg.num_local_experts > buf["num_local"]:
+        shape = (cfg.hidden_dim, cfg.intermediate_size, cfg.top_k)
+        if (buf is None or m > buf["cap_m"] or cfg.num_local_experts > buf["num_local"]
+                or buf["shape"] != shape):
             cap = max(1024, ((m + 255) // 256) * 256)
             num_local = max(cfg.num_local_experts, buf["num_local"] if buf else 32)
             max_r = cap * cfg.top_k
@@ -94,13 +96,15 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             max_tiles = (max_sorted + 15) // 16
             max_sf_stride = ((max_r + 3) // 4) * 4
             buf = {
+                "shape": shape,
                 "cap_m": cap,
                 "num_local": num_local,
                 "sorted_ids": torch.empty(max_sorted, dtype=torch.int32, device=self.device),
                 "expert_ids": torch.empty(max_tiles, dtype=torch.int32, device=self.device),
                 "num_padded": torch.empty(1, dtype=torch.int32, device=self.device),
                 "mm1_bf16": torch.empty(
-                    (max_r, 2 * cfg.intermediate_size), dtype=torch.bfloat16, device=self.device
+                    max_r * max(2 * cfg.intermediate_size, cfg.hidden_dim),
+                    dtype=torch.bfloat16, device=self.device,
                 ),
                 "act_q": torch.empty(
                     (max_r, cfg.intermediate_size), dtype=torch.float8_e4m3fn, device=self.device
@@ -210,7 +214,8 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             tile_m,
         )
 
-        mm1 = self._mm1_bf16[:r]
+        gate_width = 2 * cfg.intermediate_size
+        mm1 = self._mm1_bf16[:r * gate_width].view(r, gate_width)
         ops.w4a8_moe_k256(
             a_q, a_sf, self.w13, self.s13_dg,
             sorted_ids, expert_ids, self._num_padded,
@@ -226,12 +231,19 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         )
         ops.fused_swiglu_clamp_fp8_quant(mm1, act_q, act_sf, cfg.swiglu_limit)
 
-        out.zero_()
+        # SwiGLU has consumed mm1 on this stream. Reuse it for one weighted
+        # BF16 row per original route, even when the gate and hidden widths differ.
+        slots = mm1 if gate_width == cfg.hidden_dim else self._mm1_bf16[
+            :r * cfg.hidden_dim
+        ].view(r, cfg.hidden_dim)
         ops.w4a8_moe_k256(
             act_q, act_sf, self.w2, self.s2_dg,
             sorted_ids, expert_ids, self._num_padded,
-            topk_weights, out,
-            r, 1, k, tile_m, tile_n, 1, 1, True,
+            topk_weights, slots,
+            r, 1, 1, tile_m, tile_n, 1, 0, True,
+        )
+        ops.ordered_local_sum(
+            slots, topk_ids, out, cfg.first_local_expert, cfg.num_local_experts
         )
         return out
 
@@ -361,6 +373,11 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             return torch.empty((0, a_q.size(1)), dtype=out_dtype, device=self.device)
         if precomputed_total_padded == 0:
             return torch.zeros((m, a_q.size(1)), dtype=out_dtype, device=self.device)
+        if (topk_ids.ndim != 2 or topk_ids.size(0) != m or topk_ids.shape != topk_weights.shape
+                or not 0 < topk_ids.size(1) <= self.moe_config.top_k):
+            raise ValueError("Invalid SM120 routing shape")
+        topk_ids = topk_ids.contiguous()
+        topk_weights = topk_weights.contiguous()
         out = torch.empty((m, a_q.size(1)), dtype=out_dtype, device=self.device)
         if self._should_use_prefill_deepgemm(
             m,
