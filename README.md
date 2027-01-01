@@ -4,13 +4,41 @@ A standalone inference engine for **DeepSeek-V4-Flash-0731** on eight 32 GiB RTX
 
 The engine follows the vLLM V1 architecture. The [isolation wrapper](benchmarks/isolated.py) blocks upstream `vllm` imports in the serving processes. The paired benchmark uses upstream vLLM separately as a reference.
 
-[Serving results](#serving-results) · [ShareGPT and GSM8K](#sharegpt-and-gsm8k) · [Implementation](#implementation) · [Verification](#verification--benchmarking)
+[ShareGPT and GSM8K](#sharegpt-and-gsm8k) · [Serving results](#serving-results) · [Implementation](#implementation) · [Verification](#verification--benchmarking)
+
+## ShareGPT and GSM8K
+
+Both chat suites ran on the same eight GPUs at checkout `7b202f2` with **fixed DSpark K=3** and prefix caching off. The reference used vLLM 0.28.0 with DeepGEMM. Both servers used FP8 KV, a 9,216-token context limit, a 2,048-token batch budget per replica and a GPU memory utilization setting of 0.91. Requests used `/v1/chat/completions` with thinking disabled. We checked the input token IDs from both chat templates before launch and the prompt lengths returned by both servers.
+
+### ShareGPT streaming
+
+Each round used 64 requests with Poisson arrivals at a target of 8 requests/s and a separate 128 requests at closed-loop concurrency 64. The client selected 576 distinct first turns over the three rounds and fixed generation at 128 tokens (temperature 0.6, Top-P 0.95, EOS ignored). The table reports the median of three runs after warm-up. We compute P95 within each run before taking the median. Time to first token (TTFT) starts at request submission and ends at the first nonempty text chunk.
+
+| Load | Engine | Output tokens/s | Mean TTFT (ms) | P95 TTFT (ms) | Mean time per output token (ms) |
+|---|---|---:|---:|---:|---:|
+| 8 req/s | vLLM | 831 | 438 | 648 | 33.80 |
+| 8 req/s | dsv4_vllm | 950 | 193 | 350 | 16.18 |
+| Concurrency 64 | vLLM | 1,420 | 876 | 2,034 | 35.34 |
+| Concurrency 64 | dsv4_vllm | 1,963 | 588 | 1,381 | 25.05 |
+
+At concurrency 64, dsv4_vllm delivered **38.3% higher output throughput** and reduced mean TTFT by **32.9%**. At 8 requests/s, mean TTFT fell by **56.1%**. The arrival trace limits throughput in the latter test.
+
+### GSM8K accuracy and throughput
+
+We ran all **1,319** test questions once per engine, zero-shot, greedy, at concurrency 64 with a 512-token output cap. A response scores a point if it ends normally and the last line matches `#### <number>` with the correct numeric value. Truncations and malformed answers count as misses. Each engine processed 127,533 prompt tokens.
+
+| Engine | Correct | Accuracy | Truncated | Output tokens | Elapsed (s) | Output tokens/s |
+|---|---:|---:|---:|---:|---:|---:|
+| vLLM | 1,230 / 1,319 | 93.25% | 1 | 178,062 | 129.99 | 1,370 |
+| dsv4_vllm | 1,231 / 1,319 | 93.33% | 2 | 180,155 | 62.42 | 2,886 |
+
+Scores differed by one question. Of the 63 questions where the scores disagreed, dsv4_vllm got 32 right and vLLM got 31 right. The scorer found 46 responses without a valid final line from dsv4_vllm and 50 from vLLM. The elapsed times cover one complete pass per engine, including additional vLLM JIT compilation when switching from sampling to greedy decoding.
 
 ## Serving results
 
-**At 128 concurrent requests, the engine produced 2,236 output tokens/s with speculation disabled.** The faster of the two vLLM backends reached 1,868 tokens/s. Mean time to first token (TTFT) fell from 2.60 s to 1.91 s.
+**At 128 concurrent requests (512 input and 128 output tokens), the engine produced 2,236 output tokens/s with speculation disabled.** The faster of the two vLLM backends reached 1,868 tokens/s. Mean time to first token (TTFT) fell from 2.60 s to 1.91 s.
 
-These numbers come from the [paired HTTP runs and ablations](docs/serving_key_results.md) on inference revision `d591e36` (checkout `2d335da`). Both servers used the same model, eight GPUs, FP8 KV, a 9,216-token context limit and a 2,048-token batch budget per replica. Prefix caching was off. Each cell shows **output tokens/s · mean TTFT in ms**, rounded from the median of three runs. Gain compares output throughput with the faster vLLM 0.28.0 backend in each row.
+The following table uses the earlier [paired HTTP runs and ablations](docs/serving_key_results.md) on inference revision `d591e36` (checkout `2d335da`). Both servers used the same model, eight GPUs, FP8 KV, a 9,216-token context limit and a 2,048-token batch budget per replica. Speculation and prefix caching were off for all rows in the table. Each cell shows **output tokens/s · mean TTFT in ms**, rounded from the median of three runs. Gain compares output throughput with the faster vLLM 0.28.0 backend in each row.
 
 | Input → output | Concurrency | vLLM Marlin | vLLM DeepGEMM | dsv4_vllm | Gain |
 |---|---:|---:|---:|---:|---:|
@@ -23,33 +51,6 @@ These numbers come from the [paired HTTP runs and ablations](docs/serving_key_re
 - **Prefill** · At 4,096 input tokens and concurrency 16, mean TTFT was 2,545 ms with AllGather, 2,345 ms with All2All enabled and 2,103 ms with prefill overlap also enabled. The combined reduction was **17.4%**. [Worker CPU contention](docs/prefill_cpu_contention.md) can reverse the benefit.
 - **Speculation** · With 512 input and 128 output tokens, fixed K=3 raised single-request throughput from 89 to 177 tokens/s. At concurrency 128 it fell from 2,236 to 1,877 tokens/s. A separate adaptive run reached 2,384 tokens/s at that concurrency, with mean TTFT increasing from 1.91 to 2.05 s versus speculation off.
 - **Scope** · These are short, fixed-length streaming replays via `/v1/completions`. They include HTTP, queueing and both inference phases. Greedy text can differ between engines. Output length checks alone do not establish task accuracy.
-
-## ShareGPT and GSM8K
-
-### ShareGPT mixed traffic
-
-The same serving run replayed first-turn ShareGPT prompts at a target of 8 requests/s with Poisson arrivals. Each of three rounds used 48 requests, 32–1,972 input tokens and 64, 128 or 192 output tokens. The client sent identical token IDs to both engines with temperature 0.6 and Top-P 0.95. EOS was ignored to equalize output lengths.
-
-| Configuration | Output tokens/s | Mean TTFT (ms) | P95 TTFT (ms) | Mean time per output token (ms) |
-|---|---:|---:|---:|---:|
-| vLLM Marlin, off | 617 | 360 | 591 | 40.03 |
-| vLLM DeepGEMM, off | 599 | 354 | 548 | 41.39 |
-| dsv4_vllm, off | 694 | 182 | 330 | 26.18 |
-| vLLM DeepGEMM, K=3 | 711 | 409 | 594 | 30.41 |
-| dsv4_vllm, K=3 | 764 | 200 | 360 | 16.38 |
-
-P95 pools all requests across the three rounds. Per-round throughput ranges overlap. This replay measures latency under a specific arrival trace. It does not establish maximum sustainable QPS.
-
-### GSM8K and ShareGPT chat checks
-
-The [chat benchmark](benchmarks/bench_readme.py) compares the token IDs rendered by both engines for every prompt. It also simulates 500 queued bursts of 32 requests, with the same inputs for both DP2 routing policies. The last two columns show the mean prompt tokens assigned to the busier replica per burst.
-
-| Non-thinking chat inputs | Examples | Prompt tokens | Token ID mismatches | One arrival at a time | Adjacent arrivals paired |
-|---|---:|---:|---:|---:|---:|
-| GSM8K main test | 1,319 | 127,533 | 0 | 1,593 | 1,555 |
-| ShareGPT first turns | 576 | 212,326 | 0 | 6,877 | 6,170 |
-
-These CPU checks measure input parity and routing balance. **GSM8K generation accuracy is pending a new eight-GPU run.** The scoring protocol uses all 1,319 questions, greedy decoding, concurrency 64, a 512-token output cap and thinking disabled. The final line must match `#### <number>`. Truncated and malformed responses count as misses.
 
 ### Reproduce the chat benchmark
 
@@ -64,7 +65,7 @@ python benchmarks/bench_readme.py \
   --output-dir benchmarks/results/chat-run-01
 ```
 
-The full run starts the two servers sequentially on idle GPUs, with DeepGEMM for vLLM and SM120 FP4 for dsv4_vllm. Both use fixed K=3 and prefix caching off. The chat suite uses `/v1/chat/completions` and includes a separate ShareGPT replay at 8 requests/s and closed-loop concurrency 64 with 128 output tokens. Each run saves input hashes, launch arguments, per-request measurements and summaries.
+The full run starts the two servers sequentially on idle GPUs, with DeepGEMM for vLLM and SM120 FP4 for dsv4_vllm. Both use fixed K=3 and prefix caching off. The benchmark saves token ID hashes, launch arguments, per-request metrics and summaries. The input check also simulates DP2 routing over 500 bursts of 32 queued prompts per dataset.
 
 ## Implementation
 
