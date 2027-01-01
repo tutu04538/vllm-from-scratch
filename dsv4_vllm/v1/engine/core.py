@@ -30,6 +30,8 @@ from typing import Any
 
 import zmq
 
+from ...config.compilation import decode_capture_sizes
+from ...config.speculative import select_dspark_k as _select_dspark_k
 from ...config.vllm import VllmConfig
 from ...sampling_params import SamplingParams
 from ..core.kv_cache_coordinator import KVCacheManager
@@ -56,17 +58,6 @@ def _maybe_install_isolation_hook() -> None:
                 )
 
     sys.meta_path.insert(0, NoUpstream())
-
-
-def _select_dspark_k(active_reqs: int, max_candidates: int, adaptive_k: bool) -> int:
-    """Exact adaptive-K policy matching `DSparkProposer.select_num_candidates` (<=2 -> K=4, else K=3)."""
-    if max_candidates <= 0:
-        return 0
-    if not adaptive_k:
-        return max_candidates
-    if active_reqs <= 2:
-        return min(max_candidates, 4)
-    return min(max_candidates, 3)
 
 
 class _WorkerGC:
@@ -157,6 +148,12 @@ class EngineCore:
             spec_cfg.max_batch_per_replica if self.dspark_configured else 0
         )
         self.dspark_adaptive_k = bool(spec_cfg.adaptive_k)
+        cc = vllm_config.compilation_config
+        self.dspark_graph_rows = decode_capture_sizes(
+            cc.cudagraph_capture_sizes, sc.max_num_seqs,
+            sc.padded_token_capacity(vllm_config.parallel_config.tensor_parallel_size),
+            self.dspark_max_candidates, self.dspark_max_batch,
+        )[-1] if cc.use_cudagraph else 0
         self._dspark_active = self.dspark_configured
         if self._dspark_active:
             self.scheduler.num_spec_tokens = self.dspark_max_candidates
@@ -222,6 +219,7 @@ class EngineCore:
                 len(self.scheduler.requests),
                 self.dspark_max_candidates,
                 self.dspark_adaptive_k,
+                self.dspark_graph_rows,
             )
             if (ds_active and num_spec_tokens_to_schedule is None)
             else (num_spec_tokens_to_schedule or 0)
@@ -263,6 +261,7 @@ class EngineCore:
                     len(self.scheduler.requests),
                     self.dspark_max_candidates,
                     self.dspark_adaptive_k,
+                    self.dspark_graph_rows,
                 )
                 if (ds_active and num_spec_tokens_to_schedule is None)
                 else (num_spec_tokens_to_schedule or 0)
@@ -650,7 +649,7 @@ class DPEngineCoreProc(EngineCoreProc):
             and (-neg_min_pf) == 0
             and max_lw == 1
             and (-neg_min_busy) == 1
-            and self._prefill_defer_steps < 14
+            and self._prefill_defer_steps < self.vllm_config.scheduler_config.dp_prefill_defer_steps
         ):
             admit_waiting = False
             self._prefill_defer_steps += 1
@@ -658,7 +657,9 @@ class DPEngineCoreProc(EngineCoreProc):
             self._prefill_defer_steps = 0
 
         k_next = (
-            _select_dspark_k(max_load, self.dspark_max_candidates, self.dspark_adaptive_k)
+            _select_dspark_k(
+                max_load, self.dspark_max_candidates, self.dspark_adaptive_k, self.dspark_graph_rows
+            )
             if self._dspark_active
             else 0
         )

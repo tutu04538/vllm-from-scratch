@@ -21,7 +21,9 @@ class ParallelConfig:
     # Phase 4 PCIe 8x5090 communication optimizations:
     enable_fp8_comm: bool = False
     enable_prefill_a2a: bool = False
-    prefill_a2a_min_rows: int = 1536
+    # Exclusive threshold on aggregate EP rows per MoE call (half for TBO).
+    prefill_a2a_min_rows: int = 1024
+    enable_prefill_tbo: bool = True
 
     def __post_init__(self) -> None:
         if self.tensor_parallel_size < 1 or self.data_parallel_size < 1:

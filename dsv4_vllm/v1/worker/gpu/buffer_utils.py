@@ -94,6 +94,7 @@ _DL_CODES = {
     torch.int64: (0, 64),
     torch.uint8: (1, 8),
     torch.float32: (2, 32),
+    torch.float64: (2, 64),
 }
 
 

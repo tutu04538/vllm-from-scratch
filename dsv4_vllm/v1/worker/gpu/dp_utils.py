@@ -6,8 +6,8 @@
   (pairs `(0,4)`, `(1,5)`, `(2,6)`, `(3,7)` — zero 8-rank Gloo broadcasts!).
 - Universal Eager Bucketing across pre-warmed DeepGEMM buckets to eliminate
   runtime JIT stalls on uneven remainder chunks.
-- Asymmetric DP2 FP8-A2A trigger (`global_rows > 512`) + Prefill TBO trigger
-  (`global_rows >= 1024`, guaranteed divisible by `2 * tp_size`).
+- Asymmetric DP2 FP8-A2A trigger (unequal per-replica rows) + Prefill TBO trigger
+  (large buckets, guaranteed divisible by `2 * tp_size`).
 - Piggybacked DSpark `draft_width` & `draft_k_next` agreement so even an idle
   or mid-prefill DP rank participates in EP8 `draft.propose()` without deadlock.
 """
@@ -21,6 +21,11 @@ import torch.distributed as dist
 
 from ....distributed.parallel_state import get_dp_group, get_tp_group
 from .cudagraph_utils import CUDAGraphManager
+
+# Per-replica unpadded rows. Both ranks decide from the same DP reduction.
+UNEQUAL_DP_MIN_ROWS = 513
+PREFILL_TBO_MIN_ROWS = 1792
+UNEQUAL_TBO_MIN_ROWS = 2048
 
 EAGER_BUCKETS = (16, 32, 64, 128, 256, 384, 512, 640, 768, 1024, 1280, 1536, 1792, 2048)
 
@@ -49,7 +54,7 @@ def _round_eager_bucket(
     unequal_dp_eager: bool,
     global_rows: int,
 ) -> int:
-    # When global_rows >= 1024 (Prefill TBO eligible), guarantee step_rows >= 16
+    # For all large buckets (including TBO experiments), guarantee step_rows >= 16
     # and divisible by 2 * tp_size so every DP rank agrees on TBO cleanly!
     if raw_rows <= 16:
         if unequal_dp_eager or global_rows >= 1024 or raw_rows > 8:
@@ -62,7 +67,26 @@ def _round_eager_bucket(
             min(max_tokens, max(tp_size, ((raw_rows + 255) // 256) * 256)),
         )
         step_rows = max(tp_size, ((step_rows + tp_size - 1) // tp_size) * tp_size)
+    if global_rows >= 1024:
+        unit = 2 * tp_size
+        step_rows = (step_rows + unit - 1) // unit * unit
+    if step_rows > max_tokens:
+        raise ValueError("Eager padding exceeds worker buffer capacity")
     return step_rows
+
+
+def _prefill_policy(min_rows: int, max_rows: int, use_fp8_a2a: bool) -> tuple[bool, bool]:
+    """Return (local padding with forced A2A, TBO eligible) for the entire EP group.
+
+    At equal load the MoE layer selects AG or A2A from the EP rows per call.
+    Unequal padding requires forced A2A on *both* replicas, including idle peers.
+    The FP8 overlap crossover was measured on TP4 x DP2, see check_worker_policy.
+    """
+    if not use_fp8_a2a:
+        return False, max_rows >= 1024
+    unequal = max_rows >= UNEQUAL_DP_MIN_ROWS and min_rows < max_rows
+    tbo = min_rows >= PREFILL_TBO_MIN_ROWS or max_rows >= UNEQUAL_TBO_MIN_ROWS
+    return unequal, tbo
 
 
 def dispatch_cg_and_sync_dp(
@@ -143,8 +167,9 @@ def dispatch_cg_and_sync_dp(
         )
 
     # Prefill or Mixed batch (Eager mode).
-    unequal_dp_eager = (
-        dp_size > 1 and global_rows > 512 and supports_unequal_dp_eager
+    min_rows = int(tensor[0].min().item()) if dp_size > 1 else global_rows
+    unequal_dp_eager, tbo_eligible = _prefill_policy(
+        min_rows, global_rows, dp_size > 1 and supports_unequal_dp_eager
     )
     raw_rows = num_tokens if unequal_dp_eager else global_rows
     step_rows = _round_eager_bucket(
@@ -156,7 +181,7 @@ def dispatch_cg_and_sync_dp(
     )
     use_prefill_tbo = (
         has_tbo_stream
-        and global_rows >= 1024
+        and tbo_eligible
         and step_rows >= 16
         and (step_rows % (2 * tp_size) == 0)
     )

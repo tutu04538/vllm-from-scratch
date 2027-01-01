@@ -50,6 +50,7 @@ def wait_gpus_clear(max_used_mib: int = 500, timeout_s: int = 60) -> None:
         if not check_gpus_idle(max_used_mib):
             return
         time.sleep(2.0)
+    raise TimeoutError(f"GPU memory still in use after {timeout_s}s: {check_gpus_idle(max_used_mib)}")
 
 
 def wait_healthy(port: int, proc: subprocess.Popen, log_path: Path, timeout_s: int = 600) -> None:
@@ -74,8 +75,10 @@ def server_command(
     port: int,
     master_port: int,
     *,
-    dsv4_prefill_a2a: bool = False,
+    dsv4_prefill_a2a: bool = True,
+    dsv4_prefill_tbo: bool = True,
     vllm_compile: bool = False,
+    dspark_policy: str = "fixed3",
 ) -> list[str]:
     if target in (
         "vllm-dp4-marlin",
@@ -83,7 +86,7 @@ def server_command(
         "vllm-dp4-marlin-dspark",
         "vllm-dp4-deepgemm-dspark",
     ):
-        # Exact tuned vLLM 0.28.0 baseline (TP4 x DP2 x EP8, identical 19 CUDA Graph buckets)
+        # Match the configured budget and base capture list. Effective buckets can differ.
         vllm_cmd = [
             sys.executable, "-m", "vllm.entrypoints.openai.api_server",
             "--model", str(MODEL_DIR),
@@ -95,6 +98,7 @@ def server_command(
             "--enable-expert-parallel",
             "--max-model-len", "9216",
             "--max-num-seqs", "128",
+            "--max-num-batched-tokens", "2048",
             "--gpu-memory-utilization", "0.91" if target.endswith("-dspark") else "0.94",
             "--kv-cache-dtype", "fp8",
             "--block-size", "256",
@@ -130,6 +134,7 @@ def server_command(
         "--gpu-memory-utilization", "0.91" if target.endswith("-dspark") else "0.94",
         "--ep-reduce-dtype", "bf16",
         "--tp-reduce-dtype", "bf16",
+        "--enable-prefill-tbo" if dsv4_prefill_tbo else "--no-enable-prefill-tbo",
     ]
     if target == "dsv4-vllm-sm120fp4":
         return base + [
@@ -147,8 +152,10 @@ def server_command(
             "--enable-fp8-comm",
             "--enable-prefill-a2a" if dsv4_prefill_a2a else "--no-enable-prefill-a2a",
             "--dspark",
-            "--adaptive-k",
-            "--dspark-max-batch", "32",
+            "--dspark-tokens", "3",
+            # Keep speculation on through C128 in the matched fixed-K track.
+            *(["--adaptive-k", "--dspark-max-batch", "64"] if dspark_policy == "adaptive"
+              else ["--dspark-max-batch", "128"]),
         ]
     raise ValueError(f"Unknown target: {target!r}")
 
@@ -247,7 +254,12 @@ def main() -> None:
     p.add_argument("--output-dir", type=Path, default=REPO_ROOT / "benchmarks/results/latest")
     p.add_argument("--skip-gpu-check", action="store_true")
     p.add_argument("--dsv4-prefill-a2a", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--dsv4-prefill-tbo", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--vllm-compile", action="store_true")
+    p.add_argument("--dspark-policy", choices=("fixed3", "adaptive"), default="fixed3",
+                   help="DSV4 only. vLLM always uses fixed K=3. Use separate output directories.")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--startup-timeout", type=int, default=1800)
     args = p.parse_args()
 
     if not args.skip_gpu_check:
@@ -258,14 +270,25 @@ def main() -> None:
             )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    if args.suite in ("sharegpt-qps", "all") and not SHAREGPT_PATH.is_file():
+        raise FileNotFoundError(SHAREGPT_PATH)
     cases = suite_cases(args.suite)
     summary: list[dict[str, Any]] = []
 
     for t_idx, target in enumerate(args.targets):
         port = args.port + t_idx
         mport = args.master_port + t_idx
-        log_path = args.output_dir / f"{target}.server.log"
-        cmd = server_command(target, port, mport, dsv4_prefill_a2a=args.dsv4_prefill_a2a, vllm_compile=args.vllm_compile)
+        policy = "off"
+        if target.endswith("-dspark"):
+            policy = args.dspark_policy if target.startswith("dsv4-") else "fixed3"
+        label = f"{target}-{policy}" if policy != "off" else target
+        log_path = args.output_dir / f"{label}.server.log"
+        cmd = server_command(
+            target, port, mport, dsv4_prefill_a2a=args.dsv4_prefill_a2a,
+            dsv4_prefill_tbo=args.dsv4_prefill_tbo,
+            vllm_compile=args.vllm_compile, dspark_policy=args.dspark_policy,
+        )
+        (args.output_dir / f"{label}.command.json").write_text(json.dumps(cmd, indent=2))
         env = os.environ.copy()
         env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
         print(f"\n=== Launching {target} on port {port} ===", flush=True)
@@ -278,26 +301,34 @@ def main() -> None:
                 start_new_session=True,
             )
         try:
-            wait_healthy(port, proc, log_path)
+            wait_healthy(port, proc, log_path, args.startup_timeout)
             print(f"[READY] {target}", flush=True)
             for case in cases:
-                out_file = f"{target}__{case['name']}.json"
+                out_file = f"{label}__{case['name']}.json"
                 bcmd = [
                     sys.executable, "-m", "vllm.entrypoints.cli.main", "bench", "serve",
                     "--host", "127.0.0.1",
                     "--port", str(port),
                     "--model", str(MODEL_DIR),
                     "--served-model-name", "dsv4",
+                    "--seed", str(args.seed),
                     "--save-result",
                     "--result-dir", str(args.output_dir),
                     "--result-filename", out_file,
                     *case["args"],
                 ]
                 print(f"  -> Running {case['name']} ...", flush=True)
+                load_before = os.getloadavg()
                 subprocess.run(bcmd, check=True)
+                load_after = os.getloadavg()
                 data = json.loads((args.output_dir / out_file).read_text())
                 row = {
                     "target": target,
+                    "policy": policy,
+                    "seed": args.seed,
+                    "host_load_before": load_before,
+                    "host_load_after": load_after,
+                    "client_command": bcmd,
                     "case": case["name"],
                     "completed": data["completed"],
                     "failed": data["failed"],
@@ -305,10 +336,13 @@ def main() -> None:
                     "tot_tok_s": round(data["total_token_throughput"], 2),
                     "mean_ttft_ms": round(data["mean_ttft_ms"], 2),
                     "p99_ttft_ms": round(data["p99_ttft_ms"], 2),
-                    "mean_tpot_ms": round(data["mean_tpot_ms"], 2) if "mean_tpot_ms" in data else round(data["mean_tpot_ms"], 2),
+                    "mean_tpot_ms": round(data["mean_tpot_ms"], 2),
                     "p99_itl_ms": round(data["p99_itl_ms"], 2),
                 }
                 summary.append(row)
+                (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+                if row["failed"] or row["completed"] != int(bcmd[bcmd.index("--num-prompts") + 1]):
+                    raise RuntimeError(f"Incomplete run: {row}")
                 print(
                     f"     [{target} | {case['name']}] out={row['out_tok_s']} tok/s, "
                     f"tot={row['tot_tok_s']} tok/s, TTFT={row['mean_ttft_ms']}ms, "
@@ -330,14 +364,13 @@ def main() -> None:
                 proc.wait()
             wait_gpus_clear()
 
-    (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     md_lines = [
-        "| Target | Case | Out tok/s | Total tok/s | Mean TTFT (ms) | Mean TPOT (ms) | P99 ITL (ms) | Failed |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        "| Target | DSpark | Case | Out tok/s | Total tok/s | Mean TTFT (ms) | Mean TPOT (ms) | P99 ITL (ms) | Failed |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for r in summary:
         md_lines.append(
-            f"| {r['target']} | {r['case']} | {r['out_tok_s']} | {r['tot_tok_s']} | "
+            f"| {r['target']} | {r['policy']} | {r['case']} | {r['out_tok_s']} | {r['tot_tok_s']} | "
             f"{r['mean_ttft_ms']} | {r['mean_tpot_ms']} | {r['p99_itl_ms']} | {r['failed']} |"
         )
     (args.output_dir / "summary.md").write_text("\n".join(md_lines) + "\n")

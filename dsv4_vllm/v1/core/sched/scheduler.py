@@ -264,6 +264,7 @@ class Scheduler:
                     req_id=req_id,
                     prompt_token_ids=list(req.all_token_ids),
                     sampling_params=req.sampling_params,
+                    rng_seed=req.rng_seed,
                     block_ids=blocks,
                     num_computed_tokens=req.num_computed_tokens,
                 )

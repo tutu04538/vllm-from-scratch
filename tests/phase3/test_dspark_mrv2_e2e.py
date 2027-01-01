@@ -1,12 +1,12 @@
-"""Real-GPU end-to-end verification for upstream-aligned MRV2 + DSparkSpeculator + RejectionSampler.
+"""Real-GPU end-to-end verification for upstream-aligned MRV2 + DSparkSpeculator + packed Sampler.
 
-Loads the exact DSpark target layers `[40, 41, 42]` + 3-stage `DSparkDraftModel` on 1 GPU
+Loads the dense target layer 0 + 3-stage `DSparkDraftModel` on 1 GPU
 (zero `vllm` imports) and verifies:
 1. `DeepseekV4ForCausalLM.set_aux_hidden_state_layers` + `ForwardContext` + `DSparkSpeculator.capture_graphs`
 2. Exact step-by-step `positions`, `input_ids`, and `hidden_states` cosine parity (>0.9995) between
    `DSpark=OFF` and `DSpark=ON` (`K=4/3`) under `AsyncScheduler` + CUDA Graphs.
 3. Multi-request mixed batch (short greedy + 3-chunk 160-token prefill + stochastic `T=0.7, top_p=0.9`)
-   running through `RejectionSampler` + `post_update` + `DSparkSpeculator.propose()` with zero KV leaks.
+   running through `Sampler` + `post_update` + `DSparkSpeculator.propose()` with zero KV leaks.
 """
 
 from __future__ import annotations
@@ -135,6 +135,45 @@ def _run_trace(*, enable_dspark: bool, layer_indices: list[int]) -> tuple[list[i
                 f"g_chunked={out['g_chunked']}, s_mixed={out['s_mixed']})",
                 flush=True,
             )
+
+            # Same request key and positions, fresh admissions on a reused GPU slot.
+            repeated = []
+            for rid in ("repeat_a", "repeat_b"):
+                engine.add_request(
+                    rid, [0, 100, 200, 300, 400, 500],
+                    SamplingParams(max_tokens=10, temperature=1.1, top_p=0.97,
+                                   min_p=0.01, seed=42, ignore_eos=True),
+                )
+                sequence = []
+                while engine.has_work():
+                    events, _ = engine.step()
+                    for request, emitted, _ in events:
+                        assert request == rid
+                        sequence.extend(emitted)
+                assert len(sequence) == 10
+                repeated.append(sequence)
+            assert repeated[0] == repeated[1], repeated
+            assert engine.kv_manager.coordinator.statistics()["num_used_blocks"] == 0
+            print("[PASS] Repeated seeded DSpark generation", repeated[0], flush=True)
+
+            # High-load OFF can span an entire prefill on a recycled request slot.
+            # When drafting resumes, attention must ignore the previous occupant.
+            engine.add_request(
+                "resume", [0, 100, 200, 300, 400, 500],
+                SamplingParams(max_tokens=8, temperature=0.0, ignore_eos=True),
+            )
+            engine.step(dspark_active=False, num_spec_tokens_to_schedule=0)
+            engine.drain_batch_queue()
+            slot = mr.req_states.get_index("resume")
+            validity = mr.speculator.draft.context_valid[slot]
+            validity.fill_(True)  # simulate a formerly full ring
+            engine.step(dspark_active=True, num_spec_tokens_to_schedule=3)
+            engine.drain_batch_queue()
+            assert validity.sum().item() == 1 and validity[6].item()
+            while engine.has_work():
+                engine.step()
+            assert engine.kv_manager.coordinator.statistics()["num_used_blocks"] == 0
+            print("[PASS] DSpark re-enable masks stale ring entries", flush=True)
 
         return toks, trace
     finally:

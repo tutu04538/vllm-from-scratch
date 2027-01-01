@@ -18,8 +18,22 @@ def run_greedy_decode(worker: GPUWorker, batch_size: int) -> list[int]:
             engine.add_request(
                 rid, prompt, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True)
             )
+        # Capture used B rows without a profiling pass. Prefill now needs 4B.
+        # Keep only addresses so the check cannot prolong a tensor's lifetime.
+        def lse_addresses() -> dict[int, int]:
+            addresses = {}
+            for layer in runner.model.model.layers:
+                lse = layer.self_attn.runner._out_lse
+                assert lse is not None
+                addresses[layer.layer_idx] = lse.data_ptr()
+            return addresses
+
+        captured_lse = lse_addresses() if cfg.compilation_config.use_cudagraph else None
         prefill, _ = engine.step()
         assert len(prefill) == batch_size
+        if captured_lse is not None:
+            assert lse_addresses() == captured_lse, "Prefill replaced a captured LSE buffer"
+
         before = runner.cudagraph.replays[batch_size]
         decoded, _ = engine.step()
         assert engine.active_count == 0

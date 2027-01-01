@@ -1,23 +1,18 @@
-"""MRV2 Sampler mirroring `vllm/v1/worker/gpu/sample/sampler.py`.
-
-Owns `SamplingStates` and encapsulates all non-speculative sampling paths:
-- Greedy TP argmax
-- Single-pass TP-sharded Online-LSE Gumbel-Max + BF16 Radix Top-P Triton fast path
-- FlashInfer SM120 / seeded PyTorch fallback for mixed greedy/stochastic/top-k/seeded batches
-- GPU-side `get_num_sampled_and_rejected` masking for non-final prefill chunks
-"""
+"""Unified packed MRV2 sampler plus full-logit reference helpers."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from ...distributed.parallel_state import GroupCoordinator, get_tp_group
-from ...kernels.fused_rejection_sample import tp_gumbel_sample_from_local_logits
+from ...kernels.fused_rejection_sample import greedy_prefix, tp_sample_packed
 from ...sampling_params import SamplingParams
 from ..worker.gpu.input_batch import InputBatch, InputBuffers, get_num_sampled_and_rejected
+from .metadata import SamplingMetadata
 from .output import SamplerOutput
 from .states import SamplingStates
 
@@ -188,6 +183,46 @@ def sample_from_logits(
     return sampled
 
 
+def sample_packed(
+    sample_hidden: torch.Tensor,
+    batch: InputBatch,
+    lm_head: ParallelLMHead,
+    states: SamplingStates,
+    prefill_len: torch.Tensor,
+    buffers: InputBuffers,
+) -> SamplerOutput:
+    """CSR defines the current step independently of next-step DSpark policy."""
+    b = batch.num_reqs
+    if not b:
+        empty = sample_hidden.new_empty(0, dtype=torch.long)
+        return SamplerOutput(empty[:, None], empty, empty)
+    if batch.has_prefill and np.all(
+        batch.num_computed_prefill_tokens_np + batch.num_scheduled_tokens < batch.prefill_len_np
+    ):
+        # No output in an intermediate prompt chunk. Avoid even the LM head.
+        zeros = sample_hidden.new_zeros(b, dtype=torch.long)
+        return SamplerOutput(zeros[:, None], zeros, zeros)
+    meta = SamplingMetadata.build(batch, states, prefill_len)
+    if meta.rows is None:
+        target = lm_head.greedy(sample_hidden)
+        if meta.width == 1:
+            counts, tokens = buffers.ones_reqs[:b], target[:, None]
+        else:
+            counts, tokens = greedy_prefix(
+                target, batch.input_ids, batch.logits_indices, meta.cu, meta.width
+            )
+    else:
+        counts, tokens = tp_sample_packed(
+            torch.mm(sample_hidden, lm_head.weight.T), meta.rows, meta.cu, meta.width,
+            lm_head.tp_rank * lm_head.shard_size, lm_head.num_embeddings, get_tp_group(),
+        )
+    sampled, rejected = get_num_sampled_and_rejected(
+        counts, batch.seq_lens, meta.cu, batch.idx_mapping, prefill_len,
+        out_num_sampled=counts if meta.rows is not None or meta.width > 1 else None,
+    )
+    return SamplerOutput(tokens, sampled, rejected)
+
+
 class Sampler(nn.Module):
     """MRV2 Sampler owning `SamplingStates` and standard/fused TP sampling paths."""
 
@@ -204,11 +239,12 @@ class Sampler(nn.Module):
             if (max_num_reqs is not None and device is not None)
             else None
         )
-        self._rng_step = 1
 
-    def add_request(self, req_index: int, sampling_params: SamplingParams) -> None:
+    def add_request(
+        self, req_index: int, sampling_params: SamplingParams, rng_seed: int | None = None
+    ) -> None:
         assert self.sampling_states is not None
-        self.sampling_states.add_request(req_index, sampling_params)
+        self.sampling_states.add_request(req_index, sampling_params, rng_seed)
 
     def remove_request(self, req_index: int) -> None:
         assert self.sampling_states is not None
@@ -226,108 +262,10 @@ class Sampler(nn.Module):
         prefill_len_gpu: torch.Tensor,
         input_buffers: InputBuffers,
     ) -> SamplerOutput:
-        """Sample one token per request from `sample_hidden = hidden_states[logits_indices]`."""
         assert self.sampling_states is not None
-        device = sample_hidden.device
-        b = input_batch.num_reqs
-        if b == 0:
-            empty_toks = torch.empty((0, 1), dtype=torch.long, device=device)
-            empty_1d = torch.empty(0, dtype=torch.long, device=device)
-            return SamplerOutput(empty_toks, empty_1d, empty_1d)
-
-        states = self.sampling_states
-        idx_np = input_batch.idx_mapping_np
-        is_non_final = input_batch.is_prefilling_np & (
-            (input_batch.num_computed_prefill_tokens_np + input_batch.num_scheduled_tokens)
-            < input_batch.prefill_len_np
-        )
-
-        greedy_positions: list[int] = []
-        stoch_positions: list[int] = []
-        for i in range(b):
-            if is_non_final[i]:
-                continue
-            p = states.params_by_idx[int(idx_np[i])]
-            assert p is not None
-            if p.is_greedy:
-                greedy_positions.append(i)
-            else:
-                stoch_positions.append(i)
-
-        sampled_1d = torch.zeros(b, dtype=torch.long, device=device)
-
-        if greedy_positions:
-            if len(greedy_positions) == b:
-                sampled_1d = lm_head.greedy(sample_hidden)
-            else:
-                g_pos_gpu = input_buffers.copy_positions_uva(greedy_positions)
-                g_toks = lm_head.greedy(sample_hidden.index_select(0, g_pos_gpu))
-                sampled_1d.index_copy_(0, g_pos_gpu, g_toks)
-
-        if stoch_positions:
-            tp = get_tp_group()
-            params_list: list[SamplingParams] = []
-            gens: list[torch.Generator | None] = []
-            for i in stoch_positions:
-                ridx = int(idx_np[i])
-                p = states.params_by_idx[ridx]
-                assert p is not None
-                params_list.append(p)
-                gens.append(states.generators_by_idx[ridx])
-
-            if len(stoch_positions) == b:
-                st_hidden = sample_hidden
-                s_pos_gpu = None
-            else:
-                s_pos_gpu = input_buffers.copy_positions_uva(stoch_positions)
-                st_hidden = sample_hidden.index_select(0, s_pos_gpu)
-
-            p0 = params_list[0]
-            # Generator objects exist only on the leader. Branch on replicated metadata.
-            pure_uniform = (
-                all(p.seed is None for p in params_list)
-                and p0.temperature > 0.0
-                and p0.top_k <= 0
-                and (p0.top_p >= 1.0 or st_hidden.dtype == torch.bfloat16)
-                and all(
-                    (p.temperature, p.top_k, p.top_p, p.min_p)
-                    == (p0.temperature, p0.top_k, p0.top_p, p0.min_p)
-                    for p in params_list
-                )
-            )
-            if pure_uniform:
-                local_l = torch.mm(st_hidden, lm_head.weight.T)
-                self._rng_step += 1
-                tok_st = tp_gumbel_sample_from_local_logits(
-                    local_l,
-                    temperature=p0.temperature,
-                    shard_start=lm_head.tp_rank * lm_head.shard_size,
-                    vocab_size=lm_head.num_embeddings,
-                    seed=self._rng_step,
-                    tp_group=tp,
-                    top_p=p0.top_p,
-                    min_p=p0.min_p,
-                )
-            else:
-                logits = lm_head.compute_logits(st_hidden)
-                tok_st = sample_from_logits(logits, params_list, gens, tp_group=tp)
-
-            if s_pos_gpu is None:
-                sampled_1d = tok_st
-            else:
-                sampled_1d.index_copy_(0, s_pos_gpu, tok_st)
-
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            input_buffers.ones_reqs[:b],
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            prefill_len_gpu,
-        )
-        return SamplerOutput(
-            sampled_token_ids=sampled_1d.unsqueeze(1),
-            num_sampled=num_sampled,
-            num_rejected=num_rejected,
+        return sample_packed(
+            sample_hidden, input_batch, lm_head, self.sampling_states,
+            prefill_len_gpu, input_buffers,
         )
 
     def forward(

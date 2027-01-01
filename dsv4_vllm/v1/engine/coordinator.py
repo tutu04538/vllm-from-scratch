@@ -42,6 +42,8 @@ from dsv4_vllm.config import (
 )
 from dsv4_vllm.sampling_params import SamplingParams
 from dsv4_vllm.v1.engine.core import EngineCore, EngineCoreProc
+from dsv4_vllm.v1.request import extend_prefix_hashes
+from dsv4_vllm.v1.kv_cache_interface import FULL_HISTORY_BLOCK_SIZE
 
 
 class ZmqEndpoint:
@@ -117,6 +119,37 @@ class ZmqEndpoint:
                 pass
 
 
+class _PrefixAffinity:
+    """Bounded routing hints. A queued prompt does not establish cache residency."""
+
+    def __init__(self, min_uncached: int, capacity: int = 4096):
+        self.min_uncached = min_uncached
+        self.capacity = capacity
+        self.resident: OrderedDict[bytes, set[int]] = OrderedDict()
+        self.pending: dict[str, list[bytes]] = {}
+
+    def lookup(self, req_id: str, tokens: list[int]) -> tuple[set[int] | None, int]:
+        hashes: list[bytes] = []
+        size = FULL_HISTORY_BLOCK_SIZE
+        extend_prefix_hashes(hashes, tokens, size, len(tokens))
+        if hashes:
+            self.pending[req_id] = hashes
+        # DSpark needs a fresh history tail even when the prefix is cached.
+        for blocks in range((len(tokens) - self.min_uncached) // size, 0, -1):
+            key = hashes[blocks - 1]
+            if key in self.resident:
+                self.resident.move_to_end(key)
+                return self.resident[key], blocks * size
+        return None, 0
+
+    def complete_prefill(self, req_id: str, rank: int) -> None:
+        for key in self.pending.pop(req_id, ()):
+            self.resident.setdefault(key, set()).add(rank)
+            self.resident.move_to_end(key)
+            if len(self.resident) > self.capacity:
+                self.resident.popitem(last=False)
+
+
 def _pick_replica(
     counts: list[int],
     serial: int,
@@ -125,6 +158,8 @@ def _pick_replica(
     warm_ranks: set[int] | None = None,
     max_imbalance: int = 4,
     dspark_max_batch: int = 0,
+    cached_tokens: int | None = None,
+    pair_lengths: tuple[int, int] | None = None,
 ) -> int:
     if len(counts) == 1:
         return 0
@@ -133,7 +168,12 @@ def _pick_replica(
         eligible = [
             r for r in warm_ranks
             if 0 <= r < len(counts)
-            and counts[r] <= lo_count + max_imbalance
+            and counts[r] + 1 <= lo_count + max_imbalance
+            and (
+                cached_tokens is None
+                or prefill_rem is None
+                or prefill_rem[r] <= min(prefill_rem) + cached_tokens
+            )
             and not (
                 dspark_max_batch > 0
                 and counts[r] >= dspark_max_batch
@@ -145,6 +185,11 @@ def _pick_replica(
                 return min(eligible, key=lambda r: (counts[r], prefill_rem[r], r))
             return min(eligible, key=lambda r: (counts[r], r))
     if prefill_rem is not None:
+        # With tied counts the next add must go to the other replica.
+        # Pair already-queued prompts without waiting or changing FIFO order.
+        if (pair_lengths is not None and len(counts) == 2 and counts[0] == counts[1]
+                and prefill_rem[0] != prefill_rem[1] and pair_lengths[0] < pair_lengths[1]):
+            return int(prefill_rem[1] > prefill_rem[0])
         best_score = min((counts[i], prefill_rem[i]) for i in range(len(counts)))
         cands = [
             i for i in range(len(counts)) if (counts[i], prefill_rem[i]) == best_score
@@ -188,6 +233,7 @@ def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
         sequence_parallel=(not single and args.sequence_parallel),
         enable_fp8_comm=args.enable_fp8_comm,
         enable_prefill_a2a=args.enable_prefill_a2a,
+        enable_prefill_tbo=args.enable_prefill_tbo,
         ep_reduce_dtype=args.ep_reduce_dtype,
         tp_reduce_dtype=args.tp_reduce_dtype,
     )
@@ -199,6 +245,8 @@ def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
     sc = SchedulerConfig(
         max_num_seqs=args.max_requests,
         max_num_batched_tokens=args.prefill_token_budget,
+        dp_coalesce_ms=args.dp_coalesce_ms,
+        dp_prefill_defer_steps=args.dp_prefill_defer_steps,
         async_scheduling=args.async_scheduling,
     )
     spec = SpeculativeConfig(
@@ -386,15 +434,15 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
 
         r0_active = [0] * dp_size
         r0_prefill_rem = [0] * dp_size
-        # Stateful LRU prefix-affinity table: 256-token prefix -> set of DP ranks holding it.
-        # Unseen prefixes use strict least-loaded balance; seen prefixes prefer warm ranks
-        # without crossing `max_imbalance` or `dspark_max_batch` cliffs.
-        prefix_to_ranks: OrderedDict[tuple[int, ...], set[int]] = OrderedDict()
-        max_tracked_prefixes = 4096
         dspark_mb = (
             vllm_cfg.speculative_config.max_batch_per_replica
             if vllm_cfg.speculative_config.method == "dspark"
             else 0
+        )
+        affinity = (
+            _PrefixAffinity(min_uncached=128 if dspark_mb else 1)
+            if vllm_cfg.cache_config.enable_prefix_caching and dp_size > 1
+            else None
         )
         r0_req_prefill: dict[str, int] = {}
         r0_owners: dict[str, int] = {}
@@ -413,7 +461,7 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
             # 1) Drain incoming client commands from AsyncLLM.
             if bridge.req_sock in polled:
                 raw_cmds = bridge.poll(block=False)
-                # Preserve DP2 long-prompt idle-start coalescing (<=15ms) so Wave 1
+                # Bounded DP2 long-prompt idle-start coalescing so Wave 1
                 # starts in symmetric lockstep (2048, 2048) instead of step-0 solo.
                 if (
                     dp_size > 1
@@ -422,7 +470,7 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                     and raw_cmds[0][0] == "add"
                     and len(raw_cmds[0][2]) >= 1024
                 ):
-                    deadline = time.perf_counter() + 0.015
+                    deadline = time.perf_counter() + vllm_cfg.scheduler_config.dp_coalesce_ms / 1000
                     while len(raw_cmds) < dp_size and time.perf_counter() < deadline:
                         time.sleep(0.0005)
                         more = bridge.poll(block=False)
@@ -430,46 +478,40 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                             raw_cmds.extend(more)
 
                 added_ranks: set[int] = set()
-                for cmd in raw_cmds:
+                for idx, cmd in enumerate(raw_cmds):
                     kind = cmd[0]
                     if kind == "add":
                         _, req_id, token_ids, max_tokens, skw = cmd
-                        prefix_key = None
-                        warm_ranks = None
-                        if (
-                            vllm_cfg.cache_config.enable_prefix_caching
-                            and dp_size > 1
-                            and len(token_ids) >= 256
-                        ):
-                            prefix_key = tuple(token_ids[:256])
-                            warm_ranks = prefix_to_ranks.get(prefix_key)
-                            if warm_ranks is not None:
-                                prefix_to_ranks.move_to_end(prefix_key)
+                        warm_ranks, cached = (
+                            affinity.lookup(req_id, token_ids) if affinity else (None, 0)
+                        )
+                        pair = None
+                        if affinity is None and idx + 1 < len(raw_cmds):
+                            following = raw_cmds[idx + 1]
+                            if following[0] == "add":
+                                pair = (len(token_ids), len(following[2]))
                         target_rep = _pick_replica(
                             r0_active,
                             serial,
                             r0_prefill_rem,
                             warm_ranks=warm_ranks,
                             dspark_max_batch=dspark_mb,
+                            cached_tokens=cached,
+                            pair_lengths=pair,
                         )
-                        if prefix_key is not None:
-                            ranks = prefix_to_ranks.get(prefix_key)
-                            if ranks is None:
-                                if len(prefix_to_ranks) >= max_tracked_prefixes:
-                                    prefix_to_ranks.popitem(last=False)
-                                prefix_to_ranks[prefix_key] = {target_rep}
-                            else:
-                                ranks.add(target_rep)
                         serial += 1
                         r0_active[target_rep] += 1
                         plen = len(token_ids)
-                        r0_prefill_rem[target_rep] += plen
-                        r0_req_prefill[req_id] = plen
+                        predicted = plen - cached if warm_ranks and target_rep in warm_ranks else plen
+                        r0_prefill_rem[target_rep] += predicted
+                        r0_req_prefill[req_id] = predicted
                         r0_owners[req_id] = target_rep
                         _send_dp(target_rep, ("add", req_id, token_ids, max_tokens, skw))
                         added_ranks.add(target_rep)
                     elif kind == "cancel":
                         _, req_id = cmd
+                        if affinity:
+                            affinity.pending.pop(req_id, None)
                         target_rep = r0_owners.pop(req_id, None)
                         if target_rep is not None:
                             r0_active[target_rep] = max(0, r0_active[target_rep] - 1)
@@ -504,6 +546,8 @@ def _run_dp_coordinator(args: argparse.Namespace, vllm_cfg: VllmConfig) -> None:
                             if rem_p:
                                 rep_p = r0_owners.get(req_id)
                                 if rep_p is not None:
+                                    if affinity:
+                                        affinity.complete_prefill(req_id, rep_p)
                                     r0_prefill_rem[rep_p] = max(0, r0_prefill_rem[rep_p] - rem_p)
                             if reason is not None:
                                 rep = r0_owners.pop(req_id, None)
@@ -567,6 +611,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-model-len", type=int, default=9216)
     p.add_argument("--max-requests", type=int, default=128)
     p.add_argument("--prefill-token-budget", type=int, default=2048)
+    p.add_argument("--dp-coalesce-ms", type=int, default=15,
+                   help="Idle DP long-prompt pairing window in ms, 0 disables waiting")
+    p.add_argument("--dp-prefill-defer-steps", type=int, default=14,
+                   help="Maximum busy decode steps to defer a lone long prefill, 0 disables")
     p.add_argument("--blocks", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.94)
     p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=False)
@@ -587,6 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fuse-mhc-fp8", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enable-fp8-comm", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enable-prefill-a2a", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--enable-prefill-tbo", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--ep-reduce-dtype", choices=("fp32", "bf16"), default="fp32")
     p.add_argument("--tp-reduce-dtype", choices=("fp32", "bf16"), default="fp32")

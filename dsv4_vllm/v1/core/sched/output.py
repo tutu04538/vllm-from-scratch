@@ -16,6 +16,7 @@ class NewRequestData:
     sampling_params: SamplingParams
     block_ids: tuple[tuple[int, ...], ...]
     num_computed_tokens: int = 0
+    rng_seed: int | None = None
 
 
 @dataclass

@@ -1,8 +1,8 @@
 # SM120 FP4 与 DeepGEMM 三层推理重复性排查
 
-**状态　已定位两项独立问题。诊断实验已完成，推理代码尚未修改。**
+**状态　LSE 地址失效已修复。MoE 汇总的数值非确定性仍待处理。**
 
-同样的提示词、权重和贪心参数在本项目的两条 MoE 路径上都可能生成不同 token。第一个不稳定的计算环节是加权专家结果的并行求和。另有一个独立的 CUDA Graph 地址失效问题，可能覆盖其他仍在使用的 GPU 张量，建议优先修复。
+同样的提示词、权重和贪心参数在本项目的两条 MoE 路径上都可能生成不同 token。第一个不稳定的计算环节是加权专家结果的并行求和。独立的 CUDA Graph 写入问题见 [LSE 地址失效与修复](cudagraph_lse_lifetime.md)。
 
 ## 实验范围
 
@@ -21,11 +21,11 @@
 | 提前分配 | 原始 BF16 原子 | 0/24 | 24 | 7 |
 | 提前分配 | 固定 BF16 顺序 | 0/24 | 1 | 1 |
 
-**显存问题。** `dsv4_vllm/model_executor/models/deepseek_v4/attention.py` 创建 FlashInfer 的 `_SparseMLAPagedAttentionRunner` 时仅传 device。当前安装版的 `flashinfer/mla/_sparse_mla_sm120.py::_get_out_lse` 在容量不足时替换内部 FP32 输出缓冲区。16 行 Decode 捕获时每层为 4096 字节，64 行 Prefill 使其扩容到 16384 字节。旧图仍持有此前的写地址，分配器可以将这块空间交给其他张量。
+**修复前的显存问题。** `dsv4_vllm/model_executor/models/deepseek_v4/attention.py` 创建 FlashInfer 的 `_SparseMLAPagedAttentionRunner` 时仅传 device。当前安装版的 `flashinfer/mla/_sparse_mla_sm120.py::_get_out_lse` 在容量不足时替换内部 FP32 输出缓冲区。16 行 Decode 捕获时每层为 4096 字节，64 行 Prefill 使其扩容到 16384 字节。旧图仍持有此前的写地址，分配器可以将这块空间交给其他张量。
 
 原始路径中被改写的 9 份张量全部位于旧 LSE 地址范围，其余 15 份未变。固定求和后仍复现。预先按测试最大行数 256 和本地注意力头数分配，地址保持不变。此探针刻意延长 GPU 输出生命周期以触发地址复用，9/24 不能解释为线上请求错误率。这个问题与 MoE 后端无直接绑定，此次独立 DeepGEMM 测试走 Eager，无旧图回放。
 
-建议在构建 attention runner 时传入 `max_num_tokens=max(sc.max_num_batched_tokens, sc.max_num_seqs)` 和 `max_num_heads=self.heads`，并确保所有实际输入行数（含 padding）不超过预留上限。可选补丁的验证情况见下文。上线前仍需复测多桶、混合批次、显存预算与多卡。
+当前实现已在每层初始化时预分配 LSE，覆盖批次 token 上限、序列上限、16 行小批次桶与 TP 对齐。地址稳定性与数值确定性分别验证。
 
 ## 2. 数值差异从哪里开始
 
@@ -48,7 +48,7 @@
 
 ## 3. 结论边界与处理顺序
 
-1. 优先修复 LSE 生命周期。候选补丁 preallocate_lse.patch 已通过 git apply --check，在临时副本加载并确认 3 层缓冲区地址均不变，24 份 GPU 张量均未被后续回放改写，保持原始原子累加时仍出现 3 种整批贪心结果。补丁没有应用到仓库。
+1. 修复后复测有无显存 profiling 两条路径，三层 LSE 地址均未变化，分别有 0/24 份独立 GPU 输出被改写。完整 43 层八卡服务仍待验证。
 2. 若要求可复现，建议为两条路径设计按 token 和固定路由槽位顺序归约的实现，优先评估 FP32 累加后一次转换。此次固定顺序仅用于单卡诊断，未处理分布式专家缺失、通信归约次序或性能开销。单独提高原子加法的精度不能保证确定性。
 3. 在完整 43 层、多卡、生产 batch 和真实语料上另做精度、吞吐及显存回归。三层合成样本中的翻转数量不能外推为实际模型错误率，稳定输出本身也不证明数值更准确。
 

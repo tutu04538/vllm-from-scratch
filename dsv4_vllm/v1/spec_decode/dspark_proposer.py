@@ -14,7 +14,8 @@ from bisect import bisect_left
 
 import torch
 
-from ...config.speculative import SpeculativeConfig
+from ...config.compilation import DEFAULT_CAPTURE_SIZES
+from ...config.speculative import SpeculativeConfig, select_dspark_k
 from ..sample.rejection_sampler import _onehot_rejection_gpu_uniform
 from ..worker.gpu.input_batch import InputBatch
 from ..worker.gpu.states import RequestState
@@ -38,6 +39,7 @@ class DSparkSpeculator:
     ) -> None:
         self.draft = draft_model
         self.spec_config = spec_config
+        self.graph_rows = max(DEFAULT_CAPTURE_SIZES)
         self.shared_expert_stream: torch.cuda.Stream | None = None
         self._aux_hidden_buf: torch.Tensor | None = None
 
@@ -66,11 +68,9 @@ class DSparkSpeculator:
 
     def select_num_candidates(self, active_reqs: int) -> int:
         """Select speculative depth K based on current replica batch size."""
-        if not self.spec_config.adaptive_k:
-            return self.draft.candidates
-        if active_reqs <= 2:
-            return min(self.draft.width, 4)
-        return min(self.draft.width, 3)
+        return select_dspark_k(
+            active_reqs, self.max_candidates, self.spec_config.adaptive_k, self.graph_rows
+        )
 
     @torch.inference_mode()
     def capture_graphs(

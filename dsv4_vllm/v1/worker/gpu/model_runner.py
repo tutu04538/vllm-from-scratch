@@ -10,7 +10,7 @@ Lifecycle (exact vLLM V1 MRV2 split):
    - Target forward (CUDA Graph replay OR Eager with Prefill TBO + asymmetric FP8-A2A)
    - Stores `ExecuteModelState(input_batch, batch_desc, hidden_states, aux_hidden_states)` and returns `None`.
 2. `sample_tokens(grammar_output=None)`:
-   - Step 1: `sample()` -> `Sampler` or `RejectionSampler` -> `SamplerOutput`
+   - Step 1: `sample()` -> `Sampler` -> `SamplerOutput`
    - Step 2: `_launch_async_output()` immediately on dedicated `output_copy_stream`
    - Step 3: `postprocess_sampled()` -> single fused Triton `post_update()`
    - Step 4: `speculator.propose()` (DSpark context KV observe + unified single-graph propose)
@@ -39,7 +39,7 @@ from ....model_executor.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
 )
 from ...core.sched.output import ModelRunnerOutput, SchedulerOutput
-from ...sample import RejectionSampler, Sampler, SamplerOutput
+from ...sample import Sampler, SamplerOutput
 from ...spec_decode.dspark_proposer import DSparkSpeculator
 from .async_utils import AsyncOutput
 from .block_table import BlockTables
@@ -83,7 +83,9 @@ class GPUModelRunner:
         sc = vllm_config.scheduler_config
         self.async_scheduling = bool(sc.async_scheduling)
         self.max_requests = sc.max_num_seqs
-        self.max_tokens = max(sc.max_num_batched_tokens, self.max_requests)
+        # Round buffer capacity, never the scheduler's token budget. Both TBO
+        # halves must be divisible by TP, also on the shorter DP replica.
+        self.max_tokens = sc.padded_token_capacity(get_tp_group().world_size)
 
         self.main_stream = torch.cuda.current_stream(device)
         self.output_copy_stream = torch.cuda.Stream(device)
@@ -92,7 +94,7 @@ class GPUModelRunner:
         )
         self.tbo_stream = (
             torch.cuda.Stream(device)
-            if (
+            if vllm_config.parallel_config.enable_prefill_tbo and (
                 get_tp_group().world_size > 1
                 or vllm_config.parallel_config.enable_expert_parallel
             )
@@ -115,6 +117,7 @@ class GPUModelRunner:
 
         # Explicit target aux hidden state capture for DSpark (mirrors upstream SupportsEagle3).
         self.use_aux_hidden_states = self.speculator is not None
+        self._draft_context_gap = False
         if self.speculator is not None:
             self.model.set_aux_hidden_state_layers(
                 self.speculator.target_layers, self.max_tokens
@@ -136,7 +139,6 @@ class GPUModelRunner:
             device,
             is_tp_leader=get_tp_group().is_first_rank,
         )
-        self.rejection_sampler = RejectionSampler()
 
         self.cudagraph = CUDAGraphManager(
             self.comp_cfg.cudagraph_capture_sizes,
@@ -147,6 +149,10 @@ class GPUModelRunner:
             dspark_max_batch=dspark_mb,
         )
 
+        if self.speculator is not None:
+            self.speculator.graph_rows = (
+                self.cudagraph.max_captured_size if self.comp_cfg.use_cudagraph else 0
+            )
         # Static buffers preserved across CUDA Graph replays.
         self.hidden = torch.empty(
             (self.cudagraph.max_captured_size, vllm_config.model_config.hidden_size),
@@ -513,7 +519,7 @@ class GPUModelRunner:
                 new_req.prompt_token_ids,
                 num_computed_tokens=new_req.num_computed_tokens,
             )
-            self.sampler.add_request(req_idx, new_req.sampling_params)
+            self.sampler.add_request(req_idx, new_req.sampling_params, new_req.rng_seed)
             self.block_tables.append_block_ids(req_idx, new_req.block_ids, overwrite=True)
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -729,6 +735,12 @@ class GPUModelRunner:
             self._execute_model_state = None
             return ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
 
+        if self.speculator is not None:
+            if batch_desc.dspark_active and self._draft_context_gap:
+                # The old 128-token window is no longer contiguous. Refill from
+                # committed rows, including the very first row after re-enable.
+                self.speculator.draft.context_valid.zero_()
+            self._draft_context_gap = not batch_desc.dspark_active
         input_batch = self.prepare_inputs(scheduler_output, batch_req_state, batch_desc)
         attn_metadata = self.prepare_attn(input_batch, batch_desc)
         hidden_states, aux_hidden_states = self._run_target_forward(
@@ -816,9 +828,8 @@ class GPUModelRunner:
         self,
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
-        batch_desc: BatchExecutionDescriptor,
     ) -> SamplerOutput:
-        """Gather `sample_hidden = hidden_states[logits_indices]` and dispatch (1:1 upstream)."""
+        """Select real logit rows. Current drafts are described entirely by CSR."""
         contiguous_full = (
             (not input_batch.has_prefill)
             and int(input_batch.logits_indices.numel()) == input_batch.num_tokens
@@ -828,16 +839,6 @@ class GPUModelRunner:
             if contiguous_full
             else hidden_states.index_select(0, input_batch.logits_indices)
         )
-        if batch_desc.dspark_active or input_batch.num_draft_tokens > 0:
-            assert self.sampler.sampling_states is not None
-            return self.rejection_sampler.sample_batch(
-                sample_hidden,
-                input_batch,
-                self.model.lm_head,
-                self.sampler.sampling_states,
-                self.req_states.prefill_len.gpu,
-                self.input_buffers,
-            )
         return self.sampler.sample_batch(
             sample_hidden,
             input_batch,
@@ -874,7 +875,7 @@ class GPUModelRunner:
         batch_desc = state.batch_desc
 
         # 1) Sample / reject-verify tokens on GPU.
-        sampler_output = self.sample(state.hidden_states, input_batch, batch_desc)
+        sampler_output = self.sample(state.hidden_states, input_batch)
 
         # 2) Launch AsyncOutput D2H immediately on `output_copy_stream` so D2H overlaps
         #    with GPU postprocess + DSpark observe/propose (exact upstream ordering!).

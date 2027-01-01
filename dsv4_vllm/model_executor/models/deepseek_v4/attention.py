@@ -63,7 +63,15 @@ class DeepseekV4Attention(nn.Module):
         self.groups = mc.o_groups // tp.world_size
 
         self.trig = rope_cache(mc.hf_config, self.compress_ratio, mc.max_model_len, device)
-        self.runner = _SparseMLAPagedAttentionRunner(device=device)
+        # Decode graphs retain the LSE pointer even when eager prefill runs
+        # later. Cover the 16-row eager bucket and TP-aligned profiling rows
+        # up front, including fixed-block launches that skip profiling.
+        sc = vllm_config.scheduler_config
+        self.runner = _SparseMLAPagedAttentionRunner(
+            device=device,
+            max_num_tokens=sc.padded_token_capacity(tp.world_size),
+            max_num_heads=self.heads,
+        )
         self._compress_main = _resolve_main_compressor(
             vllm_config.kernel_config.compress_backend
         )

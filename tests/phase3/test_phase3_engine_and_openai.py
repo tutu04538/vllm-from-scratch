@@ -90,9 +90,19 @@ def test_adaptive_k_policy() -> None:
     p_adapt = DSparkProposer(_DummyDraft(), SpeculativeConfig(method="dspark", num_speculative_tokens=3, adaptive_k=True))
     assert p_adapt.select_num_candidates(1) == 4
     assert p_adapt.select_num_candidates(2) == 4
-    assert p_adapt.select_num_candidates(3) == 3
-    assert p_adapt.select_num_candidates(16) == 3
-    print("[PASS] DSparkProposer adaptive_k policy (<=2 -> K=4, 3..16 -> K=3)")
+    from dsv4_vllm.config.speculative import select_dspark_k
+    from dsv4_vllm.config.compilation import decode_capture_sizes
+
+    for b, k in [(3, 4), (16, 4), (25, 4), (26, 3), (32, 3), (33, 2),
+                 (42, 2), (43, 1), (64, 1)]:
+        assert p_adapt.select_num_candidates(b) == k
+        assert b * (k + 1) <= 128
+        assert p_fixed.select_num_candidates(b) == 3
+    assert decode_capture_sizes((1, 4, 8), 16, 32, 4, 4) == (1, 4, 5, 8, 10)
+    assert select_dspark_k(8, 4, True, 32) == 3
+    assert select_dspark_k(4, 4, True, 0) == 3
+    assert select_dspark_k(4, 0, True, 128) == 0
+    print("[PASS] DSpark verification row budget and fixed K")
 
 
 def test_engine_core_and_openai_zmq_gpu() -> None:

@@ -9,7 +9,6 @@ No full-vocabulary permutation, probability tensor or mask is materialized.
 from __future__ import annotations
 
 import math
-import struct
 
 import torch
 import torch.distributed as dist
@@ -34,20 +33,22 @@ def _value(key):
 
 
 @triton.jit
-def _mass(x, maximum, temp_bits):
+def _mass(x, maximum, temperatures, r):
     # Use the same arithmetic for both passes. Avoid rounding the Python
     # float arguments to float32 (e.g. p=0.8 with 5 equiprobable tokens).
-    t = temp_bits.to(tl.float64, bitcast=True)
+    t = tl.load(temperatures + r)
     return tl.exp((x.to(tl.float64) - maximum.to(tl.float64)) / t)
 
 
 @triton.jit
-def _coarse(x_ptr, stride, width, max_ptr, hist_ptr, temp_bits, BLOCK: tl.constexpr):
+def _coarse(x_ptr, stride, width, max_ptr, hist_ptr, temperatures, top_p, BLOCK: tl.constexpr):
     r = tl.program_id(0)
+    if tl.load(top_p + r) == 1.0:
+        return
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + r * stride + col, col < width, other=float("-inf"))
     maximum = tl.load(max_ptr + r)
-    weight = _mass(x, maximum, temp_bits)
+    weight = _mass(x, maximum, temperatures, r)
     hi = _key(x) >> 8
     tl.atomic_add(hist_ptr + r * 256 + hi, weight, mask=weight > 0.0, sem="relaxed")
 
@@ -64,11 +65,15 @@ def _crossing(mass, cdf, target):
 
 
 @triton.jit
-def _select_coarse(hist_ptr, high_ptr, remaining_ptr, p_bits):
+def _select_coarse(hist_ptr, high_ptr, remaining_ptr, top_p_ptr):
     r = tl.program_id(0)
+    if tl.load(top_p_ptr + r) == 1.0:
+        # Sentinel for a row that needs no radix selection in this mixed batch.
+        tl.store(high_ptr + r, -1)
+        return
     mass = tl.load(hist_ptr + r * 256 + tl.arange(0, 256))
     cdf = tl.cumsum(mass, 0)
-    target = tl.max(cdf, 0) * p_bits.to(tl.float64, bitcast=True)
+    target = tl.max(cdf, 0) * tl.load(top_p_ptr + r)
     hi, remaining = _crossing(mass, cdf, target)
     tl.store(high_ptr + r, hi)
     tl.store(remaining_ptr + r, remaining)
@@ -77,13 +82,16 @@ def _select_coarse(hist_ptr, high_ptr, remaining_ptr, p_bits):
 @triton.jit
 def _fine(x_ptr, stride, width, high_ptr, block_counts_ptr, BLOCK: tl.constexpr):
     r, b = tl.program_id(0), tl.program_id(1)
+    high = tl.load(high_ptr + r)
+    base = (r * tl.num_programs(1) + b) * 256
+    if high < 0:
+        tl.store(block_counts_ptr + base + tl.arange(0, 256), 0)
+        return
     col = b * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + r * stride + col, col < width, other=float("-inf"))
     key = _key(x)
-    high = tl.load(high_ptr + r)
     valid = (col < width) & ((key >> 8) == high)
     counts = tl.histogram(key & 255, 256, mask=valid)
-    base = (r * tl.num_programs(1) + b) * 256
     tl.store(block_counts_ptr + base + tl.arange(0, 256), counts)
 
 
@@ -98,10 +106,14 @@ def _select_fine(
     low_ptr,
     rows,
     rank,
-    temp_bits,
+    temperatures,
     WORLD: tl.constexpr,
 ):
     r = tl.program_id(0)
+    if tl.load(high_ptr + r) < 0:
+        tl.store(cut_ptr + r, float("-inf"))
+        tl.store(quota_ptr + r, 0)
+        return
     bins = tl.arange(0, 256)
     total = tl.full((256,), 0, tl.int32)
     earlier = tl.full((256,), 0, tl.int32)
@@ -114,7 +126,7 @@ def _select_fine(
     maximum = tl.load(max_ptr + r)
     # Empty bins may encode NaN or infinity.
     values = tl.where(total > 0, _value((hi << 8) + bins), maximum)
-    units = _mass(values, maximum, temp_bits)
+    units = _mass(values, maximum, temperatures, r)
     mass = total.to(tl.float64) * units
     target = tl.load(remaining_ptr + r)
     lo, residual = _crossing(mass, tl.cumsum(mass, 0), target)
@@ -166,10 +178,6 @@ def _last_equal_id(
     tl.store(last_ptr + r, last)
 
 
-def _bits(value: float) -> int:
-    return struct.unpack("q", struct.pack("d", value))[0]
-
-
 def sampling_thresholds(
     logits: torch.Tensor,
     temperature: float,
@@ -188,6 +196,27 @@ def sampling_thresholds(
         raise TypeError("Radix Top-P requires unscaled BF16 logits")
     if logits.stride(1) != 1:
         raise ValueError("Vocabulary dimension must be contiguous")
+
+    def expand(value):
+        return torch.full((len(logits),), value, device=logits.device, dtype=torch.float64)
+
+    return row_thresholds(
+        logits, expand(temperature), expand(top_p), expand(min_p), tp_group,
+        use_top_p=top_p < 1.0, use_min_p=min_p > 0.0,
+    )
+
+
+def row_thresholds(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    tp_group: GroupCoordinator | None,
+    *,
+    use_top_p: bool,
+    use_min_p: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-row FP64 parameters. Rows with p=1 bypass the histogram cutoff."""
     rows, width = logits.shape
     device = logits.device
     world = tp_group.world_size if tp_group is not None else 1
@@ -195,17 +224,19 @@ def sampling_thresholds(
     if world > 1:
         dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=tp_group.device_group)
     min_score = (
-        maximum + temperature * math.log(min_p)
-        if min_p > 0.0
+        (maximum + torch.where(temperatures > 0, temperatures, 1.0) * min_p.log()).float()
+        if use_min_p
         else torch.full_like(maximum, -torch.inf)
     )
-    if top_p == 1.0:
+    if not use_top_p:
         return (
             torch.full_like(maximum, -torch.inf),
             torch.full_like(maximum, width - 1, dtype=torch.int32),
             min_score,
             maximum,
         )
+    if logits.dtype != torch.bfloat16:
+        raise TypeError("Radix Top-P requires unscaled BF16 logits")
 
     block = 2048
     blocks = triton.cdiv(width, block)
@@ -213,13 +244,12 @@ def sampling_thresholds(
     hist = torch.zeros((rows, 256), device=device, dtype=torch.float64)
     high = torch.empty(rows, device=device, dtype=torch.int32)
     remaining = torch.empty(rows, device=device, dtype=torch.float64)
-    temp_bits = _bits(temperature)
     _coarse[grid](
-        logits, logits.stride(0), width, maximum, hist, temp_bits, BLOCK=block, num_warps=8
+        logits, logits.stride(0), width, maximum, hist, temperatures, top_p, BLOCK=block, num_warps=8
     )
     if world > 1:
         dist.all_reduce(hist, group=tp_group.device_group)
-    _select_coarse[(rows,)](hist, high, remaining, _bits(top_p))
+    _select_coarse[(rows,)](hist, high, remaining, top_p)
     per_block = torch.empty((rows, blocks, 256), device=device, dtype=torch.int32)
     _fine[grid](logits, logits.stride(0), width, high, per_block, BLOCK=block, num_warps=8)
     counts = per_block.sum(1, dtype=torch.int32)
@@ -229,7 +259,7 @@ def sampling_thresholds(
     cut = torch.empty_like(maximum)
     low, quota, last = (torch.empty_like(high) for _ in range(3))
     _select_fine[(rows,)](
-        counts, maximum, high, remaining, cut, quota, low, rows, rank, temp_bits, WORLD=world
+        counts, maximum, high, remaining, cut, quota, low, rows, rank, temperatures, WORLD=world
     )
     _last_equal_id[(rows,)](
         logits,

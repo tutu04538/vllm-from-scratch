@@ -1,12 +1,12 @@
 """SM120 Native FP8 x MXFP4 W4A8 + Shared-Weight DeepGEMM Hybrid MoE Expert Backend.
 
 Single-weight-copy SM120 (RTX 5090) MoE backend:
-- Decode (M <= 1024): Custom SM120 PTX 8.7 `m16n8k32` `e4m3 x e2m1` W4A8 Grouped GEMM V2
+- Graph capture and sparse batches: Custom SM120 PTX 8.7 `m16n8k32` `e4m3 x e2m1` W4A8 Grouped GEMM V2
   (`TILE_K=256` full 128B cache-line loads, true overlapped double-buffered `STAGES=2`
   pipeline for 2-4 CTAs/SM occupancy, hardware `ldmatrix.m8n8.x4` for A, 4-instruction
   `PRMT+SHF+LOP3` FP4 unpack for B, single-CTA `fast_align_local`, fused SwiGLU+clamp+FP8
   quant, and native `red.relaxed.gpu.global.add.noftz.bf16x2` scatter).
-- Prefill (M > 1024): Shares the EXACT SAME raw `[E_local, N, K/2]` MXFP4 weight tensors with
+- Dense eager batches: Shares the EXACT SAME raw `[E_local, N, K/2]` MXFP4 weight tensors with
   `deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous` via fused CUDA permute/unpermute kernels
   and a shared device-level pre-allocated Prefill scratch pool (zero per-layer allocs!).
 - Also exposes `apply_fp8(a_q, a_sf, ...)` to accept pre-quantized FP8 activations directly
@@ -46,6 +46,9 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         self.s13_dg: torch.Tensor | None = None
         self.s2_dg: torch.Tensor | None = None
 
+        # Replay embeds raw pointers. Keep every captured allocation alive even
+        # when a later, larger eager batch replaces the device-wide scratch.
+        self._graph_scratch: dict[int, dict] = {}
         self._cap_m = 0
         self._sorted_ids: torch.Tensor | None = None
         self._expert_ids: torch.Tensor | None = None
@@ -84,7 +87,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         buf = _SHARED_SCRATCH.get(self.device)
         cfg = self.moe_config
         if buf is None or m > buf["cap_m"] or cfg.num_local_experts > buf["num_local"]:
-            cap = max(m, 1024)
+            cap = max(1024, ((m + 255) // 256) * 256)
             num_local = max(cfg.num_local_experts, buf["num_local"] if buf else 32)
             max_r = cap * cfg.top_k
             max_sorted = max_r + num_local * 128
@@ -109,6 +112,8 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
                 ),
             }
             _SHARED_SCRATCH[self.device] = buf
+        if torch.cuda.is_current_stream_capturing():
+            self._graph_scratch[id(buf)] = buf
         self._sorted_ids = buf["sorted_ids"]
         self._expert_ids = buf["expert_ids"]
         self._num_padded = buf["num_padded"]
@@ -240,7 +245,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         *,
         precomputed_total_padded: int | None = None,
     ) -> torch.Tensor:
-        """Prefill (M > 1024, Eager mode): DeepGEMM FP8xFP4 sharing raw MXFP4 weights + pre-allocated scratch."""
+        """Dense eager batches: DeepGEMM FP8xFP4 sharing raw MXFP4 weights + pre-allocated scratch."""
         assert self.w13 is not None and self.w2 is not None
         assert self.s13_dg is not None and self.s2_dg is not None
         ops = sm120_fp4_ops()
@@ -318,24 +323,27 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         precomputed_local_pairs: int | None = None,
         is_capturing: bool = False,
     ) -> bool:
-        """Select DeepGEMM (M=128) vs SM120 (M=16) by physical 128-row fill efficiency.
+        """Choose by useful rows per 128-row DeepGEMM tile, not received tokens.
 
-        - Inside CUDA Graph capture: always use static-shape SM120 M=16 kernel.
-        - Filtered All2All path (exact `local_pairs` & `total_padded` available at 0 extra sync):
-          use DeepGEMM when total local work >= 512 routed pairs AND true 128-row fill ratio
-          `local_pairs / total_padded >= 0.25` (avg >= 32 valid rows per active expert).
-        - Unfiltered AgRs / single-GPU fallback: use DeepGEMM when expected rows/expert
-          `m * k / num_experts > 32` (equivalent to `m > 1024` for 256 experts, top_k=8).
+        See benchmarks/check_ep8.py. On EP8 Top-6, equal routing crosses near
+        2048 global rows (48 pairs/expert). A concentrated router can reach the
+        same fill much earlier. Graph replay always uses static M16 workspaces.
         """
         if is_capturing or m == 0:
             return False
+        cfg = self.moe_config
+        tuned_ep8 = (
+            cfg.parallel_config.ep_size == 8 and cfg.num_experts == 256
+            and k == 6 and cfg.hidden_dim == 4096 and cfg.intermediate_size == 2048
+        )
+        rows_per_tile = 48 if tuned_ep8 else 32
         if precomputed_local_pairs is not None and precomputed_total_padded is not None:
             return (
                 precomputed_total_padded > 0
                 and precomputed_local_pairs >= 512
-                and (precomputed_local_pairs / precomputed_total_padded) >= 0.25
+                and precomputed_local_pairs * 128 >= rows_per_tile * precomputed_total_padded
             )
-        return (m * k) > (32 * self.moe_config.num_experts)
+        return m * k > rows_per_tile * cfg.num_experts
 
     def apply_fp8(
         self,
@@ -359,7 +367,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             topk_ids.size(1),
             precomputed_total_padded=precomputed_total_padded,
             precomputed_local_pairs=precomputed_local_pairs,
-            is_capturing=torch.cuda.is_current_stream_capturing(),
+            is_capturing=a_q.is_cuda and torch.cuda.is_current_stream_capturing(),
         ):
             return self._apply_prefill_deepgemm(
                 a_q,

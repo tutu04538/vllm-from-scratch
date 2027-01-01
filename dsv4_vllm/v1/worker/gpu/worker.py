@@ -129,7 +129,7 @@ class GPUWorker:
         if num_blocks is None:
             num_blocks = self.determine_num_available_blocks()
         self.num_blocks = num_blocks
-        width = max(sc.max_num_batched_tokens, sc.max_num_seqs)
+        width = sc.padded_token_capacity(self.vllm_config.parallel_config.tensor_parallel_size)
         self.model.allocate_kv_caches(num_blocks, max_batch_tokens=width)
         self.model_runner = GPUModelRunner(
             self.vllm_config,

@@ -13,6 +13,10 @@ Pure-CPU tests (safe to run when GPUs are busy) verifying:
 
 from __future__ import annotations
 
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import torch
 
 from dsv4_vllm.model_executor.layers.fused_moe.config import (
@@ -41,7 +45,7 @@ def _make_experts() -> Sm120Mxfp4W4A8Experts:
         intermediate_size=1536,
         swiglu_limit=7.0,
         routed_scaling_factor=2.5,
-        moe_backend=chr(115)+chr(109)+chr(49)+chr(50)+chr(48)+chr(95)+chr(102)+chr(112)+chr(52),
+        moe_backend="sm120_fp4",
         parallel_config=FusedMoEParallelConfig(
             tp_size=4, dp_size=2, ep_size=8, ep_rank=0, use_sequence_parallel=True
         ),
@@ -151,18 +155,30 @@ def test_apply_fp8_dispatch_and_modular_forwarding() -> None:
             return local_out
 
     import dsv4_vllm.model_executor.layers.fused_moe.modular_kernel as mk_mod
-    orig_get_ep = mk_mod.get_ep_group
-    mk_mod.get_ep_group = lambda: type(chr(95)+chr(69)+chr(80), (), {chr(119)+chr(111)+chr(114)+chr(108)+chr(100)+chr(95)+chr(115)+chr(105)+chr(122)+chr(101): 8})()
-    try:
+    with patch.object(mk_mod, "get_ep_group", return_value=SimpleNamespace(world_size=8)):
         mk = FusedMoEModularKernel(_DummyPF(), exp)
         out3 = mk(torch.zeros((850, 16), dtype=torch.bfloat16), tw, tids)
-    finally:
-        mk_mod.get_ep_group = orig_get_ep
     assert float(out3[0, 0]) == 2.0 and calls[-1] == ("deepgemm", 2048)
     print("[PASS] test_apply_fp8_dispatch_and_modular_forwarding")
 
 
+def test_ep8_flash_top6_boundary() -> None:
+    exp = _make_experts()
+    exp.moe_config = replace(exp.moe_config, top_k=6, intermediate_size=2048)
+    use_dg = exp._should_use_prefill_deepgemm
+    assert not use_dg(2048, 6)
+    assert use_dg(2049, 6)
+    for pairs, padded, expected in (
+        (1535, 4096, False), (1536, 4096, True), (511, 1024, False),
+        (512, 1024, True), (1536, 4224, False), (0, 0, False),
+    ):
+        kw = dict(precomputed_local_pairs=pairs, precomputed_total_padded=padded)
+        assert use_dg(900, 6, **kw) == expected
+        assert not use_dg(900, 6, is_capturing=True, **kw)
+
+
 if __name__ == "__main__":
     test_fill_efficiency_policy()
+    test_ep8_flash_top6_boundary()
     test_apply_fp8_dispatch_and_modular_forwarding()
     print("ALL FILL-EFFICIENCY MOE DISPATCH UNIT TESTS PASSED!")

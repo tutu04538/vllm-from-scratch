@@ -27,6 +27,20 @@ DEFAULT_CAPTURE_SIZES: tuple[int, ...] = (
 )
 
 
+def decode_capture_sizes(
+    capture_sizes: tuple[int, ...], max_requests: int, max_tokens: int,
+    dspark_candidates: int, dspark_max_batch: int,
+) -> tuple[int, ...]:
+    """Plan the same verification buckets on the CPU scheduler and GPU runner."""
+    sizes = set(capture_sizes)
+    limit = min(max_requests, max_tokens)
+    if dspark_candidates > 0 and dspark_max_batch > 0:
+        stride = dspark_candidates + 1
+        sizes.update(stride * b for b in (1, 2, 4, 8, 16, dspark_max_batch)
+                     if b <= dspark_max_batch)
+    return tuple(sorted(s for s in sizes if 1 <= s <= limit)) or (1,)
+
+
 @dataclass
 class CompilationConfig:
     """Decode CUDA Graph capture sizes and stream-overlap thresholds."""

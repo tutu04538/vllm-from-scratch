@@ -308,8 +308,6 @@ class InputBuffers:
         self._idx_mapping_pool = UvaBufferPool(cap, torch.int64, device, max_concurrency=8)
         self._query_start_loc_pool = UvaBufferPool(cap + 1, torch.int32, device, max_concurrency=8)
         self._cu_num_logits_pool = UvaBufferPool(cap + 1, torch.int32, device, max_concurrency=8)
-        self._row_idx_pool = UvaBufferPool(max_tokens, torch.int64, device, max_concurrency=16)
-        self._pos_idx_pool = UvaBufferPool(cap, torch.int64, device, max_concurrency=16)
 
     def copy_idx_mapping_uva(self, idx_mapping_np: np.ndarray) -> torch.Tensor:
         if idx_mapping_np.size == 0:
@@ -321,16 +319,6 @@ class InputBuffers:
 
     def copy_cu_num_logits_uva(self, cu_num_logits_np: np.ndarray) -> torch.Tensor:
         return self._cu_num_logits_pool.copy_to_uva(cu_num_logits_np)
-
-    def copy_row_indices_uva(self, indices: list[int]) -> torch.Tensor:
-        if not indices:
-            return torch.empty(0, dtype=torch.int64, device=self.device)
-        return self._row_idx_pool.copy_to_uva(indices)
-
-    def copy_positions_uva(self, positions: list[int]) -> torch.Tensor:
-        if not positions:
-            return torch.empty(0, dtype=torch.int64, device=self.device)
-        return self._pos_idx_pool.copy_to_uva(positions)
 
     def prepare_dummy(self, padded_rows: int) -> None:
         if padded_rows > 0:

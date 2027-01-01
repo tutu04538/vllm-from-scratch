@@ -22,7 +22,7 @@ class FusedMoEModularKernel:
         experts: FusedMoEExperts,
         *,
         prefill_prepare_finalize: FusedMoEPrepareAndFinalize | None = None,
-        prefill_a2a_min_rows: int = 1536,
+        prefill_a2a_min_rows: int = 1024,
     ) -> None:
         self.prepare_finalize = prepare_finalize
         self.experts = experts

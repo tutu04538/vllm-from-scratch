@@ -2,11 +2,8 @@
 
 Mirrors vLLM's MTP / Eagle draft model pattern while reusing `dsv4_vllm`'s
 Phase 1 building blocks (`HyperConnectionLayer`, `DeepseekV4MoE`, `FP8BlockLinear`,
-`RMSNorm`, and `ParallelLMHead`). Supports both:
-- Greedy CUDA-Graph drafting (always evaluates all `width=4` Markov steps in one
-  graph so Phase 4 adaptive-K simply slices `[:, :k]` with zero extra graphs),
-- Stochastic drafting (`logits_graphs` + TP4 vocab gather + `prepare_probs` for
-  lossless rejection sampling).
+`RMSNorm`, and `ParallelLMHead`). The greedy proposal graph evaluates all Markov
+steps for the checkpoint width. Adaptive K slices the resulting token IDs.
 """
 
 from __future__ import annotations
@@ -270,6 +267,12 @@ class DSparkDraftModel(nn.Module):
             device=self.device,
         )
 
+        # A load-induced OFF interval skips observation. Old ring entries may
+        # then refer to an earlier position or an entirely different request.
+        self.context_valid = torch.zeros(
+            (target_model.max_requests + 1, self.window), dtype=torch.bool, device=self.device
+        )
+
     def precompute_and_store_context_kv(
         self,
         aux_hidden_states: torch.Tensor,
@@ -278,6 +281,7 @@ class DSparkDraftModel(nn.Module):
         slots: torch.Tensor,
     ) -> None:
         """Project target aux hidden states into draft context KV and scatter into ring cache."""
+        self.context_valid.view(-1).index_fill_(0, slots, True)
         features = aux_hidden_states.index_select(0, idx).flatten(1)
         b0 = self.blocks[0]
         assert b0.main_proj is not None and b0.main_norm is not None
@@ -313,6 +317,7 @@ class DSparkDraftModel(nn.Module):
         h = x[:, None, :].expand(-1, mc.hc_mult, -1).contiguous()
 
         invalid = torch.arange(self.window, device=device)[None, :] >= positions[:, None]
+        invalid |= ~self.context_valid.index_select(0, owners)
         side = shared_expert_stream if rows <= 128 else None
         group_ep = use_sp and rows <= 32
         scale = float(mc.head_dim) ** -0.5

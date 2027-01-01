@@ -7,6 +7,8 @@ from collections import Counter
 
 import torch
 
+from ....config.compilation import decode_capture_sizes
+
 
 class CUDAGraphManager:
     """Manages decode CUDA Graph buckets (plus DSpark verification stride buckets)."""
@@ -22,18 +24,9 @@ class CUDAGraphManager:
         dspark_max_batch: int = 0,
     ) -> None:
         self.device = device
-        sizes = set(capture_sizes)
-        limit_cap = min(max_requests, max_tokens)
-        if dspark_candidates > 0 and dspark_max_batch > 0:
-            stride = dspark_candidates + 1
-            for b in (1, 2, 4, 8, 16):
-                if b <= dspark_max_batch and stride * b <= limit_cap:
-                    sizes.add(stride * b)
-            if stride * dspark_max_batch <= limit_cap:
-                sizes.add(stride * dspark_max_batch)
-        self.sizes = tuple(sorted(s for s in sizes if 1 <= s <= limit_cap))
-        if not self.sizes:
-            self.sizes = (1,)
+        self.sizes = decode_capture_sizes(
+            capture_sizes, max_requests, max_tokens, dspark_candidates, dspark_max_batch
+        )
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.capture_memory: dict[int, dict[str, int]] = {}

@@ -34,6 +34,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-model-len", type=int, default=9216)
     p.add_argument("--max-requests", type=int, default=128)
     p.add_argument("--prefill-token-budget", type=int, default=2048)
+    p.add_argument("--dp-coalesce-ms", type=int, default=15,
+                   help="Idle DP long-prompt pairing window in ms, 0 disables waiting")
+    p.add_argument("--dp-prefill-defer-steps", type=int, default=14,
+                   help="Maximum busy decode steps to defer a lone long prefill, 0 disables")
     p.add_argument("--blocks", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.94)
     p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=False)
@@ -50,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fuse-mhc-fp8", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enable-fp8-comm", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--enable-prefill-a2a", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--enable-prefill-tbo", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--ep-reduce-dtype", choices=("fp32", "bf16"), default="fp32")
     p.add_argument("--tp-reduce-dtype", choices=("fp32", "bf16"), default="fp32")
@@ -82,6 +87,8 @@ def main(args: argparse.Namespace) -> None:
         "--max-model-len", str(args.max_model_len),
         "--max-requests", str(args.max_requests),
         "--prefill-token-budget", str(args.prefill_token_budget),
+        "--dp-coalesce-ms", str(args.dp_coalesce_ms),
+        "--dp-prefill-defer-steps", str(args.dp_prefill_defer_steps),
         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
         "--moe-backend", args.moe_backend,
         "--mhc-backend", args.mhc_backend,
@@ -106,6 +113,7 @@ def main(args: argparse.Namespace) -> None:
     coord_args.append("--fuse-mhc-fp8" if args.fuse_mhc_fp8 else "--no-fuse-mhc-fp8")
     coord_args.append("--enable-fp8-comm" if args.enable_fp8_comm else "--no-enable-fp8-comm")
     coord_args.append("--enable-prefill-a2a" if args.enable_prefill_a2a else "--no-enable-prefill-a2a")
+    coord_args.append("--enable-prefill-tbo" if args.enable_prefill_tbo else "--no-enable-prefill-tbo")
     coord_args.append("--sequence-parallel" if args.sequence_parallel else "--no-sequence-parallel")
     coord_args.append("--async-scheduling" if args.async_scheduling else "--no-async-scheduling")
     coord_args.append("--enable-prefix-caching" if args.enable_prefix_caching else "--no-enable-prefix-caching")

@@ -263,10 +263,12 @@ def test_async_preemption_stale_drain_and_decode_boundary_cache() -> None:
     )
     # Prompt = 254 tokens; generating 2 tokens crosses the 256-token boundary during async decode!
     p = [200 + (i % 89) for i in range(254)]
-    r = Request("r_dec", p, SamplingParams(max_tokens=6, ignore_eos=True))
+    r = Request("r_dec", p, SamplingParams(max_tokens=6, ignore_eos=True, temperature=0.8))
     sched.add_request(r)
 
     o1 = sched.schedule()  # prefill 254
+    initial_seed = o1.scheduled_new_reqs[0].rng_seed
+    assert initial_seed is not None and r.sampling_params.seed is None
     o2 = sched.schedule()  # async decode step 1 (in flight while o1 retires)
     sched.update_from_output(o1, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[700]]))  # num_tokens=255
     o3 = sched.schedule()  # async decode step 2
@@ -308,6 +310,7 @@ def test_async_preemption_stale_drain_and_decode_boundary_cache() -> None:
     # Now `r_dec` resumes cleanly on the next schedule() with the delivered token 703 included!
     o_resumed = sched.schedule()
     assert "r_dec" in o_resumed.num_scheduled_tokens
+    assert o_resumed.scheduled_new_reqs[0].rng_seed == initial_seed
     assert "r_dec" in o_resumed.scheduled_cached_reqs.resumed_from_preemption
     sched.update_from_output(o_resumed, ModelRunnerOutput(["r_dec"], {"r_dec": 0}, [[704]]))
     sched.finish_requests(["r_dec"], RequestStatus.FINISHED_ABORTED)

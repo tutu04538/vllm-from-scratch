@@ -5,10 +5,26 @@ from __future__ import annotations
 from array import array
 from enum import Enum
 import hashlib
+import secrets
 
 from ..sampling_params import SamplingParams
 
 _HASH_SEED = b"dsv4_vllm_apc_v1"
+
+
+def extend_prefix_hashes(
+    hashes: list[bytes], tokens: list[int], block_size: int, limit: int
+) -> None:
+    """Extend a chain through complete blocks only. Shared with the DP router."""
+    prev = hashes[-1] if hashes else _HASH_SEED
+    for idx in range(len(hashes), limit // block_size):
+        start = idx * block_size
+        # Token IDs are unsigned vocabulary indices.
+        h = hashlib.blake2b(digest_size=16)
+        h.update(prev)
+        h.update(array("I", (t & 0xFFFFFFFF for t in tokens[start:start + block_size])).tobytes())
+        prev = h.digest()
+        hashes.append(prev)
 
 
 class RequestStatus(Enum):
@@ -38,6 +54,10 @@ class Request:
     ) -> None:
         self.request_id = request_id
         self.sampling_params = sampling_params
+        # Resolve once on the scheduler, shared by TP workers and preemption resumes.
+        self.rng_seed = sampling_params.seed
+        if self.rng_seed is None and not sampling_params.is_greedy:
+            self.rng_seed = secrets.randbits(63)
         self.prompt_token_ids = list(prompt_token_ids)
         self.all_token_ids = list(prompt_token_ids)
         self.num_prompt_tokens = len(prompt_token_ids)
@@ -83,14 +103,7 @@ class Request:
         )
         target_chunks = limit // block_size
         if target_chunks > len(self._block_hashes):
-            prev = self._block_hashes[-1] if self._block_hashes else _HASH_SEED
-            for idx in range(len(self._block_hashes), target_chunks):
-                chunk = self.all_token_ids[idx * block_size : (idx + 1) * block_size]
-                h = hashlib.blake2b(digest_size=16)
-                h.update(prev)
-                h.update(array("I", (t & 0xFFFFFFFF for t in chunk)).tobytes())
-                prev = h.digest()
-                self._block_hashes.append(prev)
+            extend_prefix_hashes(self._block_hashes, self.all_token_ids, block_size, limit)
         return self._block_hashes[:target_chunks]
 
     def reset_for_preemption(self) -> None:

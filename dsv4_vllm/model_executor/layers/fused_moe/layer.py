@@ -49,7 +49,7 @@ class FusedMoE(nn.Module):
         fp8_input: tuple[torch.Tensor, torch.Tensor] | None = None,
         enable_fp8_comm: bool = False,
         enable_prefill_a2a: bool = False,
-        prefill_a2a_min_rows: int = 1536,
+        prefill_a2a_min_rows: int = 1024,
         force_prefill_a2a: bool = False,
     ) -> torch.Tensor:
         ep = get_ep_group()

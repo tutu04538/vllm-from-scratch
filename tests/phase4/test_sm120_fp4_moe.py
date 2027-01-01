@@ -1,8 +1,8 @@
 """Stage 3 verification: SM120 native FP8 x MXFP4 W4A8 + Shared-Weight DeepGEMM Hybrid MoE.
 
 Verifies under `benchmarks/isolated.py` (ZERO runtime `vllm` imports):
-1. Full Layer-3 EP8 32-expert accuracy & speedup table (`M = 1..2048`) vs 5090-Tuned Marlin & DeepGEMM
-   (testing both `apply()` and zero-quant `apply_fp8()` + `M=2048` shared-weight DeepGEMM Prefill)
+1. Full Layer-3 EP8 32-expert accuracy & speedup table (`M = 1..3072`) vs 5090-Tuned Marlin & DeepGEMM
+   (testing both `apply()` and zero-quant `apply_fp8()` + `M=3072` shared-weight DeepGEMM Prefill)
 2. Full 3-layer DeepSeek-V4 (`[0, 2, 3]`) E2E Prefill + CUDA-Graph Decode (with `fuse_mhc_fp8`)
    parity against SM120-FP4 and DeepGEMM.
 """
@@ -55,6 +55,29 @@ def bench_us(fn, warmup=12, iters=45) -> float:
 
 
 @torch.inference_mode()
+def test_captured_scratch_survives_eager_growth() -> None:
+    import weakref
+
+    device = torch.device("cuda:0")
+    cfg = FusedMoEConfig(
+        256, 32, 0, 6, 4096, 2048, 10.0, 2.5, "sm120_fp4",
+        FusedMoEParallelConfig(4, 2, 8, 0, True),
+    )
+    experts = Sm120Mxfp4W4A8Experts(cfg, device)
+    experts._ensure_scratch(128)
+    old = weakref.ref(experts._num_padded)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        experts._ensure_scratch(128)
+        experts._num_padded.fill_(1234)
+    experts._ensure_scratch(experts._cap_m + 1)
+    assert old() is not None and old() is not experts._num_padded
+    experts._num_padded.fill_(56)
+    graph.replay()
+    assert old().item() == 1234 and experts._num_padded.item() == 56
+
+
+@torch.inference_mode()
 def test_layer3_ep8_roofline_and_parity() -> None:
     device = torch.device("cuda:0")
     mc = ModelConfig(model=str(MODEL_DIR), max_model_len=1024)
@@ -85,7 +108,7 @@ def test_layer3_ep8_roofline_and_parity() -> None:
     torch.manual_seed(0)
     print(f"{'M':>5} | {'Marlin-5090':>11} | {'SM120 apply':>11} | {'SM120 fp8':>11} | {'Speedup(fp8)':>12} | {'vs DG RMS':>10} | {'Path':>10}")
     print("-" * 92)
-    for M in (1, 4, 16, 32, 64, 128, 256, 512, 1024, 2048):
+    for M in (1, 4, 16, 32, 64, 128, 256, 512, 1024, 2048, 3072):
         x = torch.randn((M, 4096), device=device, dtype=torch.bfloat16) * 0.1
         topk_ids = torch.randint(0, 256, (M, 6), device=device, dtype=torch.int32)
         topk_weights = torch.softmax(torch.randn((M, 6), device=device, dtype=torch.float32), dim=-1)
@@ -102,7 +125,7 @@ def test_layer3_ep8_roofline_and_parity() -> None:
         t_m = bench_us(lambda: marlin.apply(x, topk_weights, topk_ids))
         t_s = bench_us(lambda: sm120.apply(x, topk_weights, topk_ids))
         t_f = bench_us(lambda: sm120.apply_fp8(a_q, a_sf, topk_weights, topk_ids))
-        path = "DeepGEMM" if M > 1024 else "SM120-K256"
+        path = "DeepGEMM" if sm120._should_use_prefill_deepgemm(M, 6) else "SM120-K256"
         print(f"{M:5d} | {t_m:9.1f}us | {t_s:9.1f}us | {t_f:9.1f}us | {t_m/t_f:11.2f}x | {rms_dg:10.6f} | {path:>10}")
 
     del marlin, dg, sm120, tensors
@@ -181,6 +204,7 @@ if __name__ == "__main__":
     torch.cuda.set_device(0)
     init_single_gpu_parallel()
     try:
+        test_captured_scratch_survives_eager_growth()
         test_layer3_ep8_roofline_and_parity()
         test_e2e_3layer_cudagraph_parity()
     finally:
