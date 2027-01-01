@@ -1,16 +1,52 @@
 # SM120 FP4 与 DeepGEMM 三层推理重复性排查
 
-**状态　LSE 地址失效已修复。MoE 汇总的数值非确定性仍待处理。**
+**当前状态**　已修复 LSE 缓冲区生命周期问题，并在 `sm120_fp4` 的两个计算路径及去重 All2All 返回阶段使用固定顺序归约。独立 `deep_gemm` 后端的 `index_add_` 未改动。历史实验与修复后的测试分开记录。
+
+## 集成后的执行路径
+
+- M16 计算时，SwiGLU 已读完第一个 GEMM 输出，第二个 GEMM 在同一工作区按原始路由槽独占写入加权 BF16 值。容量按两次 GEMM 所需宽度的较大值分配。每个输出元素有唯一写者，按 Top-K 槽号顺序累加到 FP32，最后转 BF16。非本地与无效槽可能保留旧值，归约时跳过，不清零整个工作区。
+- 混合 DeepGEMM Prefill 在 `fast_align_local` 内直接记录原始路由槽对应的补齐后行号，非本地槽写 -1。第二次 GEMM 后按原始槽号读取结果。保留每个加权贡献转 BF16 的舍入步骤，再以 FP32 顺序累加。
+- 去重 All2All 的元数据核同时生成每个 token 在各目标 rank 上的返回行号。未发送的位置为 -1。返回表随单次调用保存到 finalize，按 rank 顺序读取并以 FP32 累加，取代重复下标的 `index_add_`。无本地发送时仍参加通信。整数计数与分桶仍使用原子操作，线程到达顺序不决定浮点归约顺序。
+
+固定的是同一输入、相同路由和并行布局下的求和顺序。跨 rank 的局部结果有 BF16 舍入，变更拓扑、批次或后端不保证得到相同数值。测试中的重复一致也不能替代模型质量评估。
+
+### 集成回归
+
+- `tests/phase4/test_ordered_moe.py` 覆盖非本地旧槽、CUDA Graph 重放、反向索引和去重返回映射。映射分别按 2、4、8、16 个 rank 在单卡验证，包含全部无效和重复目标。参考值以离散槽位按顺序显式计算。
+- `tests/phase4/test_sm120_fp4_moe.py` 在单卡使用真实第 3 层权重检查 M=64 与 M=3072 的重复性。三层模型同一配置重复 4 次，要求贪心输出和 BF16 隐藏状态逐位相同。原有跨配置验收标准未变。本次 SM120 基线和融合配置 16/16，RMS 0。与独立 DeepGEMM 对照为 15/16，RMS 0.008847。
+- `benchmarks/check_ep8.py --check-repeats 20` 在 TP2 × DP2 × EP4 的真实权重上覆盖均匀、热点、偏载和单目标 rank。各路径与自身首次输出逐位比较，包含零接收、零发送分支。
+- `tests/phase4/test_ordered_worker.py` 用 4 卡真实第 0、2、3 层重复运行 Prefill 和一步 CUDA Graph Decode，覆盖 32/32、1024/1024、1536/16、2048/2048、2048/16，最后再回到 32/32。每组 5 次输出 token 与隐藏状态一致。
+- 正式集成时只有 4 张空闲卡，尚未重新验证集成版的 8 卡全模型性能与重复性。先前的 8 卡原型结果只作为设计依据。
+
+### 复现
+
+在仓库根目录的项目环境下运行。将设备列表设置为空闲卡。Worker 测试默认加载三层，8 卡运行时可加 `--full-model`。
+
+```bash
+export PYTHONPATH=. OMP_NUM_THREADS=1 NCCL_IB_DISABLE=1
+python -m pytest -q tests/phase4/test_ordered_moe.py tests/phase4/test_moe_fill_efficiency_dispatch.py
+python benchmarks/isolated.py tests/phase4/test_sm120_fp4_moe.py
+
+ep=4
+run=(python -m torch.distributed.run --standalone --nproc-per-node="$ep")
+"${run[@]}" benchmarks/check_ep8.py --ep-size "$ep" --seed 1708 \
+    --check-repeats 20 --rows 64 256 1024 1536 2048 3072 4096 --rounds 2 --iters 4
+"${run[@]}" tests/phase4/test_ordered_worker.py /data/syh/models/DeepSeek-V4-Flash-0731 \
+    --ipc-dir "$(mktemp -d)" --max-model-len 4096 --blocks 1024 --moe-backend sm120_fp4 \
+    --fuse-mhc-fp8 --enable-fp8-comm --enable-prefill-a2a --ep-reduce-dtype bf16 --tp-reduce-dtype bf16
+```
+
+## 修复前的诊断记录
 
 同样的提示词、权重和贪心参数在本项目的两条 MoE 路径上都可能生成不同 token。第一个不稳定的计算环节是加权专家结果的并行求和。独立的 CUDA Graph 写入问题见 [LSE 地址失效与修复](cudagraph_lse_lifetime.md)。
 
-## 实验范围
+### 历史实验范围
 
 在 NSSL-5090X8 的单张空闲 RTX 5090 上运行，PyTorch 2.13.0+cu130，FlashInfer 0.6.18。仓库基于 `a797448` 及已有工作区改动。使用 DeepSeek-V4-Flash-0731 的第 0、2、3 层真实权重，单卡 256 个专家，每个 token 路由到 6 个专家。TP=DP=1，EP、序列并行、异步调度、FP8 通信和融合 mHC-FP8 均关闭。
 
 复用 `tests/phase4/decode_parity.py` 中的请求构造，16 条请求各输入 4 个 token，温度为 0，忽略 EOS，生成两个 token。模型每组加载一次。分别重复完整 Prefill + Decode，以及固定一批 Decode 输入并在每次前向前还原 main、aux、c128 三个 KV 池。独立 deep_gemm 使用现有 contiguous Eager 路径。主实验每轮立即保存 CPU 结果，用字节摘要及逐元素差异比较。另用显存探针对比 GPU 张量与即时 CPU 快照。
 
-## 1. 先排除旧图误写，再观察求和差异
+### 1. 先排除旧图误写，再观察求和差异
 
 保留 24 次独立 argmax 得到的 GPU 张量，每次用 CPU 副本检查后续回放有没有改写它。SM120 的四组对照如下，表中的种数按整批计算，均为本次观测。
 
@@ -27,7 +63,7 @@
 
 当前实现已在每层初始化时预分配 LSE，覆盖批次 token 上限、序列上限、16 行小批次桶与 TP 对齐。地址稳定性与数值确定性分别验证。
 
-## 2. 数值差异从哪里开始
+### 2. 数值差异从哪里开始
 
 逐层记录 MoE 输入 x、路由权重、专家 ID 和 routed output。相同的 16 轮 Eager 前向中，第 0 层上述三个输入各只有一种取值。SM120 的 Prefill 和 Decode 输出各出现 16 种结果，独立 DeepGEMM 分别出现 10、11 种。后续层输入和路由可能随之变化。
 
@@ -46,7 +82,7 @@
 
 **混合路径。** `sm120_fp4` 大批量 Prefill 切到 DeepGEMM 后由 `dg_unpermute_bf16` 做 BF16 原子汇总。把第 0 层真实 Prefill 输入重复到 1536 行，冻结第二次 GEMM 的输出、排序和权重，仅重跑该汇总，12 次产生 12 种结果。这条路径与独立 deep_gemm 的 FP32 汇总须分别看待。
 
-## 3. 结论边界与处理顺序
+### 3. 当时的结论边界与处理顺序
 
 1. 修复后复测有无显存 profiling 两条路径，三层 LSE 地址均未变化，分别有 0/24 份独立 GPU 输出被改写。完整 43 层八卡服务仍待验证。
 2. 若要求可复现，建议为两条路径设计按 token 和固定路由槽位顺序归约的实现，优先评估 FP32 累加后一次转换。此次固定顺序仅用于单卡诊断，未处理分布式专家缺失、通信归约次序或性能开销。单独提高原子加法的精度不能保证确定性。

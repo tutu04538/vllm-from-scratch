@@ -1,4 +1,6 @@
 """TP4 x DP2 x EP8 crossover checks with real layer-3 weights and synthetic routing.
+Use --check-repeats 20 to check bitwise repeatability. EP4 is supported for
+correctness smoke tests only, with --nproc-per-node=4 --ep-size 4.
 Run with python -m torch.distributed.run --standalone --nproc-per-node=8 benchmarks/check_ep8.py
 """
 import argparse
@@ -48,13 +50,17 @@ def main(args):
     bind_rank_to_gpu_numa(rank)
     device = torch.device("cuda", rank)
     ps.init_distributed_environment(local_rank=rank, timeout_minutes=3)
-    ps.initialize_model_parallel(4, 2)
+    ep = args.ep_size
+    assert dist.get_world_size() == ep
+    tp = ep // 2
+    local = 256 // ep
+    ps.initialize_model_parallel(tp, 2)
     mc = ModelConfig(model=str(args.model), max_model_len=4096)
     k = mc.num_experts_per_tok
     assert (k, mc.n_routed_experts, mc.moe_intermediate_size) == (6, 256, 2048)
     cfg = FusedMoEConfig(
-        256, 32, rank * 32, k, 4096, 2048, mc.swiglu_limit,
-        mc.routed_scaling_factor, "sm120_fp4", FusedMoEParallelConfig(4, 2, 8, rank, True)
+        256, local, rank * local, k, 4096, 2048, mc.swiglu_limit,
+        mc.routed_scaling_factor, "sm120_fp4", FusedMoEParallelConfig(tp, 2, ep, rank, True)
     )
     layer = FusedMoE(cfg, device)
     expert = layer.experts
@@ -66,17 +72,25 @@ def main(args):
     del tensors
     default = expert._should_use_prefill_deepgemm
 
-    def run_case(m, hot, asymmetric):
+    def run_case(m, hot, asymmetric, single_dest=False):
         torch.manual_seed(args.seed + 31 * rank + m)
-        rows = m // 8
-        live = rows if not asymmetric or rank < 4 else 2
+        assert m >= ep and m % ep == 0
+        rows = m // ep
+        live = rows if not asymmetric or rank < tp else min(rows, 2)
         x = torch.randn((rows, 4096), dtype=torch.bfloat16, device=device) * 0.1
         scores = torch.randn((rows, 256), device=device)
         if hot:
-            scores.view(rows, 8, 32)[:, :, :8] += 5
+            scores.view(rows, ep, local)[:, :, :8] += 5
+        if single_dest:
+            # Rank 0 receives all work but sends none. All other ranks have
+            # zero incoming routes and must still return the peer results.
+            scores[:, local:] = -torch.inf
         val, ids = scores.topk(k)
         ids = ids.int()
         weights = val.softmax(1)
+        if single_dest and rank == 0:
+            ids.fill_(-1)
+            weights.zero_()
         weights[live:] = 0
         ids[live:] = -1
         x[live:] = 0
@@ -104,6 +118,20 @@ def main(args):
         ]).max()
         dist.all_reduce(err, op=dist.ReduceOp.MAX)
         assert torch.isfinite(err) and err < 0.001, (m, err)
+        if args.check_repeats:
+            for key, fn in calls.items():
+                first = fn()[:live].clone()
+                changed = torch.zeros((), dtype=torch.int32, device=device)
+                for _ in range(args.check_repeats):
+                    current = fn()[:live]
+                    changed += (current.view(torch.int16) != first.view(torch.int16)).any()
+                dist.all_reduce(changed, op=dist.ReduceOp.MAX)
+                assert not changed.item(), (m, key, hot, asymmetric, single_dest, changed.item())
+            if not rank:
+                print(f"PASS EP{ep} rows={m} hot={hot} asym={asymmetric} single={single_dest} "
+                      f"repeats={args.check_repeats} variants={list(calls)}", flush=True)
+        if single_dest:
+            return
         result = compare(calls, args.rounds, args.iters, device)
         if not rank:
             tag = "asym" if asymmetric else ("hot" if hot else "uniform")
@@ -112,12 +140,16 @@ def main(args):
     for hot, asym in [(False, False), (True, False), (False, True)]:
         for m in args.rows:
             run_case(m, hot, asym)
+    if args.check_repeats:
+        run_case(256, False, False, single_dest=True)
     ps.destroy_distributed_environment()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=Path, default=Path("/data/syh/models/DeepSeek-V4-Flash-0731"))
+    parser.add_argument("--ep-size", type=int, choices=(4, 8), default=8)
+    parser.add_argument("--check-repeats", type=int, default=0)
     parser.add_argument("--seed", type=int, default=127)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--iters", type=int, default=8)

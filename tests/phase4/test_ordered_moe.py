@@ -71,3 +71,41 @@ def test_ordered_prefill_inverse(k):
     ids.fill_(-1)
     ops.fast_align_local(ids, sorted_ids, experts, padded, first, local, align, inverse)
     assert padded.item() == 0 and (inverse == -1).all()
+
+
+@pytest.mark.parametrize("ep", [2, 4, 8, 16])
+def test_dedup_return_rows(ep):
+    ops = sm120_fp4_ops()
+    m, k, h = 285, 6, 512
+    local = 256 // ep
+    ids = torch.randint(0, 256, (m, k), device="cuda", dtype=torch.int32)
+    ids[0].fill_(-1)
+    ids[1].fill_(local)  # All routes to one rank must produce one return row.
+    meta = ids.new_empty(ep, 1 + local)
+    send = torch.empty(m * ep, device="cuda", dtype=torch.int64)
+    returns = ids.new_empty(m, ep)
+    values = torch.randn(m, ep, h, device="cuda", dtype=torch.bfloat16)
+    expected = torch.zeros(m, h, device="cuda", dtype=torch.float32)
+    mask = torch.stack([(ids // local == r).any(dim=1) for r in range(ep)], dim=1)
+    for rank in range(ep):
+        expected += torch.where(mask[:, rank, None], values[:, rank], 0).float()
+
+    for _ in range(3):
+        ops.ep_dedup_meta(ids, meta, send, ep, local, returns)
+        assert torch.equal(returns >= 0, mask)
+        assert torch.equal(meta[:, 0], mask.sum(0))
+        # Build the simulated A2A reply from forward sends only. Token order
+        # within each destination may change between invocations.
+        ranks = torch.repeat_interleave(torch.arange(ep, device="cuda"), meta[:, 0])
+        tokens = send[:len(ranks)]
+        assert torch.equal(returns[tokens, ranks], torch.arange(len(ranks), device="cuda"))
+        replies = values[tokens, ranks].contiguous()
+        out = torch.empty_like(expected, dtype=torch.bfloat16)
+        ops.ordered_rank_sum(replies, returns, out)
+        assert torch.equal(out, expected.bfloat16())
+
+    ids.fill_(-1)
+    ops.ep_dedup_meta(ids, meta, send, ep, local, returns)
+    assert (returns == -1).all() and not meta.any()
+    ops.ordered_rank_sum(replies[:0], returns, out)
+    assert out.count_nonzero().item() == 0

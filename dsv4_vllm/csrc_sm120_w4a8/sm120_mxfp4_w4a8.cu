@@ -624,6 +624,7 @@ __global__ void sm120_ep_dedup_meta_kernel(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ send_meta,
     int64_t* __restrict__ send_tok_idx,
+    int32_t* __restrict__ return_rows,
     int m_loc,
     int K,
     int ep_size,
@@ -686,6 +687,8 @@ __global__ void sm120_ep_dedup_meta_kernel(
 
     // Pass 2: scatter token indices into compact destination-rank segments
     for (int t = tid; t < m_loc; t += blockDim.x) {
+        // This thread owns the entire return map for token t.
+        for (int r = 0; r < ep_size; ++r) return_rows[t * ep_size + r] = -1;
         uint32_t rmask = 0u;
         const int base = t * K;
         for (int j = 0; j < K; ++j) {
@@ -699,6 +702,7 @@ __global__ void sm120_ep_dedup_meta_kernel(
             rmask &= (rmask - 1u);
             int pos = atomicAdd(&s_cursors[r], 1);
             send_tok_idx[pos] = static_cast<int64_t>(t);
+            return_rows[t * ep_size + r] = pos;
         }
     }
 }
@@ -809,8 +813,13 @@ void launch_ordered_sum(torch::Tensor values, torch::Tensor ids, torch::Tensor o
             ids.data_ptr<int32_t>(), weights, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
             first, local, width, h, values.size(0));
     };
-    if (width == 6) launch(std::integral_constant<int, 6>{});
-    else launch(std::integral_constant<int, 0>{});
+    if constexpr (MAPPED && !WEIGHTED) {
+        if (width == 8) launch(std::integral_constant<int, 8>{});
+        else launch(std::integral_constant<int, 0>{});
+    } else {
+        if (width == 6) launch(std::integral_constant<int, 6>{});
+        else launch(std::integral_constant<int, 0>{});
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -824,6 +833,10 @@ void ordered_prefill_sum(torch::Tensor values, torch::Tensor inverse, torch::Ten
     TORCH_CHECK(weights.device() == out.device() && weights.is_contiguous() &&
                 weights.sizes() == inverse.sizes());
     launch_ordered_sum<true, true>(values, inverse, out, 0, 0, weights.data_ptr<float>());
+}
+
+void ordered_rank_sum(torch::Tensor values, torch::Tensor return_rows, torch::Tensor out) {
+    launch_ordered_sum<true, false>(values, return_rows, out, 0, 0, nullptr);
 }
 
 void sm120_fast_align_local(
@@ -1011,18 +1024,28 @@ void sm120_ep_dedup_meta(
     torch::Tensor send_meta,
     torch::Tensor send_tok_idx,
     int ep_size,
-    int experts_per_rank
+    int experts_per_rank,
+    torch::Tensor return_rows
 ) {
     int m_loc = topk_ids.size(0);
     int K = topk_ids.size(1);
-    TORCH_CHECK(ep_size <= 16 && ep_size * experts_per_rank <= 256, "ep_size<=16 and num_experts<=256");
+    TORCH_CHECK(ep_size > 0 && ep_size <= 16 && experts_per_rank > 0 &&
+                ep_size * experts_per_rank <= 256);
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous() && topk_ids.dim() == 2);
+    TORCH_CHECK(return_rows.device() == topk_ids.device() && return_rows.is_contiguous() &&
+                return_rows.dim() == 2 && return_rows.size(0) == m_loc && return_rows.size(1) == ep_size);
+    TORCH_CHECK(send_tok_idx.is_contiguous() && send_tok_idx.device() == topk_ids.device() &&
+                send_tok_idx.numel() >= return_rows.numel());
+    TORCH_CHECK(send_meta.is_contiguous() && send_meta.device() == topk_ids.device() &&
+                send_meta.numel() >= ep_size * (experts_per_rank + 1));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     sm120_ep_dedup_meta_kernel<<<1, 256, 0, stream>>>(
         topk_ids.data_ptr<int32_t>(),
         send_meta.data_ptr<int32_t>(),
-        send_tok_idx.data_ptr<int64_t>(),
+        send_tok_idx.data_ptr<int64_t>(), return_rows.data_ptr<int32_t>(),
         m_loc, K, ep_size, experts_per_rank
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 torch::Tensor sm120_pack_fp8_routing_gather(
@@ -1062,6 +1085,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ordered_prefill_sum", &ordered_prefill_sum);
     m.def("pack_fp8_routing_comm", &sm120_pack_fp8_routing_comm);
     m.def("unpack_fp8_routing_comm", &sm120_unpack_fp8_routing_comm);
+    m.def("ordered_rank_sum", &ordered_rank_sum);
     m.def("ep_dedup_meta", &sm120_ep_dedup_meta);
     m.def("pack_fp8_routing_gather", &sm120_pack_fp8_routing_gather);
 }

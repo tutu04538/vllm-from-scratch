@@ -79,7 +79,13 @@ class PrefillFP8All2AllPrepareFinalize(FusedMoEPrepareAndFinalize):
         send_tok_idx_full = sbuf["send_tok_idx"]
 
         # 1) Single 4-us CUDA kernel: deduplicated send_counts + per-expert histogram + send_tok_idx (0 sync!)
-        ops.ep_dedup_meta(topk_ids.contiguous(), send_meta, send_tok_idx_full, ep_size, experts_per_rank)
+        # Own this map until finalize. The next dispatch can reuse the send
+        # scratch even when the first half of a TBO batch is still in flight.
+        return_rows = torch.empty((m_loc, ep_size), dtype=torch.int32, device=device)
+        ops.ep_dedup_meta(
+            topk_ids.contiguous(), send_meta, send_tok_idx_full, ep_size, experts_per_rank,
+            return_rows,
+        )
 
         # 2) Single tiny metadata exchange ([EP, 1 + E_local] int32 = 1,056 B for EP8) + ONE CPU sync!
         dist.all_to_all_single(recv_meta, send_meta, group=ep.device_group)
@@ -141,13 +147,13 @@ class PrefillFP8All2AllPrepareFinalize(FusedMoEPrepareAndFinalize):
             topk_weights=recv_weights,
             topk_ids=recv_ids,
             out_dtype=x.dtype,
-            combine_ctx=(m_loc, h, s_tot, send_splits, recv_splits, send_tok_idx.clone(), x.dtype),
+            combine_ctx=(m_loc, h, s_tot, send_splits, recv_splits, return_rows, x.dtype),
             precomputed_total_padded=total_padded,
             precomputed_local_pairs=local_pairs,
         )
 
     def finalize(self, local_out: torch.Tensor, combine_ctx: Any) -> torch.Tensor:
-        m_loc, h, s_tot, send_splits, recv_splits, send_tok_idx, out_dtype = combine_ctx
+        m_loc, h, s_tot, send_splits, recv_splits, return_rows, out_dtype = combine_ctx
         ep = get_ep_group()
         device = local_out.device
         recv_back = torch.empty((s_tot, h), dtype=out_dtype, device=device)
@@ -158,7 +164,8 @@ class PrefillFP8All2AllPrepareFinalize(FusedMoEPrepareAndFinalize):
             input_split_sizes=recv_splits,
             group=ep.device_group,
         )
-        out = torch.zeros((m_loc, h), dtype=out_dtype, device=device)
-        if s_tot > 0:
-            out.index_add_(0, send_tok_idx, recv_back)
+        # A token has at most one contribution per rank after deduplication.
+        # Always participate in the collective, even with no local sends.
+        out = torch.empty((m_loc, h), dtype=out_dtype, device=device)
+        sm120_fp4_ops().ordered_rank_sum(recv_back, return_rows, out)
         return out
