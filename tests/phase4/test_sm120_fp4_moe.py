@@ -120,6 +120,10 @@ def test_layer3_ep8_roofline_and_parity() -> None:
         assert (out_sm.float() - out_fp8.float()).pow(2).mean().sqrt().item() < 2e-4
 
         rms_dg = (out_sm.float() - ref_dg.float()).pow(2).mean().sqrt().item()
+        if M in (64, 3072):
+            for _ in range(4):
+                repeated = sm120.apply_fp8(a_q, a_sf, topk_weights, topk_ids)
+                assert torch.equal(out_fp8.view(torch.int16), repeated.view(torch.int16))
         assert rms_dg < 5e-4, f"M={M}: RMS vs DeepGEMM too high: {rms_dg}"
 
         t_m = bench_us(lambda: marlin.apply(x, topk_weights, topk_ids))

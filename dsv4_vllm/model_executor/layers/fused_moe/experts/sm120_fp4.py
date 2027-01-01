@@ -7,7 +7,7 @@ Single-weight-copy SM120 (RTX 5090) MoE backend:
   `PRMT+SHF+LOP3` FP4 unpack for B, single-CTA `fast_align_local`, fused SwiGLU+clamp+FP8
   quant, and ordered FP32 reduction of per-slot BF16 contributions).
 - Dense eager batches: Shares the EXACT SAME raw `[E_local, N, K/2]` MXFP4 weight tensors with
-  `deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous` via fused CUDA permute/unpermute kernels
+  `deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous` via fused routing and ordered reduction kernels
   and a shared device-level pre-allocated Prefill scratch pool (zero per-layer allocs!).
 - Also exposes `apply_fp8(a_q, a_sf, ...)` to accept pre-quantized FP8 activations directly
   from Phase 4A fused `mHC+FP8` and single-shot EP8 FP8+Routing `all_gather`.
@@ -135,6 +135,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             cap = max(max_padded, 16384)
             buf["cap_align"] = cap
             buf["sorted_ids"] = torch.empty(cap, dtype=torch.int32, device=self.device)
+            buf["inverse"] = torch.empty(cap, dtype=torch.int32, device=self.device)
             buf["expert_ids"] = torch.empty((cap + 127) // 128, dtype=torch.int32, device=self.device)
             buf["num_padded"] = torch.empty(1, dtype=torch.int32, device=self.device)
         return buf
@@ -142,7 +143,8 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
     def _ensure_prefill_compute(self, total_padded: int, h: int) -> dict:
         cfg = self.moe_config
         buf = _PREFILL_SCRATCH[self.device]
-        if total_padded > buf["cap_compute"] or h != buf["h"]:
+        if (total_padded > buf["cap_compute"] or h != buf["h"]
+                or cfg.intermediate_size != buf.get("intermediate_size")):
             # Buffer-aliased Prefill compute scratch sized to ACTUAL local `total_padded`
             # (~1/EP of global pairs, ~96-240 MB across all 43 layers even at budget=8192):
             # - mm2 reuses mm1 (dead after fused SwiGLU+FP8 quant)
@@ -154,6 +156,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
                 buf.pop(_k, None)
             buf["cap_compute"] = cap
             buf["h"] = h
+            buf["intermediate_size"] = cfg.intermediate_size
             buf["fp8_buf"] = torch.empty(cap * max_fp8_cols, dtype=torch.float8_e4m3fn, device=self.device)
             buf["sf_buf"] = torch.empty(
                 cap * (max_fp8_cols // 512), dtype=torch.int32, device=self.device
@@ -273,6 +276,8 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         sorted_ids = pbuf["sorted_ids"][:max_padded]
         expert_ids = pbuf["expert_ids"][:max_tiles]
         num_padded_t = pbuf["num_padded"]
+        # The aligner writes a padded GEMM row or -1 for every route.
+        inverse = pbuf["inverse"][:r].view(m, k)
 
         ops.fast_align_local(
             topk_ids,
@@ -282,15 +287,15 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
             cfg.first_local_expert,
             cfg.num_local_experts,
             align,
+            inverse,
         )
         total_padded = (
             precomputed_total_padded
             if precomputed_total_padded is not None
             else int(num_padded_t.item())
         )
-        out.zero_()
         if total_padded == 0:
-            return out
+            return out.zero_()
         pbuf = self._ensure_prefill_compute(total_padded, h)
 
         h_sf_cols = h // 512
@@ -323,7 +328,7 @@ class Sm120Mxfp4W4A8Experts(FusedMoEExperts):
         deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
             (act_q, act_sf), (self.w2, self.s2_dg), mm2, m_indices, recipe_a=(1, 128), recipe_b=(1, 32)
         )
-        ops.dg_unpermute_bf16(mm2, sorted_ids, topk_weights, out, total_padded, r, k)
+        ops.ordered_prefill_sum(mm2, inverse, topk_weights, out)
         return out
 
     def _should_use_prefill_deepgemm(

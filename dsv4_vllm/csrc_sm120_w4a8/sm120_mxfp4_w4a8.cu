@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cstdint>
+#include <optional>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -112,6 +113,7 @@ __global__ void sm120_fast_align_local_kernel(
     int32_t* __restrict__ sorted_ids,
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ num_padded_out,
+    int32_t* __restrict__ inverse,
     int num_elems,
     int first_expert,
     int num_local_experts,
@@ -174,6 +176,9 @@ __global__ void sm120_fast_align_local_kernel(
         if (e >= 0 && e < num_local_experts) {
             int pos = atomicAdd(&s_write_pos[e], 1);
             sorted_ids[pos] = i;
+            if (inverse) inverse[i] = pos;
+        } else if (inverse) {
+            inverse[i] = -1;
         }
     }
 }
@@ -539,31 +544,6 @@ __global__ void sm120_dg_permute_fp8_kernel(
     }
 }
 
-__global__ void sm120_dg_unpermute_bf16_kernel(
-    const __nv_bfloat16* __restrict__ in_bf16,
-    const int32_t* __restrict__ sorted_ids,
-    const float* __restrict__ topk_weights,
-    __nv_bfloat16* __restrict__ out_bf16,
-    int num_valid_rows,
-    int top_k,
-    int H
-) {
-    const int row = blockIdx.x;
-    const int s_id = sorted_ids[row];
-    if (s_id >= num_valid_rows) return;
-
-    const int tok = s_id / top_k;
-    const float w = topk_weights[s_id];
-    const int tid = threadIdx.x;
-
-    for (int col = tid * 2; col < H; col += blockDim.x * 2) {
-        __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&in_bf16[static_cast<int64_t>(row) * H + col]);
-        float2 vf = __bfloat1622float2(v);
-        __nv_bfloat162 scaled = __floats2bfloat162_rn(vf.x * w, vf.y * w);
-        red_global_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(&out_bf16[static_cast<int64_t>(tok) * H + col]), scaled);
-    }
-}
-
 // ============================================================================
 // 5. Single-Shot EP8 FP8+Routing Comm Pack / Unpack (~3.5 us CUDA vs 3 NCCL calls!)
 //    Packs [FP8 H bytes | TMA int32 SF (H/128) bytes | topk_weights (4*K) | topk_ids (4*K)]
@@ -758,12 +738,13 @@ __global__ void sm120_pack_fp8_routing_gather_kernel(
 
 // Each thread owns eight channels of one token. The slot order is independent
 // of the order in which CTAs finished computing their expert contributions.
-template <int WIDTH>
-__global__ void ordered_local_sum_kernel(
+template <int WIDTH, bool MAPPED, bool WEIGHTED>
+__global__ void ordered_sum_kernel(
     const __nv_bfloat16* __restrict__ values,
     const int32_t* __restrict__ ids,
+    const float* __restrict__ weights,
     __nv_bfloat16* __restrict__ out,
-    int first, int local, int width, int hidden
+    int first, int local, int width, int hidden, int rows
 ) {
     const int tiles = hidden / 512;
     const int token = blockIdx.x / tiles;
@@ -774,15 +755,25 @@ __global__ void ordered_local_sum_kernel(
     #pragma unroll
     for (int j = 0; j < count; ++j) {
         const int slot = token * count + j;
-        // Non-local and padding slots may contain stale workspace data.
-        const int expert = ids[slot];
-        if (expert < first || expert >= first + local) continue;
-        const int64_t offset = static_cast<int64_t>(slot) * hidden + col;
+        // Decode indexes the original slot. Prefill maps that slot back to
+        // its padded expert row. Never read non-local or padding values.
+        const int id = ids[slot];
+        if constexpr (MAPPED) {
+            if (id < 0 || id >= rows) continue;
+        } else if (id < first || id >= first + local) {
+            continue;
+        }
+        const int64_t offset = static_cast<int64_t>(MAPPED ? id : slot) * hidden + col;
         const uint4 vec = *reinterpret_cast<const uint4*>(values + offset);
         const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&vec);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float2 v = __bfloat1622float2(pairs[i]);
+            float2 v = __bfloat1622float2(pairs[i]);
+            if constexpr (WEIGHTED) {
+                // Preserve the original BF16 rounding of each contribution.
+                const float w = weights[slot];
+                v = __bfloat1622float2(__floats2bfloat162_rn(v.x * w, v.y * w));
+            }
             acc[2*i] += v.x;
             acc[2*i+1] += v.y;
         }
@@ -798,28 +789,41 @@ __global__ void ordered_local_sum_kernel(
 
 } // namespace
 
-void ordered_local_sum(torch::Tensor values, torch::Tensor ids, torch::Tensor out,
-                       int first, int local) {
+template <bool MAPPED, bool WEIGHTED>
+void launch_ordered_sum(torch::Tensor values, torch::Tensor ids, torch::Tensor out,
+                        int first, int local, const float* weights) {
     TORCH_CHECK(values.is_cuda() && values.device() == out.device() && ids.device() == out.device());
     TORCH_CHECK(values.is_contiguous() && out.is_contiguous() && ids.is_contiguous());
     TORCH_CHECK(values.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16);
     TORCH_CHECK(ids.dim() == 2 && values.dim() == 2 && out.dim() == 2);
     const int m = out.size(0), h = out.size(1), width = ids.size(1);
     TORCH_CHECK(h > 0 && h % 512 == 0 && values.size(1) == h && ids.size(0) == m);
-    TORCH_CHECK(width > 0 && values.size(0) == ids.numel());
+    TORCH_CHECK(width > 0 && (MAPPED || values.size(0) == ids.numel()));
     TORCH_CHECK(reinterpret_cast<uintptr_t>(values.data_ptr()) % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0);
     if (m == 0) return;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     auto launch = [&](auto k) {
-        ordered_local_sum_kernel<k.value><<<m * (h / 512), 64, 0, stream>>>(
+        ordered_sum_kernel<k.value, MAPPED, WEIGHTED><<<m * (h / 512), 64, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(values.data_ptr()),
-            ids.data_ptr<int32_t>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-            first, local, width, h);
+            ids.data_ptr<int32_t>(), weights, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            first, local, width, h, values.size(0));
     };
     if (width == 6) launch(std::integral_constant<int, 6>{});
     else launch(std::integral_constant<int, 0>{});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void ordered_local_sum(torch::Tensor values, torch::Tensor ids, torch::Tensor out,
+                       int first, int local) {
+    launch_ordered_sum<false, false>(values, ids, out, first, local, nullptr);
+}
+
+void ordered_prefill_sum(torch::Tensor values, torch::Tensor inverse, torch::Tensor weights,
+                         torch::Tensor out) {
+    TORCH_CHECK(weights.device() == out.device() && weights.is_contiguous() &&
+                weights.sizes() == inverse.sizes());
+    launch_ordered_sum<true, true>(values, inverse, out, 0, 0, weights.data_ptr<float>());
 }
 
 void sm120_fast_align_local(
@@ -829,8 +833,13 @@ void sm120_fast_align_local(
     torch::Tensor num_padded,
     int first_expert,
     int num_local_experts,
-    int tile_m
+    int tile_m,
+    std::optional<torch::Tensor> inverse
 ) {
+    if (inverse) {
+        TORCH_CHECK(inverse->sizes() == topk_ids.sizes() && inverse->is_contiguous() &&
+                    inverse->device() == topk_ids.device());
+    }
     TORCH_CHECK(num_local_experts <= 256, "num_local_experts must be <= 256");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     sm120_fast_align_local_kernel<<<1, 256, 0, stream>>>(
@@ -838,6 +847,7 @@ void sm120_fast_align_local(
         sorted_ids.data_ptr<int32_t>(),
         expert_ids.data_ptr<int32_t>(),
         num_padded.data_ptr<int32_t>(),
+        inverse ? inverse->data_ptr<int32_t>() : nullptr,
         static_cast<int>(topk_ids.numel()),
         first_expert,
         num_local_experts,
@@ -948,22 +958,6 @@ void sm120_dg_permute_fp8(
     );
 }
 
-void sm120_dg_unpermute_bf16(
-    torch::Tensor in_bf16, torch::Tensor sorted_ids, torch::Tensor topk_weights,
-    torch::Tensor out_bf16, int total_padded, int num_valid_rows, int top_k
-) {
-    if (total_padded == 0) return;
-    int H = in_bf16.size(1);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    sm120_dg_unpermute_bf16_kernel<<<total_padded, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(in_bf16.data_ptr()),
-        sorted_ids.data_ptr<int32_t>(),
-        topk_weights.data_ptr<float>(),
-        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
-        num_valid_rows, top_k, H
-    );
-}
-
 torch::Tensor sm120_pack_fp8_routing_comm(
     torch::Tensor in_q, torch::Tensor in_sf,
     torch::Tensor in_weights, torch::Tensor in_ids
@@ -1056,12 +1050,16 @@ torch::Tensor sm120_pack_fp8_routing_gather(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("fast_align_local", &sm120_fast_align_local);
+    m.def("fast_align_local", &sm120_fast_align_local,
+          pybind11::arg("topk_ids"), pybind11::arg("sorted_ids"), pybind11::arg("expert_ids"),
+          pybind11::arg("num_padded"), pybind11::arg("first_expert"),
+          pybind11::arg("num_local_experts"), pybind11::arg("tile_m"),
+          pybind11::arg("inverse") = pybind11::none());
     m.def("ordered_local_sum", &ordered_local_sum);
     m.def("w4a8_moe_k256", &sm120_w4a8_moe_k256);
     m.def("fused_swiglu_clamp_fp8_quant", &sm120_fused_swiglu_clamp_fp8_quant);
     m.def("dg_permute_fp8", &sm120_dg_permute_fp8);
-    m.def("dg_unpermute_bf16", &sm120_dg_unpermute_bf16);
+    m.def("ordered_prefill_sum", &ordered_prefill_sum);
     m.def("pack_fp8_routing_comm", &sm120_pack_fp8_routing_comm);
     m.def("unpack_fp8_routing_comm", &sm120_unpack_fp8_routing_comm);
     m.def("ep_dedup_meta", &sm120_ep_dedup_meta);
